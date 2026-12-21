@@ -150,7 +150,7 @@ local function BuildUI()
     local worldPage = CreatePage("World")
     local bodyPage = CreatePage("Body")
     local settPage = CreatePage("Settings")
-    CreatePage("Advanced") CreatePage("Diagnostics") CreatePage("TestLab") CreatePage("Guide") -- (reached through State.Pages: no extra locals in this big function)
+    CreatePage("Trolls") CreatePage("Advanced") CreatePage("Diagnostics") CreatePage("TestLab") CreatePage("Guide") -- (reached through State.Pages: no extra locals in this big function)
 
     -- NAVIGATION: 6 main categories in the sidebar; each one has its pages as pill tabs along the top.
     local CATS = {
@@ -158,6 +158,7 @@ local function BuildUI()
         {"Movement", {{"Movement", "Move"}, {"Body", "Body"}}},
         {"Players",  {{"Players", "Player list"}, {"Target", "Show on a player"}}},
         {"World",    {{"World", "World"}}},
+        {"Trolls",   {{"Trolls", "Trolls"}}},
         {"Tools",    {{"Favorites", "Favorites"}, {"Testing", "Testing"}, {"TestLab", "Test Lab"}, {"Guide", "Quick start"}}},
         {"Settings", {{"Settings", "Settings"}, {"Appearance", "Appearance"}, {"Advanced", "Advanced"}, {"Diagnostics", "Info"}}},
     }
@@ -3521,7 +3522,7 @@ local function BuildUI()
             {"everyone", {"fling", "tornado", "spin", "black hole", "telekinesis", "juggle", "limb", "reanim", "vehicle", "fly", "noclip", "walkspeed", "jump power", "infinite jump", "dodge", "invisib", "teleport", "possess", "corpse", "swarm", "stabiliz", "anti-void", "anti-fling", "safe net", "rescue", "hear test", "loop fire", "auto op", "pogo", "stilts", "moonwalk", "copycat", "hover", "satellite", "conga", "follow", "orbit", "visual combo", "voice"}},
             {"mixed", {"aim", "lock", "trigger"}},
         }
-        local PAGES = {Aim = 1, Teams = 1, Visuals = 1, Trigger = 1, Dodge = 1, Movement = 1, Players = 1, Target = 1, World = 1, Body = 1, Testing = 1, Advanced = 1}
+        local PAGES = {Aim = 1, Teams = 1, Visuals = 1, Trigger = 1, Dodge = 1, Movement = 1, Players = 1, Target = 1, World = 1, Body = 1, Testing = 1, Advanced = 1, Trolls = 1}
         local function classify(label)
             local low = tostring(label):lower()
             for _, r in ipairs(RULES) do
@@ -3895,6 +3896,120 @@ local function BuildUI()
         end))
     end)
 
+    -- ============ TROLLS PAGE: every troll = one ON/OFF switch (the older pages stay as the advanced place) ============
+    safe("Trolls page", function()
+        local pg, F, TC = State.Pages.Trolls, State.Features, State.TrollCycle
+        if not pg or not TC then return end
+        local Tr, VC = F.Troll, F.VisualCombo
+        local refreshers = {}
+        local function refreshAll() for _, f in ipairs(refreshers) do pcall(f) end end
+        local function isPl(p) return typeof(p) == "Instance" and p.Parent == Players and p ~= Players.LocalPlayer end
+        local function btn(text, color, fn)
+            local b = UI:CreateButton(pg, text, color)
+            table.insert(State.Connections, b.MouseButton1Click:Connect(function() State.SafeCall("trolls: " .. text, fn) refreshAll() end))
+            return b
+        end
+        -- one switch; oldKey = the SyncToggle name the older page uses, so both switches always show the same state
+        local function row(key, label, oldKey, get, set)
+            local function on() local okG, v = pcall(get) return okG and v == true end
+            local obj
+            obj = UI:CreateToggle(pg, "Troll_" .. key, label, on(), function(v) pcall(set, v) obj:Set(on()) end)
+            local old = oldKey and State.Toggles[oldKey]
+            if old then
+                State.Toggles[oldKey] = {Frame = old.Frame, Active = obj.Active, Set = function(self, v) pcall(old.Set, old, v) obj:Set(v) self.Active = obj.Active end}
+            end
+            refreshers[#refreshers + 1] = function() local w = on() if obj.Active ~= w then obj:Set(w) end end
+        end
+        local function flip(fn, get) return function(v) if (get() == true) ~= v then fn() end end end
+
+        UI:CreateInfo(pg, "One switch per troll. Every one uses your real character or parts you own, so everyone in the server sees it. The older pages (Players, Target, World, Body, Movement) are the advanced place for exact targets and settings.")
+        btn("STOP ALL TROLLS", Config.Colors.Danger, function()
+            if State.PanicNow then State.PanicNow() else pcall(StopAll) if State.FunStopAll then pcall(State.FunStopAll) end end
+            TC.StopAll()
+        end)
+        UI:CreateInfo(pg, "Whitelisted friends are never trolled.")
+        btn("Open the whitelist", Config.Colors.Header, function()
+            for _, e in ipairs(State.Registry or {}) do
+                if e.kind == "CreateSection" and type(e.label) == "string" and e.label:find("^Whitelist") and State.GoTo then State.GoTo(e) return end
+            end
+            SwitchTab("Players")
+        end)
+
+        row("Fling", "Fling (touch)", "Fling", function() return F.Fling.Enabled end, function(v) Features:ToggleFling(v) end)
+        row("FlingAll", "Fling ALL players", nil, function() return Tr.FlingAllOn end, flip(FlingAll, function() return Tr.FlingAllOn end))
+        row("Spin", "Tornado spin", nil, function() return F.Spin.On end, flip(ToggleSpin, function() return F.Spin.On end))
+        row("Pogo", "Pogo", "Pogo", function() return F.Pogo.On end, function(v) Features:TogglePogo(v) end)
+        row("Stilts", "Stilts", "Stilts", function() return F.Stilts.On end, function(v) Features:ToggleStilts(v) end)
+        row("Moonwalk", "Moonwalk", "Moonwalk", function() return F.Moonwalk.On end, function(v) Features:ToggleMoonwalk(v) end)
+        row("Hover", "Hover", "Hover", function() return F.Hover.On end, function(v) Features:ToggleHover(v) end)
+        row("Possess", "Possessed body", nil, function() return F.Reanim.PossessOn end, flip(TogglePossess, function() return F.Reanim.PossessOn end))
+        btn("Limb scatter: Scatter now", Color3.fromRGB(120, 60, 120), ScatterLimbs)
+        btn("Limb scatter: Reassemble (respawn)", nil, Reassemble)
+        row("LimbRain", "Limb rain", nil, function() return Tr.Raining end, flip(ToggleLimbRain, function() return Tr.Raining end))
+        btn("Limb missiles: fire at the nearest player", Color3.fromRGB(180, 70, 40), LimbMissiles)
+        row("Telekinesis", "Telekinesis", nil, function() return F.Telekinesis.On end, flip(ToggleTelekinesis, function() return F.Telekinesis.On end))
+        row("BlackHole", "Black hole", nil, function() return F.BlackHole.On end, flip(ToggleBlackHole, function() return F.BlackHole.On end))
+        row("Vehicle", "Vehicle steal", nil, function() return F.Vehicle.On end, flip(ToggleVehicleSteal, function() return F.Vehicle.On end))
+        row("Voice", "Voice reactor", nil, function() return F.Voice.On end, flip(ToggleVoiceReact, function() return F.Voice.On end))
+
+        -- target-based trolls: no target picked on the older pages = they go from player to player by themselves
+        UI:CreateInfo(pg, "The next six go from player to player on their own (nearest first, then round-robin; you, whitelisted, dead and gone players are skipped). A target you pick on the older pages always wins and stays on that player.")
+        UI:CreateSlider(pg, "Seconds per player", 3, 60, TC.Seconds(), function(v) TC.SetSeconds(v) end)
+        local status = UI:CreateInfo(pg, TC.Status())
+        row("Pin", "Pin (juggle a player)", nil, function() return TC.IsOn("Pin") or Tr.Juggling ~= nil end, function(v)
+            if v then
+                if not Tr.Juggling and not TC.IsOn("Pin") then TC.Start("Pin") end
+            elseif TC.IsOn("Pin") then TC.Stop("Pin")
+            elseif Tr.Juggling then ToggleJuggle(Tr.Juggling) end
+        end)
+        row("Combo", "Visual combo (full show)", nil, function() return TC.IsOn("Combo") or VC.Running end, function(v)
+            if v then
+                if not VC.Running and not TC.IsOn("Combo") then
+                    if isPl(VC.Target) then ToggleVisualCombo() else TC.Start("Combo") end
+                end
+            elseif TC.IsOn("Combo") then TC.Stop("Combo")
+            elseif VC.Running then ToggleVisualCombo() end
+        end)
+        local function follower(key, label, method)
+            row(key, label, key, function() return TC.IsOn(key) or F[key].On end, function(v)
+                local S = F[key]
+                if v then
+                    if not S.On and not TC.IsOn(key) then
+                        if isPl(S.Target) then Features[method](Features, true) else TC.Start(key) end
+                    end
+                elseif TC.IsOn(key) then TC.Stop(key)
+                elseif S.On then Features[method](Features, false) end
+            end)
+        end
+        follower("Satellite", "Satellite (orbit a player)", "ToggleSatellite")
+        follower("Conga", "Conga (follow a player)", "ToggleConga")
+        follower("Copycat", "Copycat (mirror a player's emotes)", "ToggleCopycat")
+        row("Follow", "Follow / Orbit a player", nil, function()
+            local api = State.FollowAPI
+            return TC.IsOn("Follow") or (type(api) == "table" and api.State.On)
+        end, function(v)
+            local api = State.FollowAPI
+            if type(api) ~= "table" then Notify("Follow / Orbit is not in this build") return end
+            local Z = api.State
+            if v then
+                if not Z.On and not TC.IsOn("Follow") then
+                    if Z.Find(Z.Name) then api.Toggle(Z.Name) else TC.Start("Follow") end
+                end
+            elseif TC.IsOn("Follow") then TC.Stop("Follow")
+            elseif Z.On then api.Toggle() end
+        end)
+
+        task.spawn(function()
+            while State.Active do
+                task.wait(0.4)
+                if pg.Visible then
+                    refreshAll()
+                    status.Text = TC.Status()
+                end
+            end
+        end)
+    end)
+
     safe("late registry pass", function() -- controls added by the blocks above: badges + tooltips too
         if State.AddBadges then State.AddBadges() end
         if State.AddTips then State.AddTips() end
@@ -4072,6 +4187,7 @@ env.JudoUnload = function()
     Features:ToggleJumpPower(false)
     Features:ToggleFling(false)
     pcall(StopLockOn) pcall(StopLockEsp) pcall(StopTeamScan) pcall(StopVisuals) pcall(StopDodge) pcall(StopInvis)
+    pcall(function() if State.TrollCycle then State.TrollCycle.StopAll() end end) -- auto player-cycling trolls
     if State.FunStopAll then pcall(State.FunStopAll) end
     pcall(function() local LX = State.Features.LockOn if type(LX.StopExtras) == "function" then LX.StopExtras() end end)
     pcall(function() local FZ = State.FollowAPI and State.FollowAPI.State if type(FZ) == "table" then FZ.On = false FZ.Gen = (FZ.Gen or 0) + 1 end end)

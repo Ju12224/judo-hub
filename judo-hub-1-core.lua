@@ -2726,10 +2726,275 @@ do
     -- Switch every show-off move off (also called by Panic and unload). Panic cancels a running multiplayer test too;
     -- the test itself calls this with keepTest = true.
     State.FunStopAll = function(keepTest)
+        if State.TrollCycle then pcall(State.TrollCycle.StopAll) end -- the auto player-cycling trolls first, so nothing restarts them
         for _, n in ipairs({"Pogo", "Stilts", "Moonwalk", "Copycat", "Hover", "Satellite", "Conga"}) do
             if State.Features[n] and State.Features[n].On then pcall(Features["Toggle" .. n], Features, false) end
         end
         if not keepTest and State.StopMultiTest then pcall(State.StopMultiTest) end
+    end
+end
+
+-- ===== TROLL AUTO-CYCLE (the simple "Trolls" page) =====
+-- Target-based trolls (Pin = juggle, Visual combo, Satellite, Conga, Copycat, Follow/Orbit) can run WITHOUT a chosen target:
+-- State.TrollCycle.Start(kind) picks a player (nearest first), and every Seconds() seconds moves on to the next one, round-robin
+-- over the live player list. It skips you, whitelisted players (State.WLHas), dead / character-less players and players who left;
+-- newcomers are added to the end of the round. It only drives the existing per-feature start/stop code (ToggleJuggle,
+-- ToggleVisualCombo, Features:ToggleSatellite/Conga/Copycat, State.FollowAPI) - one Gen-guarded loop per kind (runs[kind] is the guard).
+-- kinds: "Pin" (alias "Juggle"), "Combo" (alias "VisualCombo"), "Satellite", "Conga", "Copycat", "Follow".
+-- API (dot calls): Start(kind) -> bool | Stop(kind) | IsOn(kind) | SetSeconds(n) (3..60) | Seconds() | StopAll() | Status() -> text.
+-- A feature stopped by anything else (Panic, its old page, another feature) ends its cycle too. FunStopAll / unload call StopAll.
+do
+    local LP = Players.LocalPlayer
+    local TC = {}
+    State.TrollCycle = TC
+    local secs = 10
+    local runs = {}
+    local ALIAS = {Juggle = "Pin", VisualCombo = "Combo", Orbit = "Follow", ["Follow/Orbit"] = "Follow"}
+    local K = {}
+
+    local function eligible(p)
+        if typeof(p) ~= "Instance" or not p:IsA("Player") or p.Parent ~= Players or p == LP then return false end
+        if State.WLHas then
+            local okW, w = pcall(State.WLHas, p)
+            if okW and w then return false end
+        end
+        local ch = p.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        return hum ~= nil and hum.Health > 0 and ch:FindFirstChild("HumanoidRootPart") ~= nil
+    end
+
+    K.Pin = {label = "Pin",
+        begin = function(p)
+            local T = State.Features.Troll
+            if T.Juggling == p then return true end
+            ToggleJuggle(p) -- a different current target is handed over smoothly (no restore between players)
+            return T.Juggling == p
+        end,
+        gen = function() return State.Features.Troll.JuggleGen end,
+        on = function(p) return State.Features.Troll.Juggling == p end,
+        release = function(p, run)
+            local T = State.Features.Troll
+            if not run.external and T.Juggling == p then ToggleJuggle(p) end -- same player again = release (restores fly/noclip/spot)
+        end}
+
+    K.Combo = {label = "Visual combo",
+        begin = function(p, run)
+            local VC = State.Features.VisualCombo
+            if VC.Running then VC.Running = false VC.Gen += 1 end -- end the previous player's show; it puts you back first
+            local t0 = tick()
+            while VC.Busy and tick() - t0 < 4 and State.Active and runs.Combo == run do task.wait(0.1) end
+            if VC.Busy or runs.Combo ~= run or not eligible(p) then return false end
+            VC.Target = p
+            return ToggleVisualCombo() == true
+        end,
+        gen = function() return State.Features.VisualCombo.Gen end,
+        on = function() return State.Features.VisualCombo.Running == true end,
+        release = function(p, run)
+            local VC = State.Features.VisualCombo
+            if VC.Target == p then VC.Target = nil end
+            if not run.external and VC.Running then VC.Running = false VC.Gen += 1 end
+        end}
+
+    local function follower(label, feat, method) -- Satellite / Conga / Copycat: the loop reads .Target every tick, so switching = set Target
+        return {label = label,
+            begin = function(p)
+                local S = State.Features[feat]
+                if S.On then S.Target = p return true end
+                Features[method](Features, true, p)
+                return S.On == true
+            end,
+            gen = function() return State.Features[feat].Gen end,
+            on = function() return State.Features[feat].On == true end,
+            release = function(p, run)
+                local S = State.Features[feat]
+                if S.Target == p then S.Target = nil end
+                if not run.external and S.On then Features[method](Features, false) end
+            end}
+    end
+    K.Satellite = follower("Satellite", "Satellite", "ToggleSatellite")
+    K.Conga = follower("Conga", "Conga", "ToggleConga")
+    K.Copycat = follower("Copycat", "Copycat", "ToggleCopycat")
+
+    K.Follow = {label = "Follow/Orbit",
+        init = function(run)
+            local api = State.FollowAPI
+            run.name = type(api) == "table" and api.State.Name or nil
+        end,
+        begin = function(p)
+            local api = State.FollowAPI
+            if type(api) ~= "table" or type(api.Toggle) ~= "function" or type(api.State) ~= "table" then return false end
+            api.Set("Name", p.Name)
+            if api.State.On then return true end -- already following: only the name changes, the loop re-finds it
+            api.Toggle(p.Name)
+            return api.State.On == true
+        end,
+        gen = function() local api = State.FollowAPI return type(api) == "table" and api.State.Gen or 0 end,
+        on = function() local api = State.FollowAPI return type(api) == "table" and api.State.On == true end,
+        release = function(p, run)
+            local api = State.FollowAPI
+            if type(api) ~= "table" then return end
+            local Z = api.State
+            if not run.external and Z.On then api.Toggle() end
+            if run.name ~= nil and Z.Name == p.Name then api.Set("Name", run.name) end -- give a manual pick back (only if it is still ours)
+        end}
+    for k, d in pairs(K) do d.kind = k end
+
+    -- next eligible player after the current one (round-robin); newcomers join the end, leavers drop out of the list
+    local function pickNext(run)
+        local order, seen = run.order, run.seen
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP and not seen[p] then seen[p] = true order[#order + 1] = p end
+        end
+        local keep, ni = {}, 0
+        for i, p in ipairs(order) do
+            if p.Parent == Players then
+                keep[#keep + 1] = p
+                if i <= run.i then ni += 1 end
+            else
+                seen[p] = nil
+            end
+        end
+        run.order, run.i = keep, ni
+        local n = #keep
+        for step = 1, n do
+            local idx = (run.i + step - 1) % n + 1
+            local p = keep[idx]
+            if p ~= run.cur and eligible(p) then run.i = idx return p end
+        end
+        return nil
+    end
+
+    local function seed(run) -- everyone but you, nearest first (the ones that cannot be measured go last)
+        local _, hrp = GetChar()
+        local list, any = {}, false
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP then
+                local d = math.huge
+                if eligible(p) then
+                    any = true
+                    local h = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                    if h and hrp then d = (h.Position - hrp.Position).Magnitude end
+                end
+                list[#list + 1] = {p = p, d = d}
+            end
+        end
+        table.sort(list, function(a, b) return a.d < b.d end)
+        for _, e in ipairs(list) do run.order[#run.order + 1] = e.p run.seen[e.p] = true end
+        return any
+    end
+
+    local function cycleLoop(kind, run)
+        local def = K[kind]
+        local function alive() return State.Active and runs[kind] == run end
+        local function launch(p) -- start / hand over to p; true when it is running
+            local keep = (p == run.cur)
+            local okc, res = pcall(def.begin, p, run)
+            if not alive() then
+                if okc and res then pcall(def.release, p, run) end -- stopped while starting: put it back
+                return false
+            end
+            if okc and res then
+                run.cur, run.t0, run.gen, run.fails = p, tick(), def.gen(), 0
+                if not keep then run.slot0 = tick() end
+                return true
+            end
+            run.fails += 1
+            return false
+        end
+        while alive() do
+            local p = run.cur
+            if run.fails >= 2 or run.quick >= 5 then
+                Notify(def.label .. ": could not keep it running - turned off")
+                TC.Stop(kind)
+                return
+            end
+            local _, myHrp, myHum = GetChar()
+            local me = myHrp ~= nil and myHum ~= nil and myHum.Health > 0
+            if not p then
+                local nxt = pickNext(run)
+                if nxt then
+                    run.idle = nil
+                    launch(nxt)
+                else
+                    run.idle = run.idle or tick()
+                    if tick() - run.idle > 8 then Notify("no players to troll") TC.Stop(kind) return end
+                end
+            elseif def.gen() ~= run.gen then -- something else stopped / restarted the feature: this cycle is over
+                run.external = true
+                TC.Stop(kind)
+                return
+            elseif not eligible(p) then -- left, died, no character, or got whitelisted: move on now
+                local nxt = pickNext(run)
+                if nxt then
+                    launch(nxt)
+                else -- nobody else: let go (never fall back to "nearest", that could be a whitelisted friend) and wait for someone
+                    pcall(def.release, p, run)
+                    run.cur, run.idle = nil, tick()
+                end
+            elseif not def.on(p, run) then -- the feature ended by itself (a combo finished, a juggle dropped)
+                if tick() - run.t0 < 1.5 then run.quick += 1 else run.quick = 0 end
+                if tick() - run.slot0 >= secs then launch(pickNext(run) or p) else launch(p) end
+            else
+                if tick() - run.t0 > 1.5 then run.quick = 0 end
+                if not me then
+                    run.slot0 = tick() -- you are dead / respawning: do not burn the player's time
+                elseif tick() - run.slot0 >= secs then
+                    local nxt = pickNext(run)
+                    if nxt then launch(nxt) else run.slot0 = tick() end
+                end
+            end
+            task.wait(0.25)
+        end
+    end
+
+    function TC.Start(kind)
+        kind = ALIAS[kind] or kind
+        local def = K[kind]
+        if not def or not State.Active then return false end
+        if runs[kind] then return true end
+        local run = {kind = kind, order = {}, seen = {}, i = 0, fails = 0, quick = 0, t0 = tick(), slot0 = tick()}
+        runs[kind] = run
+        local okS, any = pcall(seed, run)
+        if runs[kind] ~= run then return false end -- stopped while we looked
+        if not (okS and any) then
+            runs[kind] = nil
+            Notify("no players to troll")
+            SyncToggle("Troll_" .. kind, false)
+            return false
+        end
+        if def.init then pcall(def.init, run) end
+        task.spawn(cycleLoop, kind, run)
+        return true
+    end
+
+    function TC.Stop(kind)
+        kind = ALIAS[kind] or kind
+        local run = runs[kind]
+        if not run then return false end
+        runs[kind] = nil
+        local p = run.cur
+        run.cur = nil
+        if p and K[kind] then pcall(K[kind].release, p, run) end
+        SyncToggle("Troll_" .. kind, false)
+        return true
+    end
+
+    function TC.IsOn(kind) return runs[ALIAS[kind] or kind] ~= nil end
+    function TC.SetSeconds(n) secs = math.clamp(math.floor((tonumber(n) or 10) + 0.5), 3, 60) return secs end
+    function TC.Seconds() return secs end
+    function TC.StopAll()
+        local ks = {}
+        for k in pairs(runs) do ks[#ks + 1] = k end
+        for _, k in ipairs(ks) do pcall(TC.Stop, k) end
+    end
+    function TC.Status()
+        local parts = {}
+        for kind, run in pairs(runs) do
+            local p = run.cur
+            parts[#parts + 1] = K[kind].label .. ": " .. (p and ((p.DisplayName or p.Name) .. " (" .. math.max(0, math.ceil(secs - (tick() - run.slot0))) .. "s)") or "looking for a player ...")
+        end
+        table.sort(parts)
+        return #parts > 0 and ("auto-cycling  -  " .. table.concat(parts, "   |   ")) or "auto-cycling: nothing running"
     end
 end
 

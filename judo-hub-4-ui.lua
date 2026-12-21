@@ -434,6 +434,8 @@ local function BuildUI()
     end) -- search scope
 
 
+    -- PLAYERS / MOVEMENT / TARGET / WORLD / BODY tools: one protected block (own scope = fewer BuildUI locals; an error here can't stop the later tabs)
+    safe("Players, Movement and troll tools", function()
     -- PLAYERS PAGE: fling toggle + one row per player with TP and Fling buttons
     UI:CreateToggle(playerPage, "Fling", "Fling (Touch)", State.Features.Fling.Enabled, function(v) Features:ToggleFling(v) end)
     UI:CreateKeybind(playerPage, "Fling Bind", State.Features.Fling.Key, function(k) State.Features.Fling.Key = k end)
@@ -676,6 +678,7 @@ local function BuildUI()
     end))
     local missileBtn = UI:CreateButton(secLimbs, "Limb missiles (at nearest)", Color3.fromRGB(180, 70, 40))
     table.insert(State.Connections, missileBtn.MouseButton1Click:Connect(function() LimbMissiles() end))
+    end) -- players / movement / troll tools
 
     safe("Aim tab", function() -- aim tab scope (keeps the builder under Luau's 200-locals limit)
     -- AIM LOCK 2.0: auto-targets enemies only (team check), FOV circle, wall check, smoothing, prediction.
@@ -1116,6 +1119,8 @@ local function BuildUI()
     -- PROJECTILE DODGE page
     safe("Dodge", function()
         local D = State.Features.Dodge
+        D.Level = math.clamp(math.floor(tonumber(D.Level) or 1), 1, 3) -- a damaged saved value can't break the level label
+        if D.Mode ~= "Dash" and D.Mode ~= "Blink" then D.Mode = "Dash" end
         local sec = UI:CreateSection(dodgePage, "Projectile dodge  -  sidestep incoming shots", true)
         UI:CreateInfo(sec, "Watches for fast-moving parts (bullets, arrows, thrown objects) that are heading at you and sidesteps just before they arrive. It cannot dodge instant-hit weapons - there is no projectile to see. Dodging moves your REAL character, so other players see every sidestep (levels 2-3 also pass through walls and launch you, which looks odd to them). Only use it in your own game / with friends.")
         D.Status = UI:CreateInfo(sec, "off")
@@ -1378,7 +1383,14 @@ local function BuildUI()
         local L = State.Features.LockOn
         if type(L) == "table" and type(L.Profiles) == "table" and type(State.Store.aimprof) == "table" then
             for k, v in pairs(State.Store.aimprof) do
-                if type(k) == "string" and type(v) == "table" and L.Profiles[k] == nil then L.Profiles[k] = v end
+                if type(k) == "string" and type(v) == "table" and L.Profiles[k] == nil then
+                    local clean = {} -- only plain numbers for the known keys: a damaged / imported store can't break the aim math
+                    for _, pk in ipairs({"BulletSpeed", "Predict", "Smooth", "ProjGravity"}) do
+                        if type(v[pk]) == "number" and v[pk] == v[pk] and math.abs(v[pk]) < 1e6 then clean[pk] = v[pk] end
+                    end
+                    if type(v.Part) == "string" then clean.Part = v.Part end
+                    L.Profiles[k] = clean
+                end
             end
         end
     end)
@@ -1449,6 +1461,7 @@ local function BuildUI()
         end
     end)
 
+    safe("Spin, Black hole, SynthBlox", function()
     -- TORNADO SPIN: your character spins fast (root rotation replicates).
     local secSpin = UI:CreateSection(bodyPage, "Tornado spin", true)
     UI:CreateInfo(secSpin, "Spins your whole character. Everyone sees it. Turn Fly off first.")
@@ -1517,6 +1530,7 @@ local function BuildUI()
         S.StayPut = not S.StayPut
         stayBtn.Text = "Stay in place on jump hits: " .. (S.StayPut and "ON" or "OFF")
     end))
+    end) -- spin / black hole / synthblox
 
     -- ============ ROUND-3 CONTROLS: extras for parts 1-3 (each block only builds if its feature exists in this build) ============
     safe("Round-3 controls", function()

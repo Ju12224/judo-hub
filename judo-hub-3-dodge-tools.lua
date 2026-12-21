@@ -2283,3 +2283,39 @@ function RemoteFirer.Fire(remote, packed)
         return pcall(function() remote:FireServer(table.unpack(args, 1, packed.n)) return "fired" end)
     end
 end
+
+-- SELF-TEST HOOK: lets a separate test script switch every solo-testable feature on and off and read the result.
+-- It only exposes the hub's own tables to your own executor session (getgenv); nothing here runs by itself.
+do
+    local genv = getgenv and getgenv() or _G
+    local F = Features
+    local function flip(fn) return function() return fn() end end
+    genv.JudoState = State
+    genv.JudoTests = {
+        {"Fly", function() F:ToggleFly(true) end, function() F:ToggleFly(false) end},
+        {"Noclip", function() F:ToggleNoclip(true) end, function() F:ToggleNoclip(false) end},
+        {"WalkSpeed", function() F:ToggleWalkSpeed(true) end, function() F:ToggleWalkSpeed(false) end},
+        {"JumpPower", function() F:ToggleJumpPower(true) end, function() F:ToggleJumpPower(false) end},
+        {"Pogo", function() F:TogglePogo(true) end, function() F:TogglePogo(false) end},
+        {"Stilts", function() F:ToggleStilts(true) end, function() F:ToggleStilts(false) end},
+        {"Moonwalk", function() F:ToggleMoonwalk(true) end, function() F:ToggleMoonwalk(false) end},
+        {"AimLock", flip(ToggleLockOn), flip(ToggleLockOn)},
+        {"AimEspTags", flip(ToggleLockEsp), flip(ToggleLockEsp)},
+        {"ESP", flip(ToggleVisEsp), flip(ToggleVisEsp)},
+        {"FOVCircle", flip(ToggleFovDraw), flip(ToggleFovDraw)},
+        {"Trigger", flip(ToggleTrigger), flip(ToggleTrigger)},
+        {"Dodge", flip(ToggleDodge), flip(ToggleDodge)},
+        {"Invisibility", flip(ToggleInvis), flip(ToggleInvis)},
+        {"TornadoSpin", flip(ToggleSpin), flip(ToggleSpin)},
+        {"Stabilizer", flip(ToggleStabilizer), flip(ToggleStabilizer)},
+        {"BlackHole", flip(ToggleBlackHole), flip(ToggleBlackHole)},
+        {"SynthBlox", flip(ToggleSynth), flip(ToggleSynth)},
+        {"Telekinesis", flip(ToggleTelekinesis), flip(ToggleTelekinesis)},
+        {"VehicleSteal", flip(ToggleVehicleSteal), flip(ToggleVehicleSteal)},
+        {"VoiceReact", flip(ToggleVoiceReact), flip(ToggleVoiceReact)},
+        {"LimbRain", flip(ToggleLimbRain), flip(ToggleLimbRain)},
+        {"PinNearest", flip(TogglePinNearest), flip(TogglePinNearest)},
+        {"Possess", flip(TogglePossess), flip(TogglePossess)},
+        {"VisualCombo", flip(ToggleVisualCombo), flip(ToggleVisualCombo)},
+    }
+end

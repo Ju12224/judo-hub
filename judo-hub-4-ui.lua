@@ -134,6 +134,7 @@ local function BuildUI()
     local worldPage = CreatePage("World")
     local bodyPage = CreatePage("Body")
     local settPage = CreatePage("Settings")
+    CreatePage("Advanced") CreatePage("Diagnostics") -- (reached through State.Pages: no extra locals in this big function)
 
     -- NAVIGATION: 6 main categories in the sidebar; each one has its pages as pill tabs along the top.
     local CATS = {
@@ -142,7 +143,7 @@ local function BuildUI()
         {"Players",  {{"Players", "Player list"}, {"Target", "Show on a player"}}},
         {"World",    {{"World", "World"}}},
         {"Tools",    {{"Favorites", "Favorites"}, {"Testing", "Testing"}}},
-        {"Settings", {{"Settings", "Settings"}, {"Appearance", "Appearance"}}},
+        {"Settings", {{"Settings", "Settings"}, {"Appearance", "Appearance"}, {"Advanced", "Advanced"}, {"Diagnostics", "Info"}}},
     }
     local PageCat = {}
     for ci, c in ipairs(CATS) do for _, sp in ipairs(c[2]) do PageCat[sp[1]] = ci end end
@@ -231,10 +232,32 @@ local function BuildUI()
             local label = select(textArg, ...)
             local inst = parent:GetChildren()[before + 1]
             if type(label) == "string" and inst then
+                local full = label
                 label = label:match("^(.-):%s") or label
-                table.insert(State.Registry, {kind = fname, inst = inst, label = label, body = (fname == "CreateSection") and ret or nil})
+                local ent = {kind = fname, inst = inst, label = label, body = (fname == "CreateSection") and ret or nil}
+                -- remember how to move + apply a slider later (profile loading): its text key, range, default and callback
+                if fname == "CreateSlider" and type(ret) == "table" and type(ret.Set) == "function" and select(7, ...) ~= true then
+                    ent.slider = {text = full, set = ret.Set, min = select(2, ...), max = select(3, ...), def = select(4, ...), cb = select(5, ...)}
+                end
+                table.insert(State.Registry, ent)
             end
             return ret
+        end
+    end
+
+    State.LoadSliders = function()
+        local store = type(State.Store.sliders) == "table" and State.Store.sliders or {}
+        for _, e in ipairs(State.Registry or {}) do
+            local sl = e.slider
+            if sl and e.inst and e.inst.Parent and type(sl.min) == "number" and type(sl.max) == "number" then
+                local v, target = store[sl.text], nil
+                if type(v) == "number" and v >= sl.min and v <= sl.max then target = math.floor(v)
+                elseif type(sl.def) == "number" then target = math.clamp(math.floor(sl.def + 0.5), sl.min, sl.max) end
+                if target then
+                    pcall(sl.set, target)
+                    if type(sl.cb) == "function" then State.SafeCall("slider " .. tostring(sl.text), sl.cb, target) end
+                end
+            end
         end
     end
 
@@ -417,6 +440,15 @@ local function BuildUI()
     local playerList = Create("Frame", {Parent = playerPage, Size = UDim2.new(1, -10, 0, 0), BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.Y})
     Create("UIListLayout", {Parent = playerList, Padding = UDim.new(0, 5)})
 
+    -- Tone() (part 1) records one entry per coloured button, so every player-list rebuild used to grow State.ToneList forever.
+    State.PruneTones = function()
+        local seen, out = {}, {}
+        for _, t in ipairs(State.ToneList or {}) do
+            local key = tostring(t[1]) .. "|" .. tostring(t[2])
+            if not seen[key] then seen[key] = true out[#out + 1] = t end
+        end
+        State.ToneList = out
+    end
     local function UpdatePlayerList()
         if not State.Active then return end
         for _, v in pairs(playerList:GetChildren()) do if v:IsA("Frame") then v:Destroy() end end
@@ -440,6 +472,7 @@ local function BuildUI()
                 jg.BackgroundColor3 = Tone(on and ORANGE or PURPLE)
             end)
         end
+        pcall(State.PruneTones)
     end
     -- Deferred: during PlayerRemoving the leaving player is still in GetPlayers().
     table.insert(State.Connections, Players.PlayerAdded:Connect(function() task.defer(UpdatePlayerList) end))
@@ -479,7 +512,9 @@ local function BuildUI()
             collapseBtn.Text = allOpen and "Collapse all sections" or "Expand all sections"
         end))
         local panicBtn = UI:CreateButton(page, "STOP ALL troll loops  (panic)", Config.Colors.Danger)
-        table.insert(State.Connections, panicBtn.MouseButton1Click:Connect(function() StopAll() end))
+        table.insert(State.Connections, panicBtn.MouseButton1Click:Connect(function()
+            if State.PanicNow then State.PanicNow() else StopAll() if State.FunStopAll then pcall(State.FunStopAll) end end
+        end))
     end
     trollPageHeader(targetPage, "TARGET a player. Everything here is visible to everyone. Tap a section header to expand/collapse.")
     trollPageHeader(worldPage, "WORLD objects - grab & throw the map's loose parts and vehicles. Tap a section header to expand/collapse.")
@@ -553,8 +588,8 @@ local function BuildUI()
         local on = ToggleTelekinesis()
         teleBtn.Text = on and "Telekinesis: ON" or "Telekinesis: OFF"
     end))
-    local TK_MODES = {"orbit", "vortex", "shield", "cannon", "attack"}
-    local TK_LABELS = {orbit = "Orbit", vortex = "Vortex (tornado)", shield = "Shield (sphere)", cannon = "Cannon (aim w/ mouse)", attack = "Attack nearest"}
+    local TK_MODES = {"orbit", "vortex", "shield", "cannon", "attack", "hold"}
+    local TK_LABELS = {orbit = "Orbit", vortex = "Vortex (tornado)", shield = "Shield (sphere)", cannon = "Cannon (aim w/ mouse)", attack = "Attack nearest", hold = "Hold (follows your mouse)"}
     local teleModeBtn = UI:CreateButton(secTele, "TK mode: Orbit", Color3.fromRGB(40, 120, 150))
     table.insert(State.Connections, teleModeBtn.MouseButton1Click:Connect(function()
         local T = State.Features.Telekinesis
@@ -609,7 +644,17 @@ local function BuildUI()
     -- FLING & PIN (crowd control). Collapsed by default.
     local secFling = UI:CreateSection(targetPage, "Fling & Pin", false)
     local flingAllBtn = UI:CreateButton(secFling, "Fling ALL players", Color3.fromRGB(200, 50, 50))
-    table.insert(State.Connections, flingAllBtn.MouseButton1Click:Connect(function() FlingAll() end))
+    table.insert(State.Connections, flingAllBtn.MouseButton1Click:Connect(function()
+        FlingAll()
+        local Tr = State.Features.Troll
+        flingAllBtn.Text = Tr.FlingAllOn and 'Fling ALL: running (click to cancel)' or 'Fling ALL players'
+        if Tr.FlingAllOn then
+            task.spawn(function()
+                while State.Active and Tr.FlingAllOn do task.wait(0.3) end
+                flingAllBtn.Text = 'Fling ALL players'
+            end)
+        end
+    end))
     UI:CreateInfo(secFling, "Pin nearest: trap the closest player (auto-juggle). Press again to release.")
     local pinBtn = UI:CreateButton(secFling, "Pin nearest (trap)", Color3.fromRGB(60, 110, 160))
     table.insert(State.Connections, pinBtn.MouseButton1Click:Connect(function()
@@ -651,7 +696,7 @@ local function BuildUI()
     pcall(function()
         if readfile then
             local data = game:GetService("HttpService"):JSONDecode(readfile(LOCK_FILE))
-            for _, k in ipairs(LOCK_KEYS) do if data[k] ~= nil then L0[k] = data[k] end end
+            for _, k in ipairs(LOCK_KEYS) do if data[k] ~= nil and type(data[k]) == type(L0[k]) then L0[k] = data[k] end end -- same type only (a text Smooth would error later)
             if type(data.NextKey) == "string" and data.NextKey ~= "Z" and Enum.KeyCode[data.NextKey] then L0.NextKey = Enum.KeyCode[data.NextKey] end
             if type(data.Marks) == "table" then for _, id in ipairs(data.Marks) do L0.TeamMarks[id] = true end end
             if type(data.EMarks) == "table" then for _, id in ipairs(data.EMarks) do L0.EnemyMarks[id] = true end end
@@ -869,7 +914,11 @@ local function BuildUI()
         Notify("Marked " .. n .. " nearby player(s) as teammates")
         refreshTeamInfo() LockSave()
     end))
-    L0.OnMarks = function() refreshTeamInfo() LockSave() end
+    local prevOnMarks = L0.OnMarks -- part 2 may have set its own hook: keep it working
+    L0.OnMarks = function()
+        if type(prevOnMarks) == "function" then pcall(prevOnMarks) end
+        refreshTeamInfo() LockSave()
+    end
     local scanBtn = UI:CreateButton(secTeam, "Review team: freecam each player (SPACE = enemy, T = safe)", Color3.fromRGB(40, 140, 110))
     table.insert(State.Connections, scanBtn.MouseButton1Click:Connect(function()
         local on = StartTeamScan()
@@ -944,7 +993,7 @@ local function BuildUI()
     -- VISUALS PAGE: ESP + FOV circle (drawn on your screen only), plus the Trigger bot page.
     safe("ESP, FOV, Trigger", function()
         local E, F, T = State.Features.Esp, State.Features.FovDraw, State.Features.Trigger
-        if not FOV_COLORS[F.ColorIdx] then F.ColorIdx = 1 end
+        if type(F.ColorIdx) ~= "number" or F.ColorIdx ~= math.floor(F.ColorIdx) or not FOV_COLORS[F.ColorIdx] then F.ColorIdx = 1 end
         UI:CreateInfo(visPage, "VISUALS  -  drawn on YOUR screen only. Everything here saves automatically and comes back next time.")
         local function onoffText(label, v) return label .. ": " .. (v and "ON" or "OFF") end
         local function visToggle(sec, tbl, name, keys, key, label)
@@ -1119,6 +1168,287 @@ local function BuildUI()
         UI:CreateSlider(sec, "Scan range", 40, 200, D.Range, function(v) D.Range = v end, function(v) return v .. " studs" end)
     end)
 
+    -- ============ ADVANCED CORE: shared by the dedicated round-2 controls and the Settings > Advanced page ============
+    -- Every value changed through this core is remembered in State.Store.adv[feature][field] (memory first, file as a bonus).
+    safe("Advanced core", function()
+        local FEATS = {{"LockOn", "Aim lock"}, {"Esp", "ESP"}, {"FovDraw", "FOV circle"}, {"Trigger", "Trigger bot"}, {"Dodge", "Dodge"}, {"Invis", "Invisibility"}, {"Stabilizer", "Stabilizer"}, {"Spin", "Tornado spin"}, {"BlackHole", "Black hole"}, {"Synth", "SynthBlox"}, {"Fly", "Fly extras"}, {"Telekinesis", "Telekinesis"}, {"Troll", "Limb rain"}, {"Pogo", "Pogo"}, {"Stilts", "Stilts"}, {"Moonwalk", "Moonwalk"}, {"Copycat", "Copycat"}, {"Follow", "Follow / Orbit"}}
+        local SKIP = {Orig = 1, Hum = 1, HudOn = 1, MarkersOn = 1, SpectateOn = 1, Misses = 1, AdaptH = 1, Testing = 1, JumpPending = 1, JumpBound = 1, On = 1, Gen = 1, Target = 1, Status = 1, Count = 1, Cleanup = 1, Info = 1, Holding = 1, Scanning = 1, ScanCleanup = 1, Ping = 1, Vel = 1, Pinned = 1, AimPart = 1, Real = 1, Ghost = 1, EspOn = 1, EspGen = 1, EspCleanup = 1, Hurt = 1, Near = 1, Banned = 1, Saves = 1, Flings = 1, Rescues = 1, Safe = 1, Enabled = 1, Busy = 1, Running = 1, Selected = 1, AutoOn = 1, Level = 1, ForceEval = 1, LastSafe = 1, Saved = 1, FlingAllOn = 1}
+        local ENUMS = {
+            LockOn = {HudSide = {"Right", "Left"}, Mode = {"Smart", "Crosshair", "Distance", "Health"}, Part = {"Auto", "Head", "Torso"}, UnknownTeam = {"enemy", "team"}},
+            Dodge = {Mode = {"Dash", "Blink"}},
+            Esp = {Perf = {"High", "Balanced", "Low"}, ColorMode = {"Team", "Health", "Distance"}},
+            BlackHole = {Mode = {"Orbit", "Vortex", "Ring", "Pulse"}},
+            Follow = {Mode = {"Follow", "Orbit"}},
+        }
+        -- features where only a few named fields are shown / saved (the rest are the feature's own runtime state)
+        local ONLY = {
+            Fly = {SprintMult = 1}, Telekinesis = {ThrowOnClick = 1, ThrowSpeed = 1, ThrowCount = 1}, Troll = {RainSafe = 1, RainHold = 1},
+            Follow = {Mode = 1, Dist = 1, Radius = 1, Speed = 1, Height = 1},
+        }
+        local SKIPF = {Synth = {Pattern = 1}} -- per-feature exclusions (the pattern has its own validated box)
+        -- Settings some features only create when they first run: create them now (same defaults as part 3) so they can be shown and saved.
+        local SEEDS = {
+            Dodge = {WorldSounds = true, Hitscan = true, Adaptive = true, AvoidHazards = true, PingComp = true, Learning = true, DrawDebug = false, SoundRange = 180, ReplayMax = 40},
+            Invis = {UnequipTools = true, FollowTeleport = true, KeepOnRespawn = false},
+            Spin = {Wave = false, Bob = false, BobHeight = 2.5},
+            BlackHole = {Mode = "Orbit", Radius = 6, Spin = 28, Toss = true},
+            Synth = {Swing = 0},
+            Pogo = {Power = 70, Cooldown = 0.25}, Stilts = {Height = 12}, Moonwalk = {Turn = 0.35}, Copycat = {Range = 80},
+        }
+        -- Every on-screen control of a setting registers a refresh function here, so a change made in ONE place moves the others.
+        local HOOKS, owner = {}, "page"
+        local ORIG, APPLIED = {}, {}
+        local function feat(n)
+            local t = State.Features[n]
+            if type(t) == "table" then return t end
+            if n == "Follow" then
+                local okF, z = pcall(function() return State.FollowAPI.State end)
+                if okF and type(z) == "table" then return z end
+            end
+            if n == "Stabilizer" then
+                local okS, z = pcall(function() return Stabilizer end)
+                if okS and type(z) == "table" then return z end
+            end
+            return nil
+        end
+        local function isField(name, v, fname)
+            local tv = type(v)
+            if tv ~= "number" and tv ~= "boolean" and tv ~= "string" then return false end
+            if type(name) ~= "string" or SKIP[name] then return false end
+            if fname and SKIPF[fname] and SKIPF[fname][name] then return false end
+            if fname and ONLY[fname] and not ONLY[fname][name] then return false end
+            if name:find("^Last") or name:find("^_") or name:find("Label$") or name:find("Gen$") or name:find("Idx$") or name:find("Index$") or name:find("Token$") or name:find("Cleanup$") or name:find("Name$") or name:find("%lAt$") then return false end
+            if tv == "number" and (v ~= v or math.abs(v) == math.huge) then return false end
+            return true
+        end
+        local function fieldsOf(fname)
+            local t, out = feat(fname), {}
+            if t then for k, v in pairs(t) do if isField(k, v, fname) then out[#out + 1] = k end end end
+            table.sort(out)
+            return out
+        end
+        local function advStore(fname)
+            local a = State.Store.adv
+            if type(a) ~= "table" then a = {} State.Store.adv = a end
+            local f = a[fname]
+            if type(f) ~= "table" then f = {} a[fname] = f end
+            return f
+        end
+        local function origOf(fname, field, cur)
+            ORIG[fname] = ORIG[fname] or {}
+            if ORIG[fname][field] == nil then ORIG[fname][field] = cur end
+            return ORIG[fname][field]
+        end
+        local function applySaved(fname)
+            local t = feat(fname)
+            local a = State.Store.adv
+            local saved = type(a) == "table" and a[fname]
+            if not t or type(saved) ~= "table" then return end
+            for field, v in pairs(saved) do
+                local key = fname .. "." .. tostring(field)
+                if t[field] ~= nil and not APPLIED[key] then
+                    if isField(field, t[field], fname) and type(t[field]) == type(v) then
+                        origOf(fname, field, t[field]) -- remember the startup value BEFORE overwriting it
+                        t[field] = v
+                    end
+                    APPLIED[key] = true
+                end
+            end
+        end
+        local function setField(fname, field, val)
+            local t = feat(fname)
+            if not t then return end
+            t[field] = val
+            local o = ORIG[fname] and ORIG[fname][field]
+            local st = advStore(fname)
+            if o ~= nil and val == o then st[field] = nil else st[field] = val end
+            SaveStore()
+            if fname == "LockOn" and State.AimSync then pcall(State.AimSync) end
+            if fname == "Dodge" and State.DodgeSync then pcall(State.DodgeSync) end
+            for _, h in ipairs(HOOKS) do if h[1] == fname and h[2] == field then pcall(h[3]) end end -- one source of truth: the feature table
+        end
+        local function hook(fname, field, fn) HOOKS[#HOOKS + 1] = {fname, field, fn, owner} return fn end
+        local function refreshAll() for _, h in ipairs(HOOKS) do pcall(h[3]) end end
+        local function dropOwner(o) for i = #HOOKS, 1, -1 do if HOOKS[i][4] == o then table.remove(HOOKS, i) end end end
+        local function r6(x) return math.floor(x * 1000000 + 0.5) / 1000000 end
+        local STEPS = {1, 0.5, 0.1, 0.05, 0.01, 0.005, 0.001}
+        -- Sliders are whole numbers, so a decimal setting becomes "slider position x step". lo/hi/step are optional (auto = 0.1x..4x of the startup value).
+        local function addNumber(sec, fname, field, label, lo, hi, step, unit)
+            local t = feat(fname)
+            if not t or type(t[field]) ~= "number" then return nil end
+            local orig = origOf(fname, field, t[field])
+            if not lo then
+                if orig == 0 then
+                    lo, hi = 0, 100
+                else
+                    lo, hi = orig * 0.1, orig * 4
+                    if lo > hi then lo, hi = hi, lo end
+                end
+            end
+            if not step then
+                if orig == math.floor(orig) and math.abs(orig) >= 5 then
+                    step = 1
+                else
+                    step = 0.001
+                    for _, s in ipairs(STEPS) do if (hi - lo) / s >= 60 then step = s break end end
+                end
+            end
+            local smin, smax = math.floor(lo / step + 0.5), math.floor(hi / step + 0.5)
+            local d0 = math.floor(orig / step + 0.5)
+            local cur = math.floor(t[field] / step + 0.5) -- the value right now (a saved one may lie outside the guessed range)
+            if d0 < smin then smin = d0 end
+            if d0 > smax then smax = d0 end
+            if cur < smin then smin = cur end
+            if cur > smax then smax = cur end
+            if smax <= smin then smax = smin + 1 end
+            local dec = (step >= 1 and 0) or (step >= 0.1 and 1) or (step >= 0.01 and 2) or 3
+            local fmtStr = "%." .. dec .. "f"
+            unit = unit or ""
+            local sl = UI:CreateSlider(sec, label, smin, smax, d0, function(v)
+                setField(fname, field, (step >= 1) and (v * step) or r6(v * step))
+            end, function(v) return string.format(fmtStr, v * step) .. unit end, true)
+            if cur ~= d0 then sl.Set(cur) end
+            return hook(fname, field, function()
+                local v = t[field]
+                if type(v) == "number" then sl.Set(math.floor(v / step + 0.5)) end
+            end)
+        end
+        local function addBool(sec, fname, field, label, key)
+            local t = feat(fname)
+            if not t or type(t[field]) ~= "boolean" then return nil end
+            origOf(fname, field, t[field])
+            local tgl
+            tgl = UI:CreateToggle(sec, key, label, t[field], function(on)
+                setField(fname, field, on and true or false)
+                if tgl then tgl:Set(on) end
+            end)
+            return hook(fname, field, function() if tgl and type(t[field]) == "boolean" then tgl:Set(t[field]) end end)
+        end
+        local function addEnum(sec, fname, field, label, list)
+            local t = feat(fname)
+            if not t or type(t[field]) ~= "string" then return nil end
+            origOf(fname, field, t[field])
+            local o
+            o = UI:CreateOption(sec, label .. ": " .. t[field], function()
+                local idx = 0
+                for i, v in ipairs(list) do if v == t[field] then idx = i end end
+                setField(fname, field, list[idx % #list + 1])
+                o.Text = label .. ": " .. t[field]
+            end)
+            return hook(fname, field, function() if type(t[field]) == "string" then o.Text = label .. ": " .. t[field] end end)
+        end
+        -- free text setting: a labelled text box (Enter / click away applies it)
+        local function addText(sec, fname, field, label)
+            local t = feat(fname)
+            if not t or type(t[field]) ~= "string" then return nil end
+            origOf(fname, field, t[field])
+            UI:CreateInfo(sec, label .. "  (type a new value, then press Enter)")
+            local box = UI:CreateTextBox(sec, label)
+            box.Text = t[field]
+            table.insert(State.Connections, box.FocusLost:Connect(function()
+                local s = tostring(box.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                if #s > 60 then s = s:sub(1, 60) end
+                if s ~= "" and s ~= t[field] then setField(fname, field, s) end
+                box.Text = tostring(t[field])
+            end))
+            return hook(fname, field, function() if type(t[field]) == "string" and not box:IsFocused() then box.Text = t[field] end end)
+        end
+        local function deep(v, d)
+            local tv = type(v)
+            if tv == "number" or tv == "boolean" or tv == "string" then return v end
+            if tv ~= "table" or d > 6 then return nil end
+            local o = {}
+            for k, x in pairs(v) do
+                local tk = type(k)
+                if tk == "string" or tk == "number" then
+                    local c = deep(x, d + 1)
+                    if c ~= nil then o[k] = c end
+                end
+            end
+            return o
+        end
+        State.AdvCore = {FEATS = FEATS, ENUMS = ENUMS, orig = ORIG, feat = feat, isField = isField, fields = fieldsOf, store = advStore, set = setField, number = addNumber, bool = addBool, enum = addEnum, text = addText, refresh = refreshAll, dropOwner = dropOwner, setOwner = function(o) owner = o end, copy = function(v) return deep(v, 0) end}
+        State.AdvRefresh = refreshAll
+        for fname, defaults in pairs(SEEDS) do
+            local t = feat(fname)
+            if t then for k, v in pairs(defaults) do if t[k] == nil then t[k] = v end end end
+        end
+        for _, fe in ipairs(FEATS) do applySaved(fe[1]) end
+        -- per-weapon aim profiles survive reloads through the store
+        local L = State.Features.LockOn
+        if type(L) == "table" and type(L.Profiles) == "table" and type(State.Store.aimprof) == "table" then
+            for k, v in pairs(State.Store.aimprof) do
+                if type(k) == "string" and type(v) == "table" and L.Profiles[k] == nil then L.Profiles[k] = v end
+            end
+        end
+    end)
+
+    -- ============ ROUND-2 CONTROLS on the Aim / ESP & FOV / Trigger pages ============
+    safe("Round-2 controls", function()
+        local C = State.AdvCore
+        if not C then return end
+        local function tg(n) return "R2_" .. n end
+        do -- AIM LOCK
+            local sec = UI:CreateSection(aimPage, "Aim extras  -  lead, switching, humanize", false)
+            UI:CreateInfo(sec, "Fine tuning for the aim lock. The aim camera only moves YOUR screen; other players see your character turn to face the target (that part is visible to everyone). Values are remembered.")
+            C.bool(sec, "LockOn", "Accel", "Lead: use target acceleration", tg("Accel"))
+            C.number(sec, "LockOn", "ProjGravity", "Projectile drop compensation (0 = straight shots)", 0, 1, 0.01)
+            C.number(sec, "LockOn", "MaxPredict", "Max lead time", 0.1, 3, 0.05, " s")
+            C.number(sec, "LockOn", "SwitchBias", "Target stickiness (higher = harder to switch)", 0, 0.4, 0.01)
+            C.number(sec, "LockOn", "MinHold", "Minimum time on a target", 0, 2, 0.05, " s")
+            C.bool(sec, "LockOn", "Retarget", "Switch if another target is clearly better", tg("Retarget"))
+            C.number(sec, "LockOn", "Humanize", "Humanize (0 = robotic, 1 = soft and wobbly)", 0, 1, 0.05)
+            C.number(sec, "LockOn", "MaxTurn", "Max camera turn speed (0 = unlimited)", 0, 3000, 10, " deg/s")
+            C.number(sec, "LockOn", "CoverPenalty", "Smart: penalty for targets behind cover", 0, 2, 0.05)
+            C.number(sec, "LockOn", "WEasy", "Smart: prefer slow / steady targets", 0, 1, 0.05)
+            C.number(sec, "LockOn", "HeadBias", "Smart: head bonus (-1 body .. +1 head)", -1, 1, 0.05)
+            C.number(sec, "LockOn", "LostGrace", "Keep aiming where a target ducked out of sight", 0, 2, 0.05, " s")
+            C.number(sec, "LockOn", "ReacquireDelay", "Pause before locking a new target", 0, 1, 0.05, " s")
+            C.bool(sec, "LockOn", "UseProfiles", "Use saved per-weapon profiles", tg("UseProfiles"))
+            UI:CreateInfo(sec, "Per-weapon profile: hold a tool, tune bullet speed / lead / smoothing / drop, then save. Whenever that tool is held its values replace the global ones.")
+            local sp = UI:CreateButton(sec, "Save aim profile for the tool I'm holding", Config.Colors.Accent)
+            table.insert(State.Connections, sp.MouseButton1Click:Connect(function()
+                local L = State.Features.LockOn
+                if type(L.SaveProfile) ~= "function" then Notify("Weapon profiles aren't available in this build") return end
+                local okP, res = pcall(L.SaveProfile)
+                if okP and res then State.Store.aimprof = C.copy(L.Profiles) SaveStore() end
+            end))
+            local cp = UI:CreateButton(sec, "Clear the profile of the tool I'm holding", Config.Colors.Header)
+            table.insert(State.Connections, cp.MouseButton1Click:Connect(function()
+                local L = State.Features.LockOn
+                if type(L.ClearProfile) ~= "function" then Notify("Weapon profiles aren't available in this build") return end
+                local okP, res = pcall(L.ClearProfile)
+                if okP then
+                    if res then State.Store.aimprof = C.copy(L.Profiles) SaveStore() else Notify("No saved profile for the tool you're holding") end
+                end
+            end))
+        end
+        do -- ESP and FOV circle
+            local sec = UI:CreateSection(visPage, "ESP extras  -  performance, colors, detail (only you see this)", false)
+            UI:CreateInfo(sec, "All of this is drawn on YOUR screen only; other players never see ESP or the FOV circle.")
+            C.enum(sec, "Esp", "Perf", "Performance (how often far players redraw)", C.ENUMS.Esp.Perf)
+            C.enum(sec, "Esp", "ColorMode", "Color players by", C.ENUMS.Esp.ColorMode)
+            C.bool(sec, "Esp", "CornerBox", "Corner brackets instead of full boxes", tg("CornerBox"))
+            C.bool(sec, "Esp", "HpText", "Show health number", tg("HpText"))
+            C.bool(sec, "Esp", "VisCheck", "Tint boxes white when in line of sight", tg("VisCheck"))
+            C.bool(sec, "Esp", "FadeFar", "Fade far players", tg("FadeFar"))
+            C.number(sec, "Esp", "DetailDist", "Full detail within", 50, 1500, 10, " studs")
+            C.number(sec, "Esp", "ChamsMax", "Max glow outlines at once", 1, 30, 1)
+            C.number(sec, "Esp", "ArrowRadius", "Off-screen arrow ring size", 0.25, 0.48, 0.01)
+            C.bool(sec, "FovDraw", "LockColor", "FOV circle turns yellow while locked on", tg("LockColor"))
+        end
+        do -- TRIGGER
+            local sec = UI:CreateSection(trigPage, "Trigger extras  -  bursts, jitter, accuracy", false)
+            UI:CreateInfo(sec, "The clicks are real, so other players see the shots your tool fires. The settings themselves are on your side only.")
+            C.number(sec, "Trigger", "Jitter", "Random extra reaction time", 0, 200, 1, " ms")
+            C.number(sec, "Trigger", "Burst", "Shots per burst (0 = no limit)", 0, 20, 1)
+            C.number(sec, "Trigger", "BurstPause", "Pause between bursts", 0, 2000, 10, " ms")
+            C.number(sec, "Trigger", "HoldBurst", "Hold mode: release after (0 = never)", 0, 3000, 10, " ms")
+            C.number(sec, "Trigger", "MinConf", "Skip uncertain team verdicts below", 0, 0.9, 0.05)
+            C.bool(sec, "Trigger", "HeadOnly", "Only fire when aimed at the head", tg("HeadOnly"))
+        end
+    end)
+
     -- TORNADO SPIN: your character spins fast (root rotation replicates).
     local secSpin = UI:CreateSection(bodyPage, "Tornado spin", true)
     UI:CreateInfo(secSpin, "Spins your whole character. Everyone sees it. Turn Fly off first.")
@@ -1143,14 +1473,26 @@ local function BuildUI()
 
     -- SYNTHBLOX: beat sequencer. Friends' own games play your jump/landing sounds from your body.
     local secSynth = UI:CreateSection(bodyPage, "SynthBlox  -  beat sequencer (drums)", false)
-    UI:CreateInfo(secSynth, "Your friends' games play your character's sounds when your state changes, so jump and landing hits on a beat are heard by everyone nearby. Rhythm and loudness are yours; pitch is not (their game sets it). Test with ONE friend first.\nPattern: J = jump hit, L = landing hit, . = rest. Two steps per beat.")
+    UI:CreateInfo(secSynth, "Your friends' games play your character's sounds when your state changes, so jump and landing hits on a beat are heard by everyone nearby. Rhythm and loudness are yours; pitch is not (their game sets it). Test with ONE friend first.\nPattern: J = jump hit, L = landing hit, T = twirl (instant half turn everyone sees), R = random pick, . = rest. Two steps per beat.")
     UI:CreateInfo(secSynth, "STEP 1 - can your alt hear you at all? Stand ~10 studs from your alt, press the button, and have them say what they hear and when. You'll see each hit announced on the right (3 real-jump hits, 3 forced-state jump hits, 4 quiet landings, 4 loud landings).")
     local testBtn = UI:CreateButton(secSynth, "Run hear test (for your alt)", Color3.fromRGB(40, 140, 110))
-    table.insert(State.Connections, testBtn.MouseButton1Click:Connect(function() SoundTest() end))
+    table.insert(State.Connections, testBtn.MouseButton1Click:Connect(function()
+        SoundTest()
+        task.defer(function()
+            local S = State.Features.Synth
+            testBtn.Text = S.Testing and "Hear test running - press again to cancel" or "Run hear test (for your alt)"
+            if S.Testing then
+                task.spawn(function()
+                    while State.Active and S.Testing do task.wait(0.5) end
+                    testBtn.Text = "Run hear test (for your alt)"
+                end)
+            end
+        end)
+    end))
     local synthBox = UI:CreateTextBox(secSynth, "pattern, e.g.  J.L.J.LL")
     synthBox.Text = State.Features.Synth.Pattern
     table.insert(State.Connections, synthBox.FocusLost:Connect(function()
-        local p = synthBox.Text:upper():gsub("[^JL%.]", "")
+        local p = synthBox.Text:upper():gsub("[^JLTR%.]", "")
         if #p == 0 then p = "J.L." end
         State.Features.Synth.Pattern = p
         synthBox.Text = p
@@ -1176,8 +1518,329 @@ local function BuildUI()
         stayBtn.Text = "Stay in place on jump hits: " .. (S.StayPut and "ON" or "OFF")
     end))
 
+    -- ============ ROUND-3 CONTROLS: extras for parts 1-3 (each block only builds if its feature exists in this build) ============
+    safe("Round-3 controls", function()
+        local C = State.AdvCore
+        if not C then return end
+        local F = State.Features
+        local function tg(n) return "R3_" .. n end
+        local function isFn(x) return type(x) == "function" end
+        local function playerItems()
+            local items = {}
+            for _, pl in ipairs(Players:GetPlayers()) do
+                if pl ~= Players.LocalPlayer then items[#items + 1] = pl.DisplayName .. " (@" .. pl.Name .. ")" end
+            end
+            return items
+        end
+        local function playerFor(label)
+            for _, pl in ipairs(Players:GetPlayers()) do
+                if pl ~= Players.LocalPlayer and (pl.DisplayName .. " (@" .. pl.Name .. ")") == label then return pl end
+            end
+            return nil
+        end
+        local pickers = {}
+        local function newPicker(sec, placeholder, onPick)
+            local dd = UI:CreateDropdown(sec, placeholder, onPick)
+            dd:SetItems(playerItems())
+            pickers[#pickers + 1] = dd
+            return dd
+        end
+        local function refillPickers() for _, dd in ipairs(pickers) do pcall(dd.SetItems, dd, playerItems()) end end
+        table.insert(State.Connections, Players.PlayerAdded:Connect(function() task.defer(refillPickers) end))
+        table.insert(State.Connections, Players.PlayerRemoving:Connect(function() task.defer(refillPickers) end))
+        -- a toggle row that follows a feature's own On flag (the feature may refuse to start)
+        local function flagToggle(sec, key, label, tbl, flag, fnCall)
+            local obj
+            obj = UI:CreateToggle(sec, key, label, tbl[flag] == true, function(on)
+                if (tbl[flag] == true) ~= on then pcall(fnCall, on) end
+                obj:Set(tbl[flag] == true)
+            end)
+            return obj
+        end
+
+        do -- DODGE extras
+            local D = F.Dodge
+            local sec = UI:CreateSection(dodgePage, "Dodge extras  -  detectors, learning, replay", false)
+            UI:CreateInfo(sec, "Dodging moves your REAL body, so everyone sees the dodges. The detector settings, the learning and the debug lines are on your side only.")
+            C.bool(sec, "Dodge", "Hitscan", "Watch for instant-hit guns (tracers, shot sounds, flashes)", tg("Hitscan"))
+            C.bool(sec, "Dodge", "WorldSounds", "Also listen to shot sounds from the world (not tied to a player)", tg("WorldSounds"))
+            C.bool(sec, "Dodge", "Adaptive", "Learn how early to dodge from being hit", tg("Adaptive"))
+            C.bool(sec, "Dodge", "AvoidHazards", "Never dodge onto lava / kill bricks", tg("AvoidHazards"))
+            C.bool(sec, "Dodge", "PingComp", "React earlier by my ping", tg("DPing"))
+            C.bool(sec, "Dodge", "Learning", "Remember projectile types", tg("Learning"))
+            C.bool(sec, "Dodge", "DrawDebug", "Draw red debug lines to incoming parts (only you see them)", tg("DrawDebug"))
+            C.number(sec, "Dodge", "SoundRange", "How far a shot sound counts", 40, 400, 10, " studs")
+            C.number(sec, "Dodge", "ReplayMax", "Replay log length", 10, 100, 1, " entries")
+            local out = UI:CreateInfo(sec, "Replay / learned / self-check results show here.")
+            local shown = {}
+            local function run(title, fnName)
+                local api = State.DodgeAPI
+                if type(api) ~= "table" or not isFn(api[fnName]) then out.Text = "Not available in this build." return end
+                local okA, res = pcall(api[fnName])
+                if not okA then out.Text = "Failed: " .. tostring(res):sub(1, 140) return end
+                local lines = {}
+                if type(res) == "table" then for i, l in ipairs(res) do if i > 40 then break end lines[#lines + 1] = tostring(l):sub(1, 170) end end
+                shown = lines
+                out.Text = title .. "\n" .. (#lines > 0 and table.concat(lines, "\n") or "(nothing yet)")
+            end
+            local b1 = UI:CreateButton(sec, "Self-check detectors (reports what they saw in the last 10 s)", Config.Colors.Accent)
+            table.insert(State.Connections, b1.MouseButton1Click:Connect(function() run("SELF-CHECK", "SelfCheck") end))
+            local b2 = UI:CreateButton(sec, "Show dodge replay log", Config.Colors.Header)
+            table.insert(State.Connections, b2.MouseButton1Click:Connect(function() run("REPLAY", "Replay") end))
+            local b3 = UI:CreateButton(sec, "Show learned projectiles", Config.Colors.Header)
+            table.insert(State.Connections, b3.MouseButton1Click:Connect(function() run("LEARNED", "Learned") end))
+            local b4 = UI:CreateButton(sec, "Copy the text above to the clipboard", Config.Colors.Header)
+            table.insert(State.Connections, b4.MouseButton1Click:Connect(function()
+                if type(setclipboard) ~= "function" then Notify("No clipboard in this executor") return end
+                Notify(pcall(setclipboard, table.concat(shown, "\n")) and "Text copied" or "Clipboard copy failed")
+            end))
+            local b5 = UI:CreateButton(sec, "Clear replay and learned data", Config.Colors.Danger)
+            table.insert(State.Connections, b5.MouseButton1Click:Connect(function()
+                local api = State.DodgeAPI
+                if type(api) == "table" and isFn(api.Clear) then pcall(api.Clear) shown = {} out.Text = "cleared" Notify("Dodge data cleared") end
+            end))
+        end
+
+        do -- INVISIBILITY extras
+            local I = F.Invis
+            if type(I) == "table" then
+                local sec = UI:CreateSection(bodyPage, "Invisibility extras", false)
+                UI:CreateInfo(sec, "EVERYONE sees you vanish (your real body is parked and a held tool goes back to your backpack). The see-through copy, camera and the status line below exist only on your screen.")
+                C.bool(sec, "Invis", "UnequipTools", "Put my held tool away while hidden", tg("UnequipTools"))
+                C.bool(sec, "Invis", "FollowTeleport", "If the game teleports my body, move the copy too", tg("FollowTeleport"))
+                C.bool(sec, "Invis", "KeepOnRespawn", "Hide again automatically after I respawn", tg("KeepOnRespawn"))
+                local st = UI:CreateInfo(sec, tostring(I.Status or "not hidden"))
+                I.StatusLabel = st
+            end
+        end
+
+        do -- TORNADO SPIN extras
+            if type(F.Spin) == "table" then
+                local sec = UI:CreateSection(bodyPage, "Tornado spin extras  (everyone sees these)", false)
+                UI:CreateInfo(sec, "Your real character does this, so EVERYONE sees it.")
+                C.bool(sec, "Spin", "Wave", "Wave: spin back and forth like a drunk top", tg("Wave"))
+                C.bool(sec, "Spin", "Bob", "Bob up and down while spinning", tg("Bob"))
+                C.number(sec, "Spin", "BobHeight", "Bob height", 0.5, 8, 0.5, " studs")
+            end
+        end
+
+        do -- BLACK HOLE extras
+            if type(F.BlackHole) == "table" then
+                local sec = UI:CreateSection(worldPage, "Black hole extras", false)
+                UI:CreateInfo(sec, "Only parts your machine owns move for everyone; the pattern and radius are your settings.")
+                C.enum(sec, "BlackHole", "Mode", "Pattern", C.ENUMS.BlackHole.Mode)
+                C.number(sec, "BlackHole", "Radius", "Orbit radius", 2, 30, 1, " studs")
+                C.number(sec, "BlackHole", "Spin", "Swirl speed", 5, 80, 1)
+                C.bool(sec, "BlackHole", "Toss", "Toss parts outward when it stops", tg("Toss"))
+            end
+        end
+
+        do -- SYNTHBLOX extras
+            if type(F.Synth) == "table" then
+                local sec = UI:CreateSection(bodyPage, "SynthBlox extras", false)
+                UI:CreateInfo(sec, "Pattern letters: J jump, L landing, T twirl (half turn everyone sees), R random, . rest. Swing pushes every other step late for a groove.")
+                C.number(sec, "Synth", "Swing", "Swing", 0, 0.5, 0.05)
+            end
+        end
+
+        do -- FLY extras
+            local FL = F.Fly
+            if type(FL) == "table" then
+                local sec = UI:CreateSection(movePage, "Fly extras", false)
+                if typeof(FL.SprintKey) == "EnumItem" then
+                    UI:CreateKeybind(sec, "Fly sprint key (hold to boost)", FL.SprintKey, function(k) FL.SprintKey = k end)
+                end
+                C.number(sec, "Fly", "SprintMult", "Sprint speed multiplier", 1.5, 6, 0.1, "x")
+            end
+        end
+
+        do -- TELEKINESIS + LIMB RAIN extras
+            if type(F.Telekinesis) == "table" and F.Telekinesis.ThrowSpeed ~= nil then
+                local sec = UI:CreateSection(worldPage, "Telekinesis throw  (objects you own fly for everyone)", false)
+                C.bool(sec, "Telekinesis", "ThrowOnClick", "Left click hurls grabbed objects at my mouse", tg("ThrowOnClick"))
+                C.number(sec, "Telekinesis", "ThrowSpeed", "Throw speed", 20, 600, 10, " st/s")
+                C.number(sec, "Telekinesis", "ThrowCount", "Objects per throw", 1, 20, 1)
+            end
+            if type(F.Troll) == "table" and F.Troll.RainHold ~= nil then
+                local sec = UI:CreateSection(targetPage, "Limb rain safety", false)
+                UI:CreateInfo(sec, "Limb rain uses your own character's parts, so everyone sees it.")
+                C.bool(sec, "Troll", "RainSafe", "Safe mode: put my character back to safety between drops", tg("RainSafe"))
+                C.number(sec, "Troll", "RainHold", "Hold time per drop", 0.5, 5, 0.1, " s")
+            end
+        end
+
+        do -- AIM extras: HUD / markers / spectate (client only)
+            local L = F.LockOn
+            if type(L) == "table" and isFn(L.ToggleHud) then
+                local sec = UI:CreateSection(aimPage, "Target HUD, markers, spectate  -  only you see this", false)
+                UI:CreateInfo(sec, "All three are drawn on YOUR screen only. Spectate moves your camera to follow the target, which fights the aim-lock camera: turn Aim lock OFF before using it.")
+                flagToggle(sec, "R3_Hud", "Target list HUD (nearest enemies, locked one highlighted)", L, "HudOn", function() return L.ToggleHud() end)
+                flagToggle(sec, "R3_Markers", "World markers (last seen / hit you / down)", L, "MarkersOn", function() return L.ToggleMarkers() end)
+                flagToggle(sec, "R3_Spectate", "Spectate the target (camera follows them)", L, "SpectateOn", function(on)
+                    if on and L.On then Notify("Spectate fights the aim-lock camera - turn Aim lock off first if the view jumps") end
+                    return L.ToggleSpectate()
+                end)
+                local stopB = UI:CreateButton(sec, "Turn all three off", Config.Colors.Header)
+                table.insert(State.Connections, stopB.MouseButton1Click:Connect(function()
+                    if isFn(L.StopExtras) then pcall(L.StopExtras) end
+                    for _, k in ipairs({"R3_Hud", "R3_Markers", "R3_Spectate"}) do if State.Toggles[k] then State.Toggles[k]:Set(false) end end
+                end))
+                C.bool(sec, "LockOn", "AutoPickHurt", "Prefer whoever hurt me most recently (needs 'Learn enemies from who hurts me')", tg("AutoPickHurt"))
+                C.number(sec, "LockOn", "HudMax", "HUD rows", 3, 12, 1)
+                C.enum(sec, "LockOn", "HudSide", "HUD side", C.ENUMS.LockOn.HudSide)
+                C.number(sec, "LockOn", "HudSize", "HUD text size", 10, 20, 1)
+                C.number(sec, "LockOn", "MarkerSecs", "Markers stay for", 2, 30, 1, " s")
+            end
+        end
+
+        do -- TEAMS: learned weights
+            local sec = UI:CreateSection(teamPage, "Learned team weights  -  how much each signal is trusted", false)
+            UI:CreateInfo(sec, "The team engine learns which signals (team name, color, spawn, tag...) are right in this game. Pick a player to see every signal, what it says and its trust. Only you see this.")
+            local out = UI:CreateInfo(sec, "pick a player below")
+            newPicker(sec, "explain a player's team verdict", function(label)
+                local pl = playerFor(label)
+                if not pl then return end
+                local okE, txt = pcall(function() return LockTeamExplain(pl) end)
+                out.Text = okE and tostring(txt):sub(1, 1500) or "could not explain (see F9)"
+            end)
+            local rb = UI:CreateButton(sec, "Reset learned team weights", Config.Colors.Danger)
+            table.insert(State.Connections, rb.MouseButton1Click:Connect(function()
+                local okR = pcall(function() LockTeamCache.ResetW() end)
+                Notify(okR and "Learned team weights reset" or "Can't reset: not available in this build")
+            end))
+        end
+
+        do -- WHITELIST (players the troll tools skip)
+            local WL = F.Whitelist
+            if type(WL) == "table" and isFn(State.WLSetEnabled) then
+                local sec = UI:CreateSection(playerPage, "Whitelist  -  players your troll tools skip", true)
+                UI:CreateInfo(sec, "Listed players are skipped by your fling, juggle, limb rain, combo and other player-targeting tools. Matches Name and DisplayName. It is saved and kept when you reset settings.")
+                local label
+                local function refreshWL()
+                    local names = {}
+                    for _, pl in ipairs(Players:GetPlayers()) do
+                        if pl ~= Players.LocalPlayer and isFn(State.WLHas) then
+                            local okH, has = pcall(State.WLHas, pl)
+                            if okH and has then names[#names + 1] = pl.DisplayName end
+                        end
+                    end
+                    local txt = isFn(State.WLText) and select(2, pcall(State.WLText)) or ""
+                    label.Text = "protected right now: " .. (#names > 0 and table.concat(names, ", ") or "nobody") .. "\nlist: " .. ((type(txt) == "string" and txt ~= "") and txt or "(empty)")
+                end
+                local t1
+                t1 = UI:CreateToggle(sec, "WLEnabled", "Whitelist enabled", WL.Enabled ~= false, function(on) pcall(State.WLSetEnabled, on) t1:Set(on) end)
+                if isFn(State.WLSetFriends) then
+                    local t2
+                    t2 = UI:CreateToggle(sec, "WLFriends", "Treat my Roblox friends as protected", WL.Friends == true, function(on)
+                        pcall(State.WLSetFriends, on) t2:Set(on) refreshWL()
+                    end)
+                end
+                label = UI:CreateInfo(sec, "")
+                if isFn(State.WLToggle) then
+                    newPicker(sec, "pick a player to add / remove", function(lbl)
+                        local pl = playerFor(lbl)
+                        if not pl then return end
+                        local okT, listed = pcall(State.WLToggle, pl)
+                        Notify(pl.DisplayName .. (okT and listed and " added to the whitelist" or " removed from the whitelist"))
+                        refreshWL()
+                    end)
+                end
+                if isFn(State.WLSetNames) then
+                    local box = UI:CreateTextBox(sec, "names, comma separated (Name or DisplayName)")
+                    box.Text = isFn(State.WLText) and tostring(select(2, pcall(State.WLText)) or "") or ""
+                    table.insert(State.Connections, box.FocusLost:Connect(function()
+                        pcall(State.WLSetNames, tostring(box.Text or ""):sub(1, 400))
+                        if isFn(State.WLText) then local okX, tx = pcall(State.WLText) if okX then box.Text = tostring(tx) end end
+                        refreshWL()
+                    end))
+                end
+                refreshWL()
+                table.insert(State.Connections, Players.PlayerAdded:Connect(function() task.delay(1, refreshWL) end))
+                table.insert(State.Connections, Players.PlayerRemoving:Connect(function() task.delay(0.5, refreshWL) end))
+            end
+        end
+
+        do -- SHOW-OFF MOVES (own body: everyone sees them)
+            if isFn(Features.TogglePogo) or isFn(Features.ToggleStilts) or isFn(Features.ToggleMoonwalk) or isFn(Features.ToggleCopycat) then
+                local sec = UI:CreateSection(movePage, "Show-off moves  -  EVERYONE sees these (your own character)", false)
+                UI:CreateInfo(sec, "Pogo, stilts, moonwalk and copycat all use your own real character, so every player sees them. Nothing here is client-only.")
+                local keys = {}
+                local function fun(key, label, feat, fnName, withTarget)
+                    local T = F[feat]
+                    if type(T) ~= "table" or not isFn(Features[fnName]) then return end
+                    keys[#keys + 1] = key
+                    local obj
+                    obj = UI:CreateToggle(sec, key, label, T.On == true, function(on)
+                        if withTarget then
+                            local tgt = withTarget()
+                            if on and not tgt then Notify("Pick a player to copy first") obj:Set(false) return end
+                            pcall(Features[fnName], Features, on, tgt)
+                        else
+                            pcall(Features[fnName], Features, on)
+                        end
+                        obj:Set(T.On == true)
+                    end)
+                end
+                fun("Pogo", "Pogo (bounce on every landing)", "Pogo", "TogglePogo")
+                C.number(sec, "Pogo", "Power", "Pogo power", 10, 300, 5)
+                C.number(sec, "Pogo", "Cooldown", "Pogo time between bounces", 0.1, 1, 0.05, " s")
+                fun("Stilts", "Stilts (walk tall)", "Stilts", "ToggleStilts")
+                C.number(sec, "Stilts", "Height", "Stilt height", 0, 40, 1, " studs")
+                fun("Moonwalk", "Moonwalk (glide backwards)", "Moonwalk", "ToggleMoonwalk")
+                C.number(sec, "Moonwalk", "Turn", "Moonwalk turn speed", 0.05, 1, 0.05)
+                local ccTarget
+                if type(F.Copycat) == "table" and isFn(Features.ToggleCopycat) then
+                    newPicker(sec, "copycat: pick the player to copy", function(lbl) ccTarget = playerFor(lbl) end)
+                    fun("Copycat", "Copycat (mirror that player's moves)", "Copycat", "ToggleCopycat", function() return ccTarget end)
+                    C.number(sec, "Copycat", "Range", "Copycat range", 10, 300, 5, " studs")
+                end
+                local stopB = UI:CreateButton(sec, "Stop all show-off moves", Config.Colors.Danger)
+                table.insert(State.Connections, stopB.MouseButton1Click:Connect(function()
+                    if isFn(State.FunStopAll) then pcall(State.FunStopAll) end
+                    for _, k in ipairs(keys) do if State.Toggles[k] then State.Toggles[k]:Set(false) end end
+                end))
+            end
+        end
+
+        do -- FOLLOW / ORBIT a player (own real character: everyone sees it)
+            local api = State.FollowAPI
+            if type(api) == "table" and isFn(api.Toggle) and type(api.State) == "table" then
+                local Z = api.State
+                local sec = UI:CreateSection(targetPage, "Follow / Orbit a player  -  EVERYONE sees you do it", false)
+                UI:CreateInfo(sec, "Your own real character walks after (Follow) or circles (Orbit) the picked player. Handy for testing in your own game.")
+                local pickLbl = UI:CreateInfo(sec, "target: " .. ((type(Z.Name) == "string" and Z.Name ~= "") and Z.Name or "nobody"))
+                newPicker(sec, "pick a player to follow", function(lbl)
+                    local pl = playerFor(lbl)
+                    if pl and isFn(api.Set) then pcall(api.Set, "Name", pl.Name) pickLbl.Text = "target: " .. pl.Name end
+                end)
+                C.enum(sec, "Follow", "Mode", "Mode", C.ENUMS.Follow.Mode)
+                C.number(sec, "Follow", "Dist", "Follow distance", 2, 40, 1, " studs")
+                C.number(sec, "Follow", "Radius", "Orbit radius", 3, 80, 1, " studs")
+                C.number(sec, "Follow", "Speed", "Orbit speed (negative = other way)", -6, 6, 0.25, " rad/s")
+                C.number(sec, "Follow", "Height", "Orbit height", -5, 30, 1, " studs")
+                local fb = UI:CreateButton(sec, "Start following / orbiting", Config.Colors.Accent)
+                local fst = UI:CreateInfo(sec, "off")
+                table.insert(State.Connections, fb.MouseButton1Click:Connect(function()
+                    if (type(Z.Name) ~= "string" or Z.Name == "") and not Z.On then Notify("Pick a player first") return end
+                    pcall(api.Toggle, Z.Name)
+                    fb.Text = Z.On and "Stop following / orbiting" or "Start following / orbiting"
+                end))
+                task.spawn(function()
+                    while State.Active do
+                        task.wait(0.5)
+                        if targetPage.Visible then
+                            fst.Text = tostring(Z.Status or "off")
+                            fb.Text = Z.On and "Stop following / orbiting" or "Start following / orbiting"
+                        end
+                    end
+                end)
+            end
+        end
+    end)
+
     -- TESTING PAGE: simple flow is Refresh -> Find levers -> set a number on each named lever.
     -- Finds ANY lever a game exposes (money, health, speed, ammo, score, size...), not just speed.
+    safe("Testing page", function() -- (own scope: ~36 locals no longer count against BuildUI's 200 limit)
     local rfIntro = UI:CreateInfo(testPage, "1) Refresh   2) Find levers   3) set a number on each lever below.\nFinds money / health / speed / ammo / whatever the game exposes.")
     local rfRefresh = UI:CreateButton(testPage, "Refresh remotes")
     local rfDetected = UI:CreateInfo(testPage, "Pick a remote above.")
@@ -1536,50 +2199,301 @@ local function BuildUI()
     end))
 
     refresh() -- fill the dropdown once when the UI builds
+    end) -- testing page
 
-    UI:CreateToggle(settPage, "Persist", "Keep hub after teleport / server hop", State.Features.Persist.On, function(on)
-        State.Features.Persist.On = on
-        State.Toggles.Persist:Set(on)
-        StoreSave("persist", State.Features.Persist, PERSIST_KEYS)
-        if on then
-            local ok, why = QueueRehub()
-            Notify(ok and "Hub will come back after a teleport" or ("Can't keep: " .. tostring(why)))
+    -- ---------- SETTINGS > ADVANCED: every number / on-off setting of the combat features, auto-listed ----------
+    safe("Advanced page", function()
+        local C = State.AdvCore
+        local pg = State.Pages.Advanced
+        if not C or not pg then return end
+        local build
+        local builtCount = 0
+        local function countFields()
+            local n = 0
+            for _, fe in ipairs(C.FEATS) do n += #C.fields(fe[1]) end
+            return n
+        end
+        build = function()
+            for _, c in ipairs(pg:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+            for i = #State.Sections, 1, -1 do if State.Sections[i].parent == pg then table.remove(State.Sections, i) end end
+            -- forget everything that belonged to the old controls (hooks, search entries, section bodies, tone colours)
+            C.dropOwner("adv")
+            for i = #(State.Registry or {}), 1, -1 do local e = State.Registry[i] if e.inst and not e.inst.Parent then table.remove(State.Registry, i) end end
+            for body in pairs(State.SectionBodies or {}) do if not body.Parent then State.SectionBodies[body] = nil end end
+            C.setOwner("adv")
+            local okB, errB = pcall(function()
+            UI:CreateInfo(pg, "ADVANCED  -  every number and on/off setting of Aim lock, ESP, FOV circle, Trigger bot, Dodge, Invisibility and the Stabilizer, listed automatically (new settings appear by themselves). Changes apply instantly and are remembered. If you also change the same setting on its own page, press Rescan to refresh the sliders here. Search (Ctrl+F) finds these too.")
+            local rescan = UI:CreateButton(pg, "Rescan for new settings", Config.Colors.Header)
+            table.insert(State.Connections, rescan.MouseButton1Click:Connect(function()
+                local okR = pcall(build)
+                Notify(okR and "Advanced page rebuilt" or "Advanced page rebuild failed (see F9)")
+            end))
+            for _, fe in ipairs(C.FEATS) do
+                local fname, title = fe[1], fe[2]
+                local t = C.feat(fname)
+                local list = t and C.fields(fname) or {}
+                if #list > 0 then
+                    local sec = UI:CreateSection(pg, title .. "  -  " .. #list .. " settings", false)
+                    local mine = {}
+                    for _, field in ipairs(list) do
+                        local v = t[field]
+                        local label = (field:gsub("(%l)(%u)", "%1 %2")) .. "  (" .. title .. ")"
+                        local ap
+                        if type(v) == "number" then
+                            ap = C.number(sec, fname, field, label)
+                        elseif type(v) == "boolean" then
+                            ap = C.bool(sec, fname, field, label, "Adv_" .. fname .. "_" .. field)
+                        else
+                            local en = C.ENUMS[fname] and C.ENUMS[fname][field]
+                            if en then ap = C.enum(sec, fname, field, label, en)
+                            else ap = C.text(sec, fname, field, label) end
+                        end
+                        if ap then mine[#mine + 1] = ap end
+                    end
+                    local rb = UI:CreateButton(sec, "Reset the " .. title .. " values above to their startup values", Config.Colors.Danger)
+                    table.insert(State.Connections, rb.MouseButton1Click:Connect(function()
+                        local tt = C.feat(fname)
+                        if not tt then return end
+                        for field, val in pairs(C.orig[fname] or {}) do tt[field] = val end
+                        local st = C.store(fname)
+                        for k in pairs(st) do st[k] = nil end
+                        SaveStore()
+                        C.refresh() -- every control of these settings (this page AND the feature pages) shows the startup values again
+                        if fname == "LockOn" and State.AimSync then pcall(State.AimSync) end
+                        if fname == "Dodge" and State.DodgeSync then pcall(State.DodgeSync) end
+                        Notify(title .. ": advanced values reset")
+                    end))
+                end
+            end
+            end) -- pcall: a failure part-way leaves a shorter page, never a broken window
+            C.setOwner("page")
+            if not okB then
+                warn("[Judo Hub] Advanced page build error: " .. tostring(errB))
+                State.UIErrors[#State.UIErrors + 1] = "Advanced page (partial)"
+            end
+            builtCount = countFields()
+            pcall(State.PruneTones)
+            if State.AddBadges then pcall(State.AddBadges) end
+        end
+        build()
+        -- settings that only appear later (created when a feature first runs) are picked up once, a few seconds after startup
+        local myGui = State.Gui
+        local function lateRescan(tries)
+            if not (State.Active and State.Gui == myGui and pg.Parent) then return end
+            if countFields() == builtCount then return end
+            if pg.Visible and tries < 4 then -- don't rebuild under the user's hands: try again in a few seconds
+                task.delay(5, function() lateRescan(tries + 1) end)
+                return
+            end
+            pcall(build)
+        end
+        task.delay(3, function() lateRescan(0) end)
+    end)
+
+    -- ---------- SETTINGS ----------
+    safe("Settings", function()
+        local srcText = ({memory = "this Roblox session's memory (the hub was reloaded)", file = "the file judo-hub-settings.json", fresh = "nothing yet (first run, defaults in use)"})[State.StoreFrom] or tostring(State.StoreFrom)
+        UI:CreateInfo(settPage, "SETTINGS  -  loaded from: " .. srcText .. ".")
+        UI:CreateToggle(settPage, "Persist", "Keep hub after teleport / server hop", State.Features.Persist.On, function(on)
+            State.Features.Persist.On = on
+            State.Toggles.Persist:Set(on)
+            StoreSave("persist", State.Features.Persist, PERSIST_KEYS)
+            if on then
+                local ok, why = QueueRehub()
+                Notify(ok and "Hub will come back after a teleport" or ("Can't keep: " .. tostring(why)))
+            end
+        end)
+        local chkBtn = UI:CreateButton(settPage, "Check keep-after-teleport (shows what works)", Config.Colors.Header)
+        table.insert(State.Connections, chkBtn.MouseButton1Click:Connect(function()
+            local ok, info = QueueRehub()
+            local autoexec = "unknown"
+            if isfile then pcall(function() autoexec = tostring(isfile("../autoexec/judo-autoload.lua") or isfile("autoexec/judo-autoload.lua")) end) end
+            warn("[Judo Hub] keep-after-teleport: " .. tostring(info) .. " | autoexec loader visible from workspace: " .. autoexec)
+            Notify(ok and "Queued - the hub should come back after a teleport" or ("Won't come back: " .. tostring(info)))
+        end))
+        UI:CreateInfo(settPage, "Keeps the hub with you when a game sends you to another place or server. It cannot stay when you quit to the Roblox home screen or close the game - the executor only runs while a game is open, so inject again after rejoining.")
+        UI:CreateInfo(settPage, "Where settings are kept: always in memory (getgenv().JudoStore), which survives hub reloads and teleports for as long as Roblox stays open. If this executor lets scripts write files, they are ALSO written to judo-hub-settings.json (best effort - not every executor can). Use Export in Settings > Appearance > Backup for a copy that outlives Roblox.")
+        local saveBtn = UI:CreateButton(settPage, "Save all settings now", Config.Colors.Success)
+        table.insert(State.Connections, saveBtn.MouseButton1Click:Connect(function()
+            if State.FlushStore then State.FlushStore() end
+            if State.AimSaveNow then State.AimSaveNow() end
+            local fileOk = false
+            if writefile and readfile then
+                local okR, raw = pcall(readfile, "judo-hub-settings.json")
+                fileOk = okR and type(raw) == "string" and #raw > 2
+            end
+            Notify(fileOk and "Settings saved (memory + file judo-hub-settings.json)" or "Settings saved in memory (kept until Roblox closes). No readable file here, so use Export in Appearance > Backup for a permanent copy")
+        end))
+        local resetBtn = UI:CreateButton(settPage, "Reset saved settings (back to defaults)", Config.Colors.Danger)
+        table.insert(State.Connections, resetBtn.MouseButton1Click:Connect(function()
+            -- clear the SAME table in place: sliders/keybinds already built keep working and the global JudoStore follows
+            local keep, keepWL = State.Store.loaderURL, State.Store.wl -- the whitelist protects people: a settings reset never empties it
+            for k in pairs(State.Store) do State.Store[k] = nil end
+            State.Store.sliders, State.Store.keys, State.Store.sections = {}, {}, {}
+            State.Store.loaderURL, State.Store.wl = keep, keepWL
+            env.JudoStore = State.Store
+            State.AimSaveNow = nil -- don't let the unload re-save the old aim settings
+            if writefile then
+                pcall(writefile, "judo-hub-settings.json", "{}")
+                pcall(writefile, "judo-aimlock.json", "{}")
+            end
+            Notify("Saved settings wiped (memory + file). Reload the hub to get the defaults on screen")
+        end))
+        UI:CreateKeybind(settPage, "Toggle UI", State.UIKey, function(k) State.UIKey = k end)
+        UI:CreateKeybind(settPage, "Reload hub from file", State.ReloadKey, function(k) State.ReloadKey = k end)
+        UI:CreateInfo(settPage, "Reload swaps in the newest hub (from the web loader, or judo-hub.lua in your workspace folder if the executor has one). If the new code has an error, your current hub keeps running.")
+        local reloadBtn = UI:CreateButton(settPage, "Reload hub now", Config.Colors.Success)
+        table.insert(State.Connections, reloadBtn.MouseButton1Click:Connect(function() ReloadHub() end))
+        local unloadBtn = UI:CreateButton(settPage, "Unload Script", Config.Colors.Danger)
+        table.insert(State.Connections, unloadBtn.MouseButton1Click:Connect(env.JudoUnload))
+    end)
+
+    -- ---------- PROFILES: 3 slots, kept in memory (getgenv().JudoProfiles) ----------
+    safe("Profiles", function()
+        local C = State.AdvCore
+        local sec = UI:CreateSection(settPage, "Profiles  -  3 named quick save slots (kept in memory)", false)
+        UI:CreateInfo(sec, "A profile is a snapshot of your remembered settings (sliders, keybinds, extras) plus the Aim / ESP / FOV / Trigger / Dodge values. Slots live in memory, so they survive hub reloads and teleports but NOT closing Roblox (use Export for that). Loading a slot moves the sliders and switches right away; a few appearance settings may need Reload hub. Type a name first if you want one.")
+        env.JudoProfiles = type(env.JudoProfiles) == "table" and env.JudoProfiles or {}
+        local P = env.JudoProfiles
+        local nameBox = UI:CreateTextBox(sec, "profile name (used by the next Save button you press)")
+        local loadBtns = {}
+        local function loadText(slot)
+            local sn = P[slot]
+            if type(sn) ~= "table" then return "Load slot " .. slot .. " (empty)" end
+            return "Load slot " .. slot .. ": " .. tostring(sn.name or "unnamed"):sub(1, 24) .. " (saved " .. tostring(sn.at) .. ")"
+        end
+        for slot = 1, 3 do
+            local saveB = UI:CreateButton(sec, "Save current settings to slot " .. slot, Config.Colors.Header)
+            local loadB = UI:CreateButton(sec, loadText(slot), Config.Colors.Header)
+            loadBtns[slot] = loadB
+            table.insert(State.Connections, saveB.MouseButton1Click:Connect(function()
+                if not C then Notify("Profiles need the Advanced core (it failed to build)") return end
+                if State.FlushStore then pcall(State.FlushStore) end
+                local okT, at = pcall(os.date, "%H:%M")
+                local nm = tostring(nameBox.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                local snap = {at = okT and at or "?", name = (nm ~= "" and nm:sub(1, 30)) or ("Slot " .. slot), store = C.copy(State.Store) or {}, feats = {}}
+                snap.store.loaderURL = nil
+                for _, fe in ipairs(C.FEATS) do
+                    local t = C.feat(fe[1])
+                    if t then
+                        local o = {}
+                        for _, k in ipairs(C.fields(fe[1])) do o[k] = t[k] end
+                        snap.feats[fe[1]] = o
+                    end
+                end
+                P[slot] = snap
+                loadB.Text = loadText(slot)
+                Notify("Saved profile '" .. snap.name .. "' to slot " .. slot)
+            end))
+            table.insert(State.Connections, loadB.MouseButton1Click:Connect(function()
+                local snap = P[slot]
+                if type(snap) ~= "table" or not C then Notify("Slot " .. slot .. " is empty") return end
+                local keepURL, keepWL = State.Store.loaderURL, State.Store.wl -- the loader address and the whitelist are never replaced by a profile
+                local newStore = C.copy(snap.store) or {}
+                for k in pairs(State.Store) do State.Store[k] = nil end
+                for k, v in pairs(newStore) do State.Store[k] = v end
+                for _, k in ipairs({"sliders", "keys", "sections"}) do
+                    if type(State.Store[k]) ~= "table" then State.Store[k] = {} end
+                end
+                State.Store.loaderURL, State.Store.wl = keepURL, keepWL
+                for fname, fields in pairs(type(snap.feats) == "table" and snap.feats or {}) do
+                    local t = C.feat(fname)
+                    if t and type(fields) == "table" then
+                        for k, v in pairs(fields) do
+                            if C.isField(k, t[k], fname) and type(t[k]) == type(v) then t[k] = v end
+                        end
+                    end
+                end
+                if State.AimSync then pcall(State.AimSync) end
+                if State.DodgeSync then pcall(State.DodgeSync) end
+                if State.LoadSliders then pcall(State.LoadSliders) end -- ordinary sliders jump to the profile's positions (and apply them)
+                pcall(C.refresh) -- Advanced / extras controls re-read the feature values
+                SaveStore()
+                Notify("Loaded profile '" .. tostring(snap.name or slot) .. "' (slot " .. slot .. ")")
+            end))
         end
     end)
-    local chkBtn = UI:CreateButton(settPage, "Check keep-after-teleport (shows what works)", Config.Colors.Header)
-    table.insert(State.Connections, chkBtn.MouseButton1Click:Connect(function()
-        local ok, info = QueueRehub()
-        local autoexec = "unknown"
-        if isfile then pcall(function() autoexec = tostring(isfile("../autoexec/judo-autoload.lua") or isfile("autoexec/judo-autoload.lua")) end) end
-        warn("[Judo Hub] keep-after-teleport: " .. tostring(info) .. " | autoexec loader visible from workspace: " .. autoexec)
-        Notify(ok and "Queued - the hub should come back after a teleport" or ("Won't come back: " .. tostring(info)))
-    end))
-    UI:CreateInfo(settPage, "Keeps the hub with you when a game sends you to another place or server. It cannot stay when you quit to the Roblox home screen or close the game - the executor only runs while a game is open, so inject again after rejoining.")
-    UI:CreateInfo(settPage, "Settings save by themselves a moment after every change. These buttons save or wipe them right now.")
-    local saveBtn = UI:CreateButton(settPage, "Save all settings now", Config.Colors.Success)
-    table.insert(State.Connections, saveBtn.MouseButton1Click:Connect(function()
-        if not writefile then Notify("This executor can't save files") return end
-        if State.FlushStore then State.FlushStore() end
-        if State.AimSaveNow then State.AimSaveNow() end
-        Notify("Settings saved")
-    end))
-    local resetBtn = UI:CreateButton(settPage, "Reset saved settings (back to defaults)", Config.Colors.Danger)
-    table.insert(State.Connections, resetBtn.MouseButton1Click:Connect(function()
-        if not writefile then Notify("This executor can't save files") return end
-        pcall(writefile, "judo-hub-settings.json", "{}")
-        pcall(writefile, "judo-aimlock.json", "{}")
-        State.FlushStore = nil -- don't let the unload re-save the old values
-        State.AimSaveNow = nil
-        State.Store = {sliders = {}, keys = {}}
-        Notify("Saved settings wiped - reload the hub to get the defaults")
-    end))
-    UI:CreateKeybind(settPage, "Toggle UI", State.UIKey, function(k) State.UIKey = k end)
-    UI:CreateKeybind(settPage, "Reload hub from file", State.ReloadKey, function(k) State.ReloadKey = k end)
-    UI:CreateInfo(settPage, "Reload swaps in the newest judo-hub.lua from your workspace folder - no need to touch Solara again. If the new file has an error, your current hub keeps running.")
-    local reloadBtn = UI:CreateButton(settPage, "Reload hub now", Config.Colors.Success)
-    table.insert(State.Connections, reloadBtn.MouseButton1Click:Connect(function() ReloadHub() end))
-    local unloadBtn = UI:CreateButton(settPage, "Unload Script", Config.Colors.Danger)
-    table.insert(State.Connections, unloadBtn.MouseButton1Click:Connect(env.JudoUnload))
+
+    -- ---------- INFO PAGE: live status, executor functions, errors, what changed ----------
+    safe("Diagnostics", function()
+        local pg = State.Pages.Diagnostics
+        local ge = (getgenv and getgenv()) or {}
+        local startedAt = tick()
+        UI:CreateInfo(pg, "INFO  -  what this hub is running on, whether anything failed to build, and what's new.")
+        local secLive = UI:CreateSection(pg, "Live status", true)
+        local live = UI:CreateInfo(secLive, "measuring...")
+        local function has(n)
+            if ge[n] ~= nil then return true end
+            local okG, v = pcall(function() return _G[n] end)
+            return okG and v ~= nil
+        end
+        local exName = "unknown"
+        if type(identifyexecutor) == "function" then
+            local okE, a, b = pcall(identifyexecutor)
+            if okE and a then exName = tostring(a) .. (b and (" " .. tostring(b)) or "") end
+        elseif type(getexecutorname) == "function" then
+            local okE, a = pcall(getexecutorname)
+            if okE and a then exName = tostring(a) end
+        end
+        local frames, lastT, fps = 0, tick(), 0
+        table.insert(State.Connections, RunService.Heartbeat:Connect(function() frames += 1 end))
+        task.spawn(function()
+            while State.Active do
+                task.wait(1)
+                local now = tick()
+                fps = frames / math.max(now - lastT, 0.001)
+                frames, lastT = 0, now
+                if pg.Visible then
+                    local ping = "?"
+                    pcall(function() ping = tostring(math.floor(game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)) .. " ms" end)
+                    local url = type(ge.JudoLoaderURL) == "string" and ge.JudoLoaderURL or "(none - Reload falls back to files)"
+                    live.Text = ("FPS %d  |  ping %s  |  players %d  |  hub uptime %d min\nExecutor: %s\nPlace %s  |  settings loaded from: %s\nLoader URL: %s"):format(math.floor(fps + 0.5), ping, #Players:GetPlayers(), math.floor((now - startedAt) / 60), exName, tostring(game.PlaceId), tostring(State.StoreFrom), url:sub(1, 90))
+                end
+            end
+        end)
+
+        local secEnv = UI:CreateSection(pg, "Executor functions", false)
+        local present, missing = {}, {}
+        for _, n in ipairs({"Drawing", "loadstring", "getgenv", "gethui", "writefile", "readfile", "isfile", "setclipboard", "queue_on_teleport", "request", "hookfunction", "getconnections", "newcclosure", "firetouchinterest", "fireclickdetector", "fireproximityprompt", "sethiddenproperty", "setsimulationradius", "getnilinstances", "mousemoverel", "identifyexecutor"}) do
+            if has(n) then present[#present + 1] = n else missing[#missing + 1] = n end
+        end
+        local okH = pcall(function() return game.HttpGet ~= nil end)
+        table.insert(okH and present or missing, "game:HttpGet")
+        UI:CreateInfo(secEnv, "Available: " .. table.concat(present, ", "))
+        UI:CreateInfo(secEnv, "Missing: " .. (#missing > 0 and table.concat(missing, ", ") or "none") .. "\n(features that need a missing function turn themselves off or say so)")
+
+        local secErr = UI:CreateSection(pg, "Build errors and log", false)
+        local errLbl = UI:CreateInfo(secErr, "")
+        local function refreshErr()
+            local lines = {}
+            if #State.UIErrors == 0 then lines[1] = "UI blocks that failed to build: none" else lines[1] = "UI blocks that failed to build: " .. table.concat(State.UIErrors, ", ") .. "  (details in F9)" end
+            local buf = State.LogLines or {}
+            for i = math.max(1, #buf - 11), #buf do lines[#lines + 1] = tostring(buf[i]):sub(1, 140) end
+            errLbl.Text = table.concat(lines, "\n")
+        end
+        refreshErr()
+        local rb = UI:CreateButton(secErr, "Refresh", Config.Colors.Header)
+        table.insert(State.Connections, rb.MouseButton1Click:Connect(refreshErr))
+        local cb = UI:CreateButton(secErr, "Copy the whole log", Config.Colors.Header)
+        table.insert(State.Connections, cb.MouseButton1Click:Connect(function()
+            local okT, txt = pcall(function()
+                local parts = {}
+                for _, l in ipairs(State.LogLines or {}) do parts[#parts + 1] = tostring(l) end
+                return "UI errors: " .. table.concat(State.UIErrors, ", ") .. "\n" .. table.concat(parts, "\n")
+            end)
+            txt = okT and txt or "(log could not be read)"
+            if type(setclipboard) == "function" then
+                Notify(pcall(setclipboard, txt) and "Log copied" or "Clipboard copy failed")
+            else
+                warn(txt)
+                Notify("No clipboard here - log printed to F9")
+            end
+        end))
+
+        local secNew = UI:CreateSection(pg, "What changed in this build", true)
+        UI:CreateInfo(secNew, "- Settings: kept in memory first (survives reloads and teleports while Roblox is open); the file is only a bonus.\n- Settings > Advanced: every number / on-off setting of the combat features, auto-listed, searchable and saved.\n- Settings > Profiles: 3 save slots.\n- Aim extras, ESP extras, Trigger extras: lead and switching, humanize, per-weapon profiles, ESP performance and color modes, trigger bursts.\n- Telekinesis has a Hold mode (objects follow your mouse); Fling ALL can be cancelled by pressing it again.\n- Toasts no longer pile up; colors follow meaning.\n- This Info page.")
+    end)
+
 
     -- ============ POLISH: themes, scale/opacity/resize, favorites, quick bar, animations, setup assistant ============
     local A = State.Features.Appear
@@ -1621,6 +2535,7 @@ local function BuildUI()
             local old = Config.Colors[k]
             if old and old ~= v then list[#list + 1] = {old, v} end
         end
+        pcall(State.PruneTones)
         for _, t in ipairs(State.ToneList or {}) do list[#list + 1] = {t[1], t[2]:Lerp(newC.Card, 0.45), t} end
         local function map(c) for _, p in ipairs(list) do if p[1] == c then return p[2] end end end
         local function fix(d)
@@ -1738,6 +2653,9 @@ local function BuildUI()
         local baseSwitch = SwitchTab
         SwitchTab = function(name)
             baseSwitch(name)
+            if name == "Advanced" or name == "Aim" or name == "Visuals" or name == "Trigger" or name == "Dodge" or name == "Body" or name == "World" or name == "Movement" then
+                if State.AdvRefresh then pcall(State.AdvRefresh) end -- the page you open always shows the feature's real current values
+            end
             pcall(function()
                 local pg = State.Pages[name]
                 if A.Anim and pg and pg.Visible then
@@ -1867,6 +2785,7 @@ local function BuildUI()
                 if State.FlushStore then State.FlushStore() end
                 local pack = {}
                 for k, v in pairs(State.Store) do pack[k] = v end
+                pack.loaderURL = nil
                 if State.AimSaveNow then State.AimSaveNow() end
                 if readfile then
                     local okR, raw = pcall(readfile, "judo-aimlock.json")
@@ -1887,14 +2806,18 @@ local function BuildUI()
         local importBox = UI:CreateTextBox(secBk, "paste exported settings here")
         local importBtn = UI:CreateButton(secBk, "Import pasted settings", Config.Colors.Header)
         table.insert(State.Connections, importBtn.MouseButton1Click:Connect(function()
-            local raw = importBox.Text or ""
-            raw = raw:gsub("^%s+", ""):gsub("%s+$", "")
+            local raw = tostring(importBox.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+            if #raw > 300000 then Notify("Import failed: that text is far too big to be a Judo Hub export") return end
             if raw:sub(1, 9) ~= "JUDOHUB1:" then Notify("That isn't exported Judo Hub text") return end
             local okD, dec = pcall(function() return HttpS:JSONDecode(raw:sub(10)) end)
             if not okD or type(dec) ~= "table" then Notify("Import failed: text is damaged") return end
             local n = 0
-            for _, k in ipairs({"sliders", "keys", "esp", "fovd", "trig", "dodge", "persist", "appear", "ui2"}) do
-                if type(dec[k]) == "table" then State.Store[k] = dec[k] n += 1 end
+            local cp = State.AdvCore and State.AdvCore.copy
+            for _, k in ipairs({"sliders", "keys", "sections", "esp", "fovd", "trig", "dodge", "persist", "appear", "ui2", "adv", "aimprof", "aim", "wl"}) do
+                if type(dec[k]) == "table" then
+                    local clean = cp and cp(dec[k]) or dec[k] -- plain-data copy (numbers / text / true-false / tables only)
+                    if type(clean) == "table" then State.Store[k] = clean n += 1 end
+                end
             end
             if type(dec.aim) == "table" and writefile then pcall(function() writefile("judo-aimlock.json", HttpS:JSONEncode(dec.aim)) end) n += 1 end
             if State.FlushStore then State.FlushStore() end
@@ -2276,50 +3199,158 @@ local function BuildUI()
         if c then SwitchTab(State.LastSub[i] or c[2][1][1]) end
     end
 
-    -- Toasts: colour by meaning (green = on/saved, red = off/failed), no duplicates, at most 5 on screen, a timer line.
+    -- Toasts: part 1's Notify already dedupes, caps the stack and logs. This thin wrapper only picks a colour kind from the
+    -- wording (green = on/saved, red = off/failed) when the caller didn't give one, and passes everything else through.
     safe("Toasts", function()
-        local oldNotify = Notify
-        local lastText, lastAt = nil, 0
-        Notify = function(text)
-            text = tostring(text)
-            if text == lastText and tick() - lastAt < 0.4 then return end
-            lastText, lastAt = text, tick()
-            local holder = State.ToastHolder
-            if not holder or not holder.Parent then return end
-            local okT = pcall(function()
-                local kids = {}
-                for _, c in ipairs(holder:GetChildren()) do if c:IsA("Frame") then kids[#kids + 1] = c end end
-                while #kids >= 5 do table.remove(kids, 1):Destroy() end
-                local low = text:lower()
-                local col = Config.Colors.Accent
-                if low:find("enabled") or low:find("saved") or low:find("applied") or low:find("done") or low:find("copied") or low:find("imported") or low:find("%f[%a]on%f[%A]") then col = Config.Colors.Success end
-                if low:find("disabled") or low:find("fail") or low:find("can't") or low:find("cannot") or low:find("error") or low:find("no character") or low:find("won't") or low:find("%f[%a]off%f[%A]") then col = Config.Colors.Danger end
-                local life = math.clamp(1.8 + #text / 35, 2.2, 5)
-                local toast = Create("Frame", {Parent = holder, Size = UDim2.new(1, 0, 0, #text > 42 and 54 or 40), BackgroundColor3 = Config.Colors.Card, BorderSizePixel = 0, BackgroundTransparency = 1})
-                Create("UICorner", {CornerRadius = UDim.new(0, 8), Parent = toast})
-                local stroke = Create("UIStroke", {Color = col, Thickness = 1, Transparency = 1, Parent = toast})
-                local bar = Create("Frame", {Parent = toast, Size = UDim2.new(0, 3, 1, -14), Position = UDim2.new(0, 6, 0, 7), BackgroundColor3 = col, BorderSizePixel = 0, BackgroundTransparency = 1})
-                Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = bar})
-                local timer = Create("Frame", {Parent = toast, Size = UDim2.new(1, -20, 0, 2), Position = UDim2.new(0, 10, 1, -4), BackgroundColor3 = col, BorderSizePixel = 0, BackgroundTransparency = 1})
-                local label = Create("TextLabel", {Parent = toast, Size = UDim2.new(1, -28, 1, -6), Position = UDim2.new(0, 18, 0, 0), BackgroundTransparency = 1, Text = text, TextColor3 = Config.Colors.Text, TextTransparency = 1, TextSize = 12, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.GothamMedium})
-                local function fade(to)
-                    Tween(toast, 0.25, {BackgroundTransparency = to})
-                    Tween(stroke, 0.25, {Transparency = to == 0 and 0.4 or 1})
-                    Tween(bar, 0.25, {BackgroundTransparency = to})
-                    Tween(timer, 0.25, {BackgroundTransparency = to == 0 and 0.4 or 1})
-                    Tween(label, 0.25, {TextTransparency = to})
-                end
-                fade(0)
-                Tween(timer, life, {Size = UDim2.new(0, 0, 0, 2)})
-                task.delay(life, function()
-                    if not toast.Parent then return end
-                    fade(1)
-                    task.wait(0.3)
-                    toast:Destroy()
-                end)
-            end)
-            if not okT then pcall(oldNotify, text) end
+        local baseNotify = Notify
+        Notify = function(text, kind)
+            if kind == nil then
+                local low = tostring(text):lower()
+                if low:find("disabled") or low:find("fail") or low:find("can't") or low:find("cannot") or low:find("error") or low:find("no character") or low:find("won't") or low:find("%f[%a]off%f[%A]") then kind = "error"
+                elseif low:find("enabled") or low:find("saved") or low:find("applied") or low:find("done") or low:find("copied") or low:find("imported") or low:find("loaded") or low:find("%f[%a]on%f[%A]") then kind = "success" end
+            end
+            return baseNotify(text, kind)
         end
+    end)
+
+    -- ---------- INFO PAGE extras: what is running, session log, badge legend ----------
+    safe("Info extras", function()
+        local pg = State.Pages.Diagnostics
+        if not pg then return end
+        local function isFn(x) return type(x) == "function" end
+        local sec = UI:CreateSection(pg, "What is running", true)
+        local lbl = UI:CreateInfo(sec, "press Refresh")
+        local function refreshLoops()
+            local api = State.LoopAPI
+            if type(api) ~= "table" or not isFn(api.Status) then lbl.Text = "Loop overview isn't available in this build." return end
+            local okS, lines = pcall(api.Status)
+            if okS and type(lines) == "table" then
+                local out = {}
+                for i, l in ipairs(lines) do if i > 30 then break end out[#out + 1] = tostring(l):sub(1, 160) end
+                lbl.Text = table.concat(out, "\n")
+            else
+                lbl.Text = "Could not read the loop list (see F9)."
+            end
+        end
+        local rb = UI:CreateButton(sec, "Refresh the list", Config.Colors.Header)
+        table.insert(State.Connections, rb.MouseButton1Click:Connect(refreshLoops))
+        local sb = UI:CreateButton(sec, "Stop everything that is running (same as PANIC)", Config.Colors.Danger)
+        table.insert(State.Connections, sb.MouseButton1Click:Connect(function()
+            local api = State.LoopAPI
+            if type(api) == "table" and isFn(api.StopAll) then pcall(api.StopAll) else pcall(StopAll) end
+            if State.FunStopAll then pcall(State.FunStopAll) end
+            task.delay(0.3, refreshLoops)
+        end))
+        local secLog = UI:CreateSection(pg, "Session log", false)
+        local logLbl = UI:CreateInfo(secLog, "press Show")
+        local showB = UI:CreateButton(secLog, "Show the last 20 log lines", Config.Colors.Header)
+        table.insert(State.Connections, showB.MouseButton1Click:Connect(function()
+            local api = State.SessionAPI
+            if type(api) ~= "table" or not isFn(api.Dump) then logLbl.Text = "Session log isn't available in this build." return end
+            local okD, lines = pcall(api.Dump, 20)
+            local out = {}
+            if okD and type(lines) == "table" then for _, l in ipairs(lines) do out[#out + 1] = tostring(l):sub(1, 150) end end
+            logLbl.Text = #out > 0 and table.concat(out, "\n") or "(empty)"
+        end))
+        local copyB = UI:CreateButton(secLog, "Copy the whole session log", Config.Colors.Header)
+        table.insert(State.Connections, copyB.MouseButton1Click:Connect(function()
+            local api = State.SessionAPI
+            if type(api) ~= "table" or not isFn(api.Copy) then Notify("Session log isn't available in this build") return end
+            local okC, ok2, msg = pcall(api.Copy)
+            Notify(okC and ok2 and tostring(msg or "Log copied") or ("Can't copy: " .. tostring(okC and msg or ok2)))
+        end))
+        local secKey = UI:CreateSection(pg, "Who can see what  -  the small badges", true)
+        UI:CreateInfo(secKey, "EVERYONE (orange): the effect uses your real character or the shared world, so every player sees it.\nONLY YOU (green): drawn or done on your own screen; other players cannot see it.\nMIXED (yellow): the settings and camera are yours, but the result (a turning character, real clicks) can be seen.\nBadges are a guide based on the feature's type - when in doubt, test with ONE friend first.")
+    end)
+
+    -- ---------- PANIC: always visible (title bar + quick bar), calls the same stop-everything logic ----------
+    safe("Panic bar", function()
+        local function panic()
+            State.SafeCall("panic", function() StopAll() end)
+            if State.FunStopAll then pcall(State.FunStopAll) end
+            pcall(function() local LX = State.Features.LockOn if type(LX.StopExtras) == "function" then LX.StopExtras() end end)
+            for _, k in ipairs({"R3_Hud", "R3_Markers", "R3_Spectate", "Pogo", "Stilts", "Moonwalk", "Copycat"}) do
+                if State.Toggles[k] then pcall(function() State.Toggles[k]:Set(false) end) end
+            end
+        end
+        State.PanicNow = panic
+        local pb = Create("TextButton", {Name = "PanicBtn", Parent = titleBar, Size = UDim2.new(0, 58, 0, 24), Position = UDim2.new(1, -130, 0.5, -13), BackgroundColor3 = Color3.fromRGB(190, 45, 55), Text = "PANIC", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 12, Font = Enum.Font.GothamBold, AutoButtonColor = true, ZIndex = 5})
+        Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = pb})
+        table.insert(State.Connections, pb.MouseButton1Click:Connect(panic))
+        local qb = State.QuickBar
+        if qb then
+            local qp = Create("TextButton", {Name = "QuickPanic", LayoutOrder = 99, Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = Color3.fromRGB(190, 45, 55), Text = "PANIC", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 12, Font = Enum.Font.GothamBold, AutoButtonColor = true, Parent = qb})
+            Create("UIPadding", {Parent = qp, PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)})
+            Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = qp})
+            table.insert(State.Connections, qp.MouseButton1Click:Connect(panic))
+        end
+    end)
+
+    -- ---------- "WHO CAN SEE THIS" badges next to features ----------
+    safe("Badges", function()
+        local BADGE = {
+            everyone = {text = "EVERYONE", col = Color3.fromRGB(235, 150, 60), w = 62},
+            you = {text = "ONLY YOU", col = Color3.fromRGB(70, 190, 130), w = 58},
+            mixed = {text = "MIXED", col = Color3.fromRGB(225, 200, 70), w = 46},
+        }
+        -- first matching rule wins; every word is matched at the START of a word in the lowercase label
+        local RULES = {
+            {"you", {"esp", "fov", "chams", "tracer", "freecam", "remote spy", "watch values", "spectate", "target list", "markers", "target hud", "dump remotes"}},
+            {"everyone", {"fling", "tornado", "spin", "black hole", "synthblox", "telekinesis", "juggle", "limb", "reanim", "vehicle", "fly", "noclip", "walkspeed", "jump power", "infinite jump", "dodge", "invisib", "teleport", "possess", "corpse", "swarm", "stabiliz", "anti-void", "anti-fling", "rescue", "hear test", "loop fire", "auto op", "pogo", "stilts", "moonwalk", "copycat", "follow", "orbit", "visual combo", "voice"}},
+            {"mixed", {"aim", "lock", "trigger"}},
+        }
+        local PAGES = {Aim = 1, Teams = 1, Visuals = 1, Trigger = 1, Dodge = 1, Movement = 1, Players = 1, Target = 1, World = 1, Body = 1, Testing = 1, Advanced = 1}
+        local function classify(label)
+            local low = tostring(label):lower()
+            for _, r in ipairs(RULES) do
+                for _, w in ipairs(r[2]) do
+                    local pat = "%f[%w]" .. w:gsub("[%-%.%(%)%%%+%*%?%[%^%$]", "%%%0")
+                    if low:find(pat) then return r[1] end
+                end
+            end
+            return nil
+        end
+        State.AddBadges = function()
+            for _, e in ipairs(State.Registry or {}) do
+                if not e.badged and e.inst and e.inst.Parent and (e.kind == "CreateToggle" or e.kind == "CreateSection" or e.kind == "CreateButton") then
+                    e.badged = true
+                    local info = State.Resolve and State.Resolve(e)
+                    local okPage = info and info.pname and PAGES[info.pname]
+                    local isOnOff = e.kind == "CreateButton" and e.inst:IsA("TextButton") and e.inst.Text:find(": O[NF]") ~= nil
+                    if okPage and (e.kind ~= "CreateButton" or isOnOff) then
+                        local kind = classify(e.label)
+                        if kind then
+                            local b = BADGE[kind]
+                            local y, xo = 0.5, -56
+                            if e.kind == "CreateSection" then xo = -34 elseif e.kind == "CreateButton" then xo = -8 end
+                            local lbl = Create("TextLabel", {Name = "JudoBadge", Parent = e.inst, Size = UDim2.fromOffset(b.w, 13), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xo, y, 0), BackgroundColor3 = b.col, BackgroundTransparency = 0.2, Text = b.text, TextColor3 = Color3.fromRGB(12, 14, 20), TextSize = 9, Font = Enum.Font.GothamBold, ZIndex = 6, Active = false})
+                            Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = lbl})
+                        end
+                    end
+                end
+            end
+        end
+        State.AddBadges()
+    end)
+
+    -- ---------- FIRST-RUN WELCOME: a toast and a gentle glow on the Setup Assistant button; never a blocking window ----------
+    safe("Welcome", function()
+        local btn = State.AssistBtn
+        if not btn or A.WizDone then return end
+        task.delay(1.5, function()
+            if State.Active and not A.WizDone then Notify("Welcome! New here? Press 'Setup Assistant' (bottom-left) for a one-minute guided setup. Nothing is blocking the window.") end
+        end)
+        local glow = Create("UIStroke", {Color = Color3.fromRGB(255, 255, 255), Thickness = 2, Transparency = 0.8, Parent = btn})
+        task.spawn(function()
+            for _ = 1, 10 do
+                if not State.Active or A.WizDone or not btn.Parent then break end
+                Tween(glow, 0.6, {Transparency = 0.05})
+                task.wait(0.7)
+                Tween(glow, 0.6, {Transparency = 0.8})
+                task.wait(0.7)
+            end
+            if glow.Parent then glow:Destroy() end
+        end)
     end)
 
     -- Final safety net: if some block failed, say so; make sure a real page and the window are showing.
@@ -2483,6 +3514,21 @@ env.JudoUnload = function()
     Features:ToggleJumpPower(false)
     Features:ToggleFling(false)
     pcall(StopLockOn) pcall(StopLockEsp) pcall(StopTeamScan) pcall(StopVisuals) pcall(StopDodge) pcall(StopInvis)
+    if State.FunStopAll then pcall(State.FunStopAll) end
+    pcall(function() local LX = State.Features.LockOn if type(LX.StopExtras) == "function" then LX.StopExtras() end end)
+    pcall(function() local FZ = State.FollowAPI and State.FollowAPI.State if type(FZ) == "table" then FZ.On = false FZ.Gen = (FZ.Gen or 0) + 1 end end)
+    -- every Gen-guarded loop: switch it off and bump its Gen so it exits on its next frame
+    pcall(function()
+        for _, n in ipairs({"Telekinesis", "Vehicle", "Voice", "Spin", "Synth", "BlackHole"}) do
+            local x = State.Features[n]
+            if x then x.On = false x.Gen = (x.Gen or 0) + 1 end
+        end
+        local Tr = State.Features.Troll
+        if Tr then Tr.Raining = false Tr.RainGen = (Tr.RainGen or 0) + 1 Tr.FlingAllOn = false Tr.FlingAllGen = (Tr.FlingAllGen or 0) + 1 end
+        if State.Features.Synth then State.Features.Synth.JumpPending = false end
+        if Stabilizer then Stabilizer.On = false Stabilizer.Gen = (Stabilizer.Gen or 0) + 1 end
+    end)
+    if State.Features.Freecam and State.Features.Freecam.Enabled then pcall(SetFreecam, false) end
     pcall(function() RunService:UnbindFromRenderStep("JudoSynthJump") end)
     for _, conn in pairs(State.Connections) do if conn then conn:Disconnect() end end
     if State.NoclipCache then

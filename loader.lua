@@ -3,6 +3,16 @@
 local BASE = "https://raw.githubusercontent.com/Ju12224/judo-hub/main/"
 local PARTS = {"judo-hub-1-core.lua", "judo-hub-2-aim-team.lua", "judo-hub-3-dodge-tools.lua", "judo-hub-4-ui.lua"}
 
+-- wait for the game and the local player: right after a teleport they can be missing for a moment
+if not game:IsLoaded() then game.Loaded:Wait() end
+repeat task.wait() until game:GetService("Players").LocalPlayer
+local function tell(msg)
+    warn("[Judo loader] " .. msg)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {Title = "Judo Hub", Text = msg, Duration = 8})
+    end)
+end
+
 local genv = getgenv and getgenv() or _G
 genv.JudoLoaderURL = BASE .. "loader.lua" -- the hub uses this to reload itself and to come back after a server hop
 
@@ -16,7 +26,7 @@ for i, name in ipairs(PARTS) do
         task.wait(0.5)
     end
     if not body then
-        warn("[Judo loader] could not download " .. name)
+        tell("could not download " .. name .. " - check your connection")
         return
     end
     chunks[i] = body
@@ -24,7 +34,9 @@ end
 
 local fn, err = loadstring(table.concat(chunks, "\n"))
 if not fn then
-    warn("[Judo loader] the downloaded script has an error: " .. tostring(err))
+    tell("the downloaded script has an error (see F9): " .. tostring(err):sub(1, 120))
+    warn("[Judo loader] " .. tostring(err))
     return
 end
-fn()
+local okRun, runErr = pcall(fn)
+if not okRun then tell("the hub crashed while starting (see F9): " .. tostring(runErr):sub(1, 120)) warn("[Judo loader] " .. tostring(runErr)) end

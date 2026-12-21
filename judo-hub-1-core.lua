@@ -60,18 +60,18 @@ local State = {
     Rebinding = false,
     ActiveRebind = nil,
     Features = {
-        Fly = {Enabled = false, Speed = Config.Defaults.FlySpeed, Key = Config.Defaults.FlyKey},
+        Fly = {Enabled = false, Speed = Config.Defaults.FlySpeed, Key = Config.Defaults.FlyKey, SprintKey = Enum.KeyCode.LeftShift, SprintMult = 2},
         Noclip = {Enabled = false, Key = Config.Defaults.NoclipKey, OriginalCollisions = {}},
         WalkSpeed = {Enabled = false, Value = Config.Defaults.WalkSpeed, Original = 16},
         JumpPower = {Enabled = false, Value = Config.Defaults.JumpPower, Original = 50, OriginalHeight = 7.2},
         InfJump = {Enabled = false},
         Fling = {Enabled = false, Key = Enum.KeyCode.Unknown, Busy = false, AutoNoclip = false, Gen = 0},
-        Troll = {JuggleGen = 0, Juggling = nil, SizeScale = 1, SizeOrig = nil, SizeChar = nil, Raining = false, RainGen = 0, RainFreecam = false},
+        Troll = {JuggleGen = 0, Juggling = nil, SizeScale = 1, SizeOrig = nil, SizeChar = nil, Raining = false, RainGen = 0, RainFreecam = false, RainSafe = true, RainHold = 1.4},
         Freecam = {Enabled = false, Gen = 0, PrevType = nil, WatchPlayer = nil},
         Reanim = {Enabled = false, Gen = 0, Swarm = {}, Mode = "follow", Folder = nil, CorpseOn = false, CorpseGen = 0, PossessOn = false, PossessGen = 0},
-        Telekinesis = {On = false, Gen = 0, Mode = "orbit", Max = 40, Reach = 75, Grabbed = {}, Origins = {}, WordPoints = {}, OwnedOnly = false, StatusLabel = nil},
+        Telekinesis = {On = false, Gen = 0, Mode = "orbit", Max = 40, Reach = 75, Grabbed = {}, Origins = {}, WordPoints = {}, OwnedOnly = false, StatusLabel = nil, ThrowOnClick = false, ThrowSpeed = 220, ThrowCount = 3},
         Vehicle = {On = false, Gen = 0, Mode = "carry", Seat = nil},
-        VisualCombo = {Running = false, Gen = 0, Target = nil},
+        VisualCombo = {Running = false, Gen = 0, Target = nil, Busy = false},
         Voice = {On = false, Gen = 0, Analyzers = {}, Threshold = 0.05, LastReact = 0, Reacting = false, StatusLabel = nil},
         LockOn = {On = false, Gen = 0, Target = nil, AimPart = nil, Pinned = nil, Part = "Auto", Cam = true, Face = true, Cleanup = nil, IgnoreTeam = true, IgnoreFriends = false, Scan360 = true, Range = 1000, Mode = "Smart", WCenter = 1, WDist = 0.6, WHealth = 0.4, WThreat = 0.5, PingComp = true, Ping = 0, Vel = Vector3.zero, Fov = 900, Wall = false, Smooth = 1, Predict = 0.1, ZoomOnly = false, ZoomFov = 50, Hold = false, Sticky = true, Banned = {}, Info = nil, NextKey = Enum.KeyCode.Unknown, TeamMarks = {}, EnemyMarks = {}, Hurt = {}, Scanning = false, ScanCleanup = nil, OnMarks = nil, Learn = true, Squad = false, Near = {}, UnknownTeam = "enemy", BulletSpeed = 0, EspOn = false, EspGen = 0, EspCleanup = nil},
         Spin = {On = false, Gen = 0, Speed = 30},
@@ -894,51 +894,264 @@ end
 -- FEATURES
 local Features = {}
 
+-- Noclip helpers (kept on State so they cost no top-level locals).
+-- HrpBlocked(char, cf): would your body at cf be INSIDE solid map geometry? (terrain and other players ignored)
+State.HrpBlocked = function(char, cf)
+    local op = OverlapParams.new()
+    op.FilterType = Enum.RaycastFilterType.Exclude
+    op.FilterDescendantsInstances = {char}
+    local ok, hits = pcall(function() return workspace:GetPartBoundsInBox(cf, Vector3.new(2.4, 4.4, 1.4), op) end)
+    if not ok or type(hits) ~= "table" then return false end
+    for _, p in ipairs(hits) do
+        local m = p:FindFirstAncestorOfClass("Model")
+        if p.CanCollide and not p:IsA("Terrain") and not (m and m:FindFirstChildOfClass("Humanoid")) then
+            return true
+        end
+    end
+    return false
+end
+State.FallY = function()
+    local ok, v = pcall(function() return workspace.FallenPartsDestroyHeight end)
+    if ok and type(v) == "number" and v > -1e6 then return v end
+    return -500
+end
+
+-- FRIEND WHITELIST: players listed here (typed names, and optionally your Roblox friends) are never picked or
+-- hit by Fling All, Fling, Pin/Juggle, Visual combo, Possess, Telekinesis attack, limb rain/missiles or vehicle yeet.
+-- State.Features.Whitelist = {Enabled = true, Friends = false}; names are matched against Name AND DisplayName
+-- (case-insensitive). API: State.WLHas(player) -> bool, State.WLToggle(playerOrName) -> now-listed bool,
+-- State.WLSetFriends(bool), State.WLSetEnabled(bool), State.WLSetNames("a, b, c"), State.WLText() -> "a, b".
+do
+    local WL = {Enabled = true, Friends = false}
+    State.Features.Whitelist = WL
+    local names = {}
+    local friendCache = setmetatable({}, {__mode = "k"})
+    local function key(x)
+        local raw
+        if typeof(x) == "Instance" and x:IsA("Player") then raw = x.Name else raw = tostring(x or "") end
+        return (raw:match("^%s*(.-)%s*$") or ""):lower()
+    end
+    local function save()
+        local list = {}
+        for n in pairs(names) do list[#list + 1] = n end
+        table.sort(list)
+        State.Store.wl = {names = table.concat(list, ","), friends = WL.Friends, enabled = WL.Enabled}
+        SaveStore()
+    end
+    local function parse(str)
+        names = {}
+        for part in tostring(str or ""):gmatch("[^,;\n]+") do
+            local k = key(part)
+            if k ~= "" then names[k] = true end
+        end
+    end
+    local saved = State.Store.wl
+    if type(saved) == "table" then
+        if type(saved.names) == "string" then parse(saved.names) end
+        if type(saved.friends) == "boolean" then WL.Friends = saved.friends end
+        if type(saved.enabled) == "boolean" then WL.Enabled = saved.enabled end
+    end
+    local function isFriend(pl) -- may yield once per player (cached afterwards)
+        local c = friendCache[pl]
+        if c ~= nil then return c end
+        local ok, r = pcall(function() return Players.LocalPlayer:IsFriendsWith(pl.UserId) end)
+        if ok then
+            friendCache[pl] = (r == true)
+            return r == true
+        end
+        friendCache[pl] = false
+        task.delay(15, function() friendCache[pl] = nil end) -- network hiccup: ask again later
+        return false
+    end
+    State.WLHas = function(pl)
+        if not WL.Enabled or typeof(pl) ~= "Instance" or pl == Players.LocalPlayer then return false end
+        if names[key(pl)] or names[(pl.DisplayName or ""):lower()] then return true end
+        if WL.Friends then return isFriend(pl) end
+        return false
+    end
+    State.WLToggle = function(x)
+        local k = key(x)
+        if k == "" then return false end
+        if names[k] then names[k] = nil else names[k] = true end
+        save()
+        return names[k] == true
+    end
+    State.WLSetNames = function(str) parse(str) save() end
+    State.WLText = function()
+        local list = {}
+        for n in pairs(names) do list[#list + 1] = n end
+        table.sort(list)
+        return table.concat(list, ", ")
+    end
+    State.WLSetFriends = function(v)
+        WL.Friends = v and true or false
+        save()
+        if WL.Friends then -- warm the cache so the first Fling All already knows who your friends are
+            task.spawn(function() for _, pl in ipairs(Players:GetPlayers()) do if pl ~= Players.LocalPlayer then isFriend(pl) end end end)
+        end
+    end
+    State.WLSetEnabled = function(v) WL.Enabled = v and true or false save() end
+    if WL.Friends then State.WLSetFriends(true) end
+end
+
+-- FLY: smooth acceleration + braking (hover when you let go), Shift = 2x boost, leans into movement, and on
+-- disable you are stood upright with your speed cancelled (safe landing). The per-frame input code in the main
+-- loop still writes State.Constraints.LV.VectorVelocity / AO.CFrame: those two are small proxies that feed the
+-- smoother below, the real constraints live in Constraints.RealLV / RealAO. Only your own body moves, so
+-- everyone sees it.
 function Features:ToggleFly(val)
-    -- Already in the requested state? (After a respawn the old constraints are gone, so check they're still parented.)
-    local flyIntact = State.Constraints.Att ~= nil and State.Constraints.Att.Parent ~= nil
-    if val and State.Features.Fly.Enabled and flyIntact then return end
-    if not val and not State.Features.Fly.Enabled then return end
-    State.Features.Fly.Enabled = val
+    val = val and true or false
+    local FF = State.Features.Fly
+    local C = State.Constraints
     local char, hrp, hum = GetChar()
-    if not val then
-        if State.Constraints.LV then State.Constraints.LV:Destroy() end
-        if State.Constraints.AO then State.Constraints.AO:Destroy() end
-        if State.Constraints.Att then State.Constraints.Att:Destroy() end
+    -- intact = the constraints still sit in the CURRENT body (after a respawn the old ones are orphaned: rebuild)
+    local flyIntact = hrp ~= nil and C.Att ~= nil and C.Att.Parent == hrp and C.RealLV ~= nil and C.RealLV.Parent == hrp
+    if val and FF.Enabled and flyIntact then return end
+    if not val and not FF.Enabled then return end
+    local function teardown()
+        local c = State.Constraints
+        if c.Conn then pcall(function() c.Conn:Disconnect() end) end
+        for _, k in ipairs({"RealLV", "RealAO", "Att"}) do
+            if c[k] then pcall(function() c[k]:Destroy() end) end
+        end
         State.Constraints = {}
-        if hum then hum.PlatformStand = false end
+    end
+    if not val then
+        FF.Enabled = false
+        teardown()
+        if hrp and hrp.Parent then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            local look = hrp.CFrame.LookVector
+            local flat = Vector3.new(look.X, 0, look.Z)
+            if flat.Magnitude > 0.01 then hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat) end -- stand upright
+        end
+        if hum then
+            hum.PlatformStand = false
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end) -- lands normally, no stuck ragdoll
+        end
         SyncToggle("Fly", false)
         Notify("Fly Disabled")
         return
     end
-    if not hrp or not hum then return end
+    if not hrp or not hum then
+        if not FF.Enabled then SyncToggle("Fly", false) Notify("Fly: no character yet") end
+        return
+    end
+    teardown() -- stale pieces from before a respawn
+    FF.Enabled = true
     local att = Create("Attachment", {Parent = hrp, Name = "JudoFlyAtt"})
     local lv = Create("LinearVelocity", {Parent = hrp, Attachment0 = att, VelocityConstraintMode = Enum.VelocityConstraintMode.Vector, RelativeTo = Enum.ActuatorRelativeTo.World, VectorVelocity = Vector3.zero, MaxForce = math.huge})
-    local ao = Create("AlignOrientation", {Parent = hrp, Attachment0 = att, Mode = Enum.OrientationAlignmentMode.OneAttachment, RigidityEnabled = false, MaxTorque = math.huge, Responsiveness = 200, CFrame = hrp.CFrame})
-    State.Constraints = {LV = lv, AO = ao, Att = att}
+    local ao = Create("AlignOrientation", {Parent = hrp, Attachment0 = att, Mode = Enum.OrientationAlignmentMode.OneAttachment, RigidityEnabled = false, MaxTorque = math.huge, Responsiveness = 60, CFrame = hrp.CFrame})
+    local target, smooth = Vector3.zero, Vector3.zero
+    local lvProxy = setmetatable({}, {
+        __index = function(_, k)
+            if k == "VectorVelocity" then return target end
+            if k == "Destroy" then return function() pcall(function() lv:Destroy() end) end end
+            return lv[k]
+        end,
+        __newindex = function(_, k, v)
+            if k == "VectorVelocity" then target = v else lv[k] = v end
+        end,
+    })
+    local aoProxy = setmetatable({}, {
+        __index = function(_, k)
+            if k == "Destroy" then return function() pcall(function() ao:Destroy() end) end end
+            return ao[k]
+        end,
+        __newindex = function(_, k, v)
+            if k == "CFrame" then
+                local lk = v.LookVector
+                local flat = Vector3.new(lk.X, 0, lk.Z)
+                if flat.Magnitude < 0.01 then flat = hrp.CFrame.LookVector * Vector3.new(1, 0, 1) end
+                if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+                local lean = math.clamp(smooth.Magnitude / math.max(FF.Speed, 1), 0, 1) * math.rad(30)
+                ao.CFrame = CFrame.lookAt(Vector3.zero, flat) * CFrame.Angles(-lean, 0, 0)
+            else
+                ao[k] = v
+            end
+        end,
+    })
+    local conn = RunService.Heartbeat:Connect(function(dt)
+        if not lv.Parent then return end
+        local sk = FF.SprintKey
+        local sprint = typeof(sk) == "EnumItem" and sk ~= Enum.KeyCode.Unknown and (State.KeysDown[sk] or UserInputService:IsKeyDown(sk))
+        local want = target * (sprint and (tonumber(FF.SprintMult) or 2) or 1)
+        local rate = (want.Magnitude > 0.1) and 7 or 10 -- speed up a bit slower than you brake
+        smooth = smooth:Lerp(want, 1 - math.exp(-dt * rate))
+        if smooth.Magnitude < 0.05 and want.Magnitude < 0.05 then smooth = Vector3.zero end
+        lv.VectorVelocity = smooth
+    end)
+    State.Constraints = {LV = lvProxy, AO = aoProxy, Att = att, RealLV = lv, RealAO = ao, Conn = conn}
     hum.PlatformStand = true
     SyncToggle("Fly", true)
-    Notify("Fly Enabled")
+    Notify("Fly Enabled (" .. ((typeof(FF.SprintKey) == "EnumItem" and FF.SprintKey ~= Enum.KeyCode.Unknown) and FF.SprintKey.Name or "no sprint key") .. " = boost)")
 end
 
+-- NOCLIP: walk through walls (own body only, others see you pass through). Turning it OFF is safe: if you are
+-- inside a wall you are lifted out to the nearest free spot (or put back at your last safe spot), and while it
+-- is on a watcher pulls you back from the void if you fall out of the map.
 function Features:ToggleNoclip(val)
-    if val == State.Features.Noclip.Enabled then return end
-    State.Features.Noclip.Enabled = val
+    val = val and true or false
+    local N = State.Features.Noclip
+    if val == N.Enabled then return end
+    N.Enabled = val
+    N.Gen = (N.Gen or 0) + 1
+    local gen = N.Gen
     if not val then
-        for part, canCollide in pairs(State.Features.Noclip.OriginalCollisions) do
+        local moved = false
+        local char, hrp = GetChar()
+        if char and hrp and hrp.Parent then
+            local void = hrp.Position.Y < State.FallY() + 80
+            if void and N.LastSafe then
+                hrp.CFrame = N.LastSafe moved = true
+            elseif State.HrpBlocked(char, hrp.CFrame) then
+                for i = 1, 40 do
+                    local cf = hrp.CFrame + Vector3.new(0, i * 3, 0)
+                    if not State.HrpBlocked(char, cf) then hrp.CFrame = cf moved = true break end
+                end
+                if not moved and N.LastSafe then hrp.CFrame = N.LastSafe moved = true end
+            end
+            if moved then
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+            end
+        end
+        for part, canCollide in pairs(N.OriginalCollisions) do
             if part and part.Parent then part.CanCollide = canCollide end
         end
-        State.Features.Noclip.OriginalCollisions = {}
-        Notify("Noclip Disabled")
+        N.OriginalCollisions = {}
+        Notify(moved and "Noclip Disabled (moved you out of the wall)" or "Noclip Disabled")
     else
         Notify("Noclip Enabled")
+        local char0, hrp0 = GetChar()
+        N.LastSafe = hrp0 and hrp0.CFrame or nil
+        task.spawn(function()
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            while State.Active and N.Enabled and N.Gen == gen do
+                task.wait(0.2)
+                local char, hrp = GetChar()
+                if char and hrp and hrp.Parent then
+                    if hrp.Position.Y < State.FallY() + 80 and N.LastSafe then
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                        hrp.CFrame = N.LastSafe
+                        Notify("Noclip: pulled you back from the void")
+                    else
+                        rp.FilterDescendantsInstances = {char}
+                        local hit = workspace:Raycast(hrp.Position, Vector3.new(0, -8, 0), rp)
+                        if hit and not State.HrpBlocked(char, hrp.CFrame) then N.LastSafe = hrp.CFrame end
+                    end
+                end
+            end
+        end)
     end
     SyncToggle("Noclip", val)
 end
 
 function Features:ToggleWalkSpeed(val)
     local _, _, hum = GetChar()
-    if not hum then return end
+    if not hum then State.Features.WalkSpeed.Enabled = val and true or false SyncToggle("WalkSpeed", State.Features.WalkSpeed.Enabled) return end -- applied on respawn
     local wasEnabled = State.Features.WalkSpeed.Enabled
     -- Set the flag BEFORE changing WalkSpeed, so the "game changed my speed" listener doesn't undo a disable.
     State.Features.WalkSpeed.Enabled = val
@@ -953,7 +1166,7 @@ end
 
 function Features:ToggleJumpPower(val)
     local _, _, hum = GetChar()
-    if not hum then return end
+    if not hum then State.Features.JumpPower.Enabled = val and true or false SyncToggle("JumpPower", State.Features.JumpPower.Enabled) return end -- applied on respawn
     local wasEnabled = State.Features.JumpPower.Enabled
     -- Set the flag BEFORE changing values, so the "game changed my jump" listener doesn't undo a disable.
     State.Features.JumpPower.Enabled = val
@@ -975,6 +1188,7 @@ function Features:ToggleJumpPower(val)
 end
 
 function Features:ToggleFling(val)
+    val = val and true or false
     if val == State.Features.Fling.Enabled then return end
     State.Features.Fling.Enabled = val
     if val then
@@ -988,11 +1202,12 @@ function Features:ToggleFling(val)
             local nudge = 0.1
             while running() do
                 RunService.Heartbeat:Wait()
-                local _, hrp = GetChar()
-                if hrp and running() then
+                local _, hrp, hum = GetChar()
+                if hrp and hum and hum.Health > 0 and not hum.Sit and running() then
                     -- Spike your velocity right after physics (others' collisions with you use this huge value),
                     -- then put it back before your own next physics step so YOU don't get launched.
                     local v = hrp.AssemblyLinearVelocity
+                    if v ~= v or v.Magnitude > 250 then v = Vector3.zero end -- never feed a NaN / runaway speed back in
                     hrp.AssemblyLinearVelocity = v * 10000 + Vector3.new(0, 10000, 0)
                     hrp.AssemblyAngularVelocity = Vector3.new(0, 1000000, 0) -- spin-whip: real fling scripts use angular velocities in the millions - this is what makes the hit strong
                     RunService.RenderStepped:Wait()
@@ -1003,6 +1218,9 @@ function Features:ToggleFling(val)
                     nudge = -nudge -- tiny up/down wobble keeps your position updates flowing to the server
                 end
             end
+            -- loop ended (toggled off / unloaded): make sure you are not left spinning
+            local _, h = GetChar()
+            if h and h.Parent then h.AssemblyAngularVelocity = Vector3.zero end
         end)
         local warnMsg = State.Features.Fly.Enabled and " (turn Fly off or it won't fling)"
             or State.Features.Noclip.Enabled and " (turn Noclip off or it won't fling)" or ""
@@ -1018,11 +1236,16 @@ local function TeleportTo(p)
     local tHrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then Notify("You have no character") return end
     if not tHrp then Notify(p.DisplayName .. " has no character") return end
+    hrp.AssemblyLinearVelocity = Vector3.zero
     hrp.CFrame = tHrp.CFrame * CFrame.new(0, 0, 3) -- 3 studs behind them
     Notify("Teleported to " .. p.DisplayName)
 end
 
-local function FlingPlayer(p)
+-- Fling one player: ride them with fling on for up to 3s, then put you back where you were. abort() (optional)
+-- is polled each frame so Fling-All can be cancelled mid-way.
+local function FlingPlayer(p, abort)
+    if p == Players.LocalPlayer then return end
+    if State.WLHas(p) then Notify(p.DisplayName .. " is on your friend whitelist - skipped") return end
     if State.Features.Fling.Busy then Notify("Already flinging") return end
     local _, hrp = GetChar()
     local tChar = p.Character
@@ -1046,63 +1269,104 @@ local function FlingPlayer(p)
     -- stuck on "Already flinging" and fly/noclip never come back).
     local ok, err = pcall(function()
         local start = tick()
-        -- Stop early if they leave, die, respawn, or the script is unloaded.
-        while tick() - start < 3 and State.Active and p.Parent and tHrp.Parent and tHum.Health > 0 and hrp.Parent do
+        -- Stop early if they leave, die, respawn, you die, or the script is unloaded / the caller aborts.
+        while tick() - start < 3 and State.Active and p.Parent and tHrp.Parent and tHum.Health > 0 and hrp.Parent
+            and not (abort and abort()) do
             RunService.Heartbeat:Wait()
             local jitter = Vector3.new(math.random(-1, 1), 0, math.random(-1, 1)) * 0.1
             hrp.CFrame = tHrp.CFrame * CFrame.new(jitter)
         end
     end)
     if not ok then warn("[Judo Hub] fling error: " .. tostring(err)) end
-    if not wasEnabled then Features:ToggleFling(false) end
+    pcall(function() if not wasEnabled then Features:ToggleFling(false) end end)
     task.wait(0.1) -- let the fling loop finish its last frame before putting you back
-    if hrp.Parent then
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        hrp.AssemblyAngularVelocity = Vector3.zero
-        hrp.CFrame = oldCF
-    end
-    if wasNoclip and State.Active then Features:ToggleNoclip(true) end
-    if wasFlying and State.Active then Features:ToggleFly(true) end
+    pcall(function()
+        if hrp.Parent then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hrp.CFrame = oldCF
+        end
+    end)
+    if wasNoclip and State.Active then pcall(function() Features:ToggleNoclip(true) end) end
+    if wasFlying and State.Active then pcall(function() Features:ToggleFly(true) end) end
     State.Features.Fling.Busy = false
 end
 
 -- ===== TROLL PACK: fling-all, juggle, giant/tiny size, limb scatter =====
 
 -- Fling every other player, one after another (you can only be in one spot, so it's sequential).
+-- Press the button again while it runs to cancel (you are put back where you started).
 local function FlingAll()
+    local T = State.Features.Troll
+    if T.FlingAllOn then
+        T.FlingAllOn = false
+        T.FlingAllGen = (T.FlingAllGen or 0) + 1
+        Notify("Fling all cancelled")
+        return
+    end
+    T.FlingAllOn = true
+    T.FlingAllGen = (T.FlingAllGen or 0) + 1
+    local gen = T.FlingAllGen
+    local function aborted() return not State.Active or T.FlingAllGen ~= gen end
     task.spawn(function()
+        local n = 0
         for _, p in ipairs(Players:GetPlayers()) do
-            if not State.Active then break end
-            if p ~= Players.LocalPlayer and p.Character then FlingPlayer(p) end
+            if aborted() then break end
+            if p ~= Players.LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart") and not State.WLHas(p) then
+                while State.Features.Fling.Busy and not aborted() do task.wait(0.1) end
+                if aborted() then break end
+                -- pcall: one bad target (left mid-fling, etc.) must not wedge FlingAllOn on "running" forever
+                local okf, errf = pcall(FlingPlayer, p, aborted)
+                if not okf then warn("[Judo Hub] fling-all error: " .. tostring(errf)) end
+                n = n + 1
+                task.wait(0.25)
+            end
         end
+        if T.FlingAllGen == gen then T.FlingAllOn = false end
+        if not aborted() then Notify(n > 0 and ("Fling all done (" .. n .. " players)") or "Fling all: nobody else to fling") end
     end)
 end
 
 -- Juggle: ride on top of a target with the fling velocity-spikes on, so they never get to land.
+-- Switching target while juggling hands over smoothly; your fly/noclip/fling/position are restored once at the end.
 local function ToggleJuggle(p)
     local T = State.Features.Troll
+    if not p or p == Players.LocalPlayer then return false end
+    local prev = T.Juggling
     T.JuggleGen += 1
-    if T.Juggling == p then T.Juggling = nil Notify("Juggle off") return false end
+    if prev == p then T.Juggling = nil Notify("Juggle off") return false end
+    if State.WLHas(p) then
+        T.JuggleGen -= 1 -- undo the bump above: the current juggle (if any) carries on untouched
+        Notify(p.DisplayName .. " is on your friend whitelist - skipped")
+        return prev ~= nil
+    end
     T.Juggling = p
     local myGen = T.JuggleGen
-    local wasFly = State.Features.Fly.Enabled if wasFly then Features:ToggleFly(false) end
-    local wasNoclip = State.Features.Noclip.Enabled if wasNoclip then Features:ToggleNoclip(false) end
-    local wasFling = State.Features.Fling.Enabled if not wasFling then Features:ToggleFling(true) end
+    if not T.Saved then -- first target of this session: remember how to put you back
+        local _, hrp0 = GetChar()
+        T.Saved = {fly = State.Features.Fly.Enabled, noclip = State.Features.Noclip.Enabled, fling = State.Features.Fling.Enabled, cf = hrp0 and hrp0.CFrame}
+        if T.Saved.fly then Features:ToggleFly(false) end
+        if T.Saved.noclip then Features:ToggleNoclip(false) end
+        if not T.Saved.fling then Features:ToggleFling(true) end
+    end
+    local saved = T.Saved
     Notify("Juggling " .. p.DisplayName)
     task.spawn(function()
-        local _, hrp = GetChar()
-        local oldCF = hrp and hrp.CFrame
         while State.Active and T.Juggling == p and T.JuggleGen == myGen and p.Parent do
             RunService.Heartbeat:Wait()
             local _, h = GetChar()
             local tHrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
             if h and tHrp then h.CFrame = tHrp.CFrame end
         end
-        if not wasFling and State.Active then Features:ToggleFling(false) end
-        if wasFly and State.Active then Features:ToggleFly(true) end
-        if wasNoclip and State.Active then Features:ToggleNoclip(true) end
+        if T.JuggleGen ~= myGen and T.Juggling ~= nil then return end -- a newer target took over; it restores at the end
+        if T.JuggleGen == myGen then T.Juggling = nil end
+        if T.Saved == saved then T.Saved = nil end
+        if not State.Active then return end
+        pcall(function() if not saved.fling then Features:ToggleFling(false) end end)
+        pcall(function() if saved.fly then Features:ToggleFly(true) end end)
+        pcall(function() if saved.noclip then Features:ToggleNoclip(true) end end)
         local _, h2 = GetChar()
-        if h2 and oldCF then h2.AssemblyLinearVelocity = Vector3.zero h2.CFrame = oldCF end
+        if h2 and saved.cf then h2.AssemblyLinearVelocity = Vector3.zero h2.AssemblyAngularVelocity = Vector3.zero h2.CFrame = saved.cf end
     end)
     return true
 end
@@ -1144,7 +1408,7 @@ local function TrollNearest()
     if not hrp then return nil end
     local best, bestD = nil, math.huge
     for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= Players.LocalPlayer and p.Character then
+        if p ~= Players.LocalPlayer and p.Character and not State.WLHas(p) then
             local h = p.Character:FindFirstChild("HumanoidRootPart")
             if h then
                 local d = (h.Position - hrp.Position).Magnitude
@@ -1157,6 +1421,75 @@ end
 
 -- Limb rain: your scattered limbs are unanchored parts you own, so they fall and collide. TP above
 -- the nearest player, scatter, respawn for a fresh set, repeat = a downpour of body parts on them.
+-- SAFE LIMB DETACH (for limb rain that does not kill you): joints that touch HumanoidRootPart stay, every
+-- other Motor6D is removed so each limb is its own physics piece (others see them fall), and RequiresNeck is
+-- switched off so the humanoid does not die from losing its neck. Returns restore(): puts each limb back on its
+-- joint (original collision flags too). If anything about the put-back fails you are respawned instead of left broken.
+State.LimbDetach = function(char)
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and hrp and hum.Health > 0) then return nil end
+    local recs = {}
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("Motor6D") and d.Part0 and d.Part1 and d.Part0 ~= hrp and d.Part1 ~= hrp then
+            recs[#recs + 1] = {inst = d, Name = d.Name, P0 = d.Part0, P1 = d.Part1, C0 = d.C0, C1 = d.C1, Parent = d.Parent, CC = d.Part1.CanCollide}
+        end
+    end
+    if #recs == 0 then return nil end
+    local oldNeck = hum.RequiresNeck
+    pcall(function() hum.RequiresNeck = false end)
+    for _, r in ipairs(recs) do pcall(function() r.inst:Destroy() end) end
+    for _, r in ipairs(recs) do
+        pcall(function()
+            r.P1.CanCollide = true
+            r.P1.AssemblyLinearVelocity = Vector3.new(math.random(-60, 60), math.random(20, 70), math.random(-60, 60))
+            r.P1.AssemblyAngularVelocity = Vector3.new(math.random(-40, 40), math.random(-40, 40), math.random(-40, 40))
+        end)
+    end
+    local done = false
+    return function()
+        if done then return true end
+        done = true
+        local alive = char.Parent ~= nil and hrp.Parent ~= nil and hum.Parent ~= nil and hum.Health > 0
+        if not alive then return false end
+        local ok = pcall(function()
+            local placed = {[hrp] = true}
+            for _ = 1, 12 do -- place limbs outward from the root, parent before child
+                local progress = false
+                for _, r in ipairs(recs) do
+                    if placed[r.P0] and not placed[r.P1] then
+                        r.P1.AssemblyLinearVelocity = Vector3.zero
+                        r.P1.AssemblyAngularVelocity = Vector3.zero
+                        r.P1.CFrame = r.P0.CFrame * r.C0 * r.C1:Inverse()
+                        placed[r.P1] = true
+                        progress = true
+                    end
+                end
+                if not progress then break end
+            end
+            for _, r in ipairs(recs) do
+                if not placed[r.P1] then error("limb could not be placed") end
+            end
+            for _, r in ipairs(recs) do
+                local m = Instance.new("Motor6D")
+                m.Name = r.Name
+                m.Part0 = r.P0
+                m.Part1 = r.P1
+                m.C0 = r.C0
+                m.C1 = r.C1
+                m.Parent = r.Parent
+                r.P1.CanCollide = r.CC
+            end
+        end)
+        pcall(function() hum.RequiresNeck = oldNeck end)
+        if not ok then
+            pcall(function() hum.Health = 0 end) -- could not put you back together: a clean respawn beats a broken body
+            return false
+        end
+        return true
+    end
+end
+
 local SetFreecam -- forward-declared here (real definition is below) so ToggleLimbRain can call it
 local function ToggleLimbRain()
     local T = State.Features.Troll
@@ -1181,22 +1514,35 @@ local function ToggleLimbRain()
         while State.Active and T.Raining and T.RainGen == myGen do
             local char, hrp = GetChar()
             if char and hrp then
+                if not (target and target.Parent and not State.WLHas(target)) then target = TrollNearest() end -- victim left / got whitelisted: pick the next nearest
                 local tHrp = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
                 if tHrp then hrp.CFrame = tHrp.CFrame * CFrame.new(0, 7, 0) end -- above victim; solo = stay put
                 task.wait(0.1)
-                ScatterLimbs()
-                task.wait(1.4) -- let the limbs visibly fall and land before respawning (was too fast to see)
-                local hum = char:FindFirstChildOfClass("Humanoid")
-                if hum then hum.Health = 0 end
-                local t0 = tick()
-                repeat task.wait(0.15) until (select(1, GetChar()) ~= char) or (tick() - t0 > 6) or not (T.Raining and T.RainGen == myGen)
-                task.wait(0.6) -- breathing room between downpours
+                if T.RainSafe then
+                    -- SAFE MODE: limbs drop off, rain down, then snap back on. You stay alive (no respawn needed).
+                    local restore = State.LimbDetach(char)
+                    local t0 = tick()
+                    local hold = math.clamp(tonumber(T.RainHold) or 1.4, 0.5, 5)
+                    repeat task.wait(0.1) until tick() - t0 >= hold or not hrp.Parent or not (State.Active and T.Raining and T.RainGen == myGen)
+                    if restore then restore() end
+                    task.wait(0.5)
+                else
+                    ScatterLimbs()
+                    task.wait(1.4) -- let the limbs visibly fall and land before respawning (was too fast to see)
+                    local hum = char:FindFirstChildOfClass("Humanoid")
+                    if hum then hum.Health = 0 end
+                    local t0 = tick()
+                    repeat task.wait(0.15) until (select(1, GetChar()) ~= char) or (tick() - t0 > 6) or not (T.Raining and T.RainGen == myGen)
+                    task.wait(0.6) -- breathing room between downpours
+                end
             else
                 task.wait(0.4) -- victim gone or respawning; keep trying
             end
         end
-        F.WatchPlayer = nil
-        if T.RainFreecam then SetFreecam(false) T.RainFreecam = false end
+        if not T.Raining then -- (a newer rain session that already started owns the camera: leave it alone)
+            F.WatchPlayer = nil
+            if T.RainFreecam then SetFreecam(false) T.RainFreecam = false end
+        end
     end)
     return true
 end
@@ -1249,35 +1595,43 @@ local function TogglePossess()
     if R.PossessOn then
         R.PossessOn = false
         R.PossessGen += 1
-        local char = GetChar()
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if hum then pcall(function() hum.PlatformStand = false end) end
         Notify("Possessed body off")
         return false
     end
+    if State.Features.Fly.Enabled then Notify("Turn Fly off first - fly and possess fight over your body") return false end
     R.PossessOn = true
     R.PossessGen += 1
     local gen = R.PossessGen
-    Notify("Possessed body ON - your limp body swarms the nearest player")
+    Notify("Possessed body ON - your limp body swarms the nearest player (others see it)")
     task.spawn(function()
+        local target, tHrp, lastPick = nil, nil, 0
         while State.Active and R.PossessOn and R.PossessGen == gen do
             RunService.Heartbeat:Wait()
-            local char, hrp = GetChar()
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if char and hrp and hum then
+            local char, hrp, hum = GetChar()
+            if char and hrp and hum and hum.Health > 0 then
                 pcall(function() hum.PlatformStand = true end) -- limp but ALIVE -> you keep ownership -> replicates
-                local target = TrollNearest()
-                local tHrp = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+                local now = tick()
+                if now - lastPick > 0.4 or not (tHrp and tHrp.Parent) then -- re-pick the nearest a few times a second
+                    lastPick = now
+                    target = TrollNearest()
+                    tHrp = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+                end
                 if tHrp then
-                    local goal = tHrp.Position + Vector3.new(math.cos(tick() * 4) * 6, 4, math.sin(tick() * 4) * 6)
+                    local wob = math.sin(now * 2.3)
+                    local goal = tHrp.Position + Vector3.new(math.cos(now * 4) * (6 + wob * 2), 4 + wob * 2, math.sin(now * 4) * (6 + wob * 2))
                     local dir = goal - hrp.Position
                     hrp.AssemblyLinearVelocity = (dir.Magnitude > 0.1 and dir.Unit or Vector3.new(0, 1, 0)) * math.clamp(dir.Magnitude * 6, 20, 150)
-                    hrp.AssemblyAngularVelocity = Vector3.new(0, 25, 0) -- spin for the flailing-corpse look
+                    hrp.AssemblyAngularVelocity = Vector3.new(math.sin(now * 3) * 12, 25, math.cos(now * 2) * 12) -- flailing-corpse look
                 else
                     hrp.AssemblyAngularVelocity = Vector3.new(0, 25, 0)
                 end
             end
         end
+        -- always give your body back (off, Stop-All, or unload)
+        local _, h2, hm = GetChar()
+        if hm and not State.Features.Fly.Enabled then pcall(function() hm.PlatformStand = false end) end
+        if h2 then h2.AssemblyAngularVelocity = Vector3.zero h2.AssemblyLinearVelocity = Vector3.zero end
+        if R.PossessGen == gen then R.PossessOn = false end
     end)
     return true
 end
@@ -1376,14 +1730,25 @@ end
 local function BoostSimRadius()
     local lp = Players.LocalPlayer
     if not (sethiddenproperty and gethiddenproperty) then return function() end end
-    local old1, old2
-    pcall(function() old1 = gethiddenproperty(lp, "SimulationRadius") end)
-    pcall(function() old2 = gethiddenproperty(lp, "MaximumSimulationRadius") end)
+    -- Reference-counted: two overlapping telekinesis loops (quick off/on) must not save each other's boosted value.
+    local S = State.SimBoost
+    if not S then S = {n = 0} State.SimBoost = S end
+    if S.n == 0 then
+        S.old1, S.old2 = nil, nil
+        pcall(function() S.old1 = gethiddenproperty(lp, "SimulationRadius") end)
+        pcall(function() S.old2 = gethiddenproperty(lp, "MaximumSimulationRadius") end)
+    end
+    S.n = S.n + 1
     pcall(function() sethiddenproperty(lp, "SimulationRadius", 1e8) end)
     pcall(function() sethiddenproperty(lp, "MaximumSimulationRadius", 1e8) end)
+    local released = false
     return function()
-        if old1 then pcall(function() sethiddenproperty(lp, "SimulationRadius", old1) end) end
-        if old2 then pcall(function() sethiddenproperty(lp, "MaximumSimulationRadius", old2) end) end
+        if released then return end
+        released = true
+        S.n = S.n - 1
+        if S.n > 0 then return end
+        if type(S.old1) == "number" then pcall(function() sethiddenproperty(lp, "SimulationRadius", S.old1) end) end
+        if type(S.old2) == "number" then pcall(function() sethiddenproperty(lp, "MaximumSimulationRadius", S.old2) end) end
     end
 end
 
@@ -1408,7 +1773,35 @@ local function ToggleTelekinesis()
         local params = OverlapParams.new()
         params.FilterType = Enum.RaycastFilterType.Exclude
         local lastScan, fireIdx, lastFire = 0, 1, 0
+        local lastStatus = ""
+        local thrown = {} -- part -> time until which it is left alone (it was thrown by a click)
         local restoreSim = BoostSimRadius()
+        -- THROW ON CLICK: left click hurls the ThrowCount nearest grabbed objects at your mouse (ThrowSpeed studs/s).
+        local clickConn = UserInputService.InputBegan:Connect(function(input, gpe)
+            if gpe or input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+            if not (T.ThrowOnClick and T.On and T.Gen == gen and T.Mode ~= "return") then return end
+            pcall(function()
+                local _, hrpT = GetChar()
+                if not hrpT then return end
+                local aimT = mouse.Hit and mouse.Hit.Position or (hrpT.Position + hrpT.CFrame.LookVector * 120)
+                local cands = {}
+                for _, p in ipairs(T.Grabbed) do
+                    if p and p.Parent and not p.Anchored and not (thrown[p] and thrown[p] > tick()) then
+                        cands[#cands + 1] = {p = p, d = (p.Position - hrpT.Position).Magnitude}
+                    end
+                end
+                table.sort(cands, function(a, b) return a.d < b.d end)
+                local speed = math.clamp(tonumber(T.ThrowSpeed) or 220, 20, 600)
+                for i = 1, math.min(#cands, math.clamp(tonumber(T.ThrowCount) or 3, 1, 20)) do
+                    local p = cands[i].p
+                    local dir = aimT - p.Position
+                    dir = (dir.Magnitude > 0.1) and dir.Unit or hrpT.CFrame.LookVector
+                    p.AssemblyLinearVelocity = dir * speed
+                    thrown[p] = tick() + 1.5
+                end
+            end)
+        end)
+        State.SafeCall("telekinesis loop", function()
         while State.Active and T.On and T.Gen == gen do
             RunService.Heartbeat:Wait()
             local char, hrp = GetChar()
@@ -1452,7 +1845,11 @@ local function ToggleTelekinesis()
                     if p and p.Parent and not p.Anchored then
                         local ownedNow = IsNetOwned(p)
                         if ownedNow then ownedCount = ownedCount + 1 end
-                        if T.OwnedOnly and not ownedNow then
+                        local thrownUntil = thrown[p]
+                        if thrownUntil and thrownUntil <= t then thrown[p] = nil thrownUntil = nil end
+                        if thrownUntil then
+                            -- in flight after a click-throw: leave it alone so it actually flies
+                        elseif T.OwnedOnly and not ownedNow then
                             -- skip: not currently ours this frame, so driving it would be a local-only illusion
                         elseif mode == "attack" then
                             local to = (tHrp and tHrp.Position) or aim
@@ -1501,6 +1898,16 @@ local function ToggleTelekinesis()
                                 p.AssemblyAngularVelocity = Vector3.zero
                                 p.CFrame = p.CFrame:Lerp(CFrame.new(want), 0.4)
                             end
+                        elseif mode == "hold" then
+                            -- a blob of objects follows your mouse pointer (clamped to your reach)
+                            local hp = aim
+                            local off = hp - hrp.Position
+                            if off.Magnitude > T.Reach then hp = hrp.Position + off.Unit * T.Reach end
+                            local ang = (i / math.max(n, 1)) * math.pi * 2 + t * 2
+                            local want = hp + Vector3.new(math.cos(ang) * 3, 3 + (i % 4), math.sin(ang) * 3)
+                            p.AssemblyLinearVelocity = Vector3.zero
+                            p.AssemblyAngularVelocity = Vector3.zero
+                            p.CFrame = p.CFrame:Lerp(CFrame.new(want), 0.3)
                         else -- orbit (default): a lively shell of debris around you
                             local ang = (i / math.max(n, 1)) * math.pi * 6 + t * 3
                             local ring = 6 + (i % 5) * 2
@@ -1518,8 +1925,9 @@ local function ToggleTelekinesis()
                 end
                 if T.StatusLabel then
                     -- nearby = loose parts the scan found; grabbed = ones we're driving; owned = ones others can see move
-                    T.StatusLabel.Text = ("nearby %d  |  grabbed %d  |  owned (others see) %d%s"):format(
+                    local txt = ("nearby %d  |  grabbed %d  |  owned (others see) %d%s"):format(
                         T.LastHits or 0, n, ownedCount, T.OwnedOnly and "  [only-owned ON]" or "")
+                    if txt ~= lastStatus then lastStatus = txt T.StatusLabel.Text = txt end -- only touch the UI when the numbers change
                 end
                 if mode == "return" and (allHome or n == 0) then -- cleanup finished
                     for _, p in ipairs(grabbed) do if p then held[p] = nil end end
@@ -1528,7 +1936,10 @@ local function ToggleTelekinesis()
                 end
             end
         end
-        restoreSim() -- put your simulation radius back however the loop ended
+        end)
+        pcall(function() clickConn:Disconnect() end)
+        restoreSim() -- put your simulation radius back however the loop ended (also after an error)
+        if T.Gen == gen and T.On and State.Active then T.On = false Notify("Telekinesis stopped (error - see F9 console)", "error") end
     end)
     return true
 end
@@ -1538,8 +1949,10 @@ end
 -- so you can carry it off or yeet it, and everyone sees it. Occupied/locked cars stay their owner's.
 local function FindNearestVehicle(hrp, range)
     local best, bestD = nil, range
+    local me = Players.LocalPlayer.Character
     for _, d in ipairs(workspace:GetDescendants()) do
-        if (d:IsA("VehicleSeat") or d:IsA("Seat")) and not d.Anchored then
+        -- empty, unanchored seats only (an occupied seat belongs to its driver); never your own character's
+        if (d:IsA("VehicleSeat") or d:IsA("Seat")) and not d.Anchored and d.Occupant == nil and not (me and d:IsDescendantOf(me)) then
             local dist = (d.Position - hrp.Position).Magnitude
             if dist < bestD then best, bestD = d, dist end
         end
@@ -1553,27 +1966,37 @@ local function ToggleVehicleSteal()
     local _, hrp = GetChar()
     if not hrp then Notify("No character") return false end
     local seat = FindNearestVehicle(hrp, 150)
-    if not seat then Notify("No vehicle (Seat) found within 150 studs") return false end
+    if not seat then Notify("No empty vehicle (Seat) found within 150 studs") return false end
     V.On = true
     V.Gen += 1
     V.Seat = seat
     local gen = V.Gen
     Notify("Stealing vehicle - " .. (V.Mode == "carry" and "carrying it" or "yeeting it"))
     task.spawn(function()
-        local lastScan = 0
+        local lastScan, lostAt, lastOwnCheck, warned = 0, nil, 0, false
+        local lastRoot
         while State.Active and V.On and V.Gen == gen do
             RunService.Heartbeat:Wait()
             local _, hrp2 = GetChar()
             local seat2 = V.Seat
             if hrp2 and seat2 and seat2.Parent and not seat2.Anchored then
+                lostAt = nil
                 local root = seat2.AssemblyRootPart or seat2
+                lastRoot = root
+                -- honesty check: if the server still owns the car, only YOU see it move
+                if tick() - lastOwnCheck > 1 then
+                    lastOwnCheck = tick()
+                    local owned = IsNetOwned(root)
+                    if not owned and not warned then warned = true Notify("This car isn't yours (server owns it) - only YOU see it move") end
+                    if owned and warned then warned = false Notify("Car is yours now - everyone sees it") end
+                end
                 if V.Mode == "yeet" then
                     local target = TrollNearest()
                     local tHrp = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
                     local to = (tHrp and tHrp.Position) or (hrp2.Position + hrp2.CFrame.LookVector * 100 + Vector3.new(0, 40, 0))
                     local dir = to - root.Position
                     root.AssemblyLinearVelocity = (dir.Magnitude > 0 and dir.Unit or Vector3.new(0, 1, 0)) * 260
-                else -- carry: spring it to a hover point in front of + above you
+                else -- carry: spring it to a hover point in front of + above you (damped so it doesn't oscillate)
                     local goal = hrp2.Position + hrp2.CFrame.LookVector * 18 + Vector3.new(0, 10, 0)
                     local v = (goal - root.Position) * 6
                     if v.Magnitude > 220 then v = v.Unit * 220 end
@@ -1582,9 +2005,20 @@ local function ToggleVehicleSteal()
                 end
             elseif hrp2 and tick() - lastScan > 0.5 then
                 lastScan = tick() -- throttle: don't walk the whole workspace every frame while the seat is lost
-                V.Seat = FindNearestVehicle(hrp2, 150) -- lost it (destroyed/anchored) - try to re-acquire
+                V.Seat = FindNearestVehicle(hrp2, 150) -- lost it (destroyed/anchored/occupied) - try to re-acquire
+                if not V.Seat then
+                    lostAt = lostAt or tick()
+                    if tick() - lostAt > 4 then V.On = false Notify("Vehicle steal: lost the car, stopped") end
+                else
+                    lostAt = nil
+                end
             end
         end
+        -- stopped: a carried car is let go gently (a yeeted one keeps its momentum - that is the joke)
+        if lastRoot and lastRoot.Parent and V.Mode == "carry" then
+            pcall(function() lastRoot.AssemblyAngularVelocity = Vector3.zero lastRoot.AssemblyLinearVelocity = Vector3.zero end)
+        end
+        if V.Gen == gen then V.On = false end
     end)
     return true
 end
@@ -1611,7 +2045,9 @@ end
 local function ToggleVisualCombo()
     local VC = State.Features.VisualCombo
     if VC.Running then VC.Running = false VC.Gen += 1 Notify("Combo cancelled") return false end
+    if VC.Busy then Notify("Combo is still wrapping up - one second") return false end
     local target = VC.Target
+    if target and State.WLHas(target) then Notify(target.DisplayName .. " is on your friend whitelist - skipped") return false end
     if not (target and target.Parent and target.Character) then target = TrollNearest() end
     local tChar = target and target.Character
     local tHrp = tChar and tChar:FindFirstChild("HumanoidRootPart")
@@ -1620,6 +2056,7 @@ local function ToggleVisualCombo()
     if not hrp then Notify("You have no character") return false end
     if not (target and tHrp and tHum) then Notify("No target - pick one from the dropdown or stand near a player") return false end
     VC.Running = true
+    VC.Busy = true
     VC.Gen += 1
     local gen = VC.Gen
     local oldCF = hrp.CFrame
@@ -1648,6 +2085,14 @@ local function ToggleVisualCombo()
                 RunService.Heartbeat:Wait()
                 hrp.CFrame = tHrp.CFrame * CFrame.new(Vector3.new(math.random(-1, 1), 0, math.random(-1, 1)) * 0.1)
             end
+            -- PHASE C: meteor slam - hover high above them, then crash down onto them.
+            local c0 = tick()
+            while alive() and tick() - c0 < 1.6 do
+                RunService.Heartbeat:Wait()
+                local k = tick() - c0
+                local h = (k < 0.9) and (10 + k * 25) or math.max(0.5, 32 - (k - 0.9) * 70)
+                hrp.CFrame = CFrame.new(tHrp.Position + Vector3.new(0, h, 0))
+            end
             -- FINALE: juggle-pin - ride right on top so they bounce in place and can't land (the "lock").
             local f0 = tick()
             while alive() and tick() - f0 < 3.5 do
@@ -1655,16 +2100,19 @@ local function ToggleVisualCombo()
                 hrp.CFrame = tHrp.CFrame
             end
         end)
-        if not wasFling and State.Active then Features:ToggleFling(false) end
+        if not wasFling and State.Active then pcall(function() Features:ToggleFling(false) end) end
         task.wait(0.1)
-        if hrp.Parent then
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.AssemblyAngularVelocity = Vector3.zero
-            hrp.CFrame = oldCF
-        end
-        if wasNoclip and State.Active then Features:ToggleNoclip(true) end
-        if wasFly and State.Active then Features:ToggleFly(true) end
+        pcall(function()
+            if hrp.Parent then
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+                hrp.CFrame = oldCF
+            end
+        end)
+        if wasNoclip and State.Active then pcall(function() Features:ToggleNoclip(true) end) end
+        if wasFly and State.Active then pcall(function() Features:ToggleFly(true) end) end
         VC.Running = false
+        VC.Busy = false
         Notify("Combo done")
     end)
     return true
@@ -1709,6 +2157,7 @@ local function ReactToSpeaker(player)
         local tHrp = tChar and tChar:FindFirstChild("HumanoidRootPart")
         if not (hrp and tHrp and hum) then V.Reacting = false return end
         local wasSpeed = hum.WalkSpeed
+        local homeCF = hrp.CFrame -- you are put back here when the show is over
         local wasFly = State.Features.Fly.Enabled if wasFly then Features:ToggleFly(false) end
         local wasNoclip = State.Features.Noclip.Enabled if wasNoclip then Features:ToggleNoclip(false) end
         local wasFling = State.Features.Fling.Enabled if not wasFling then Features:ToggleFling(true) end
@@ -1766,6 +2215,7 @@ local function ReactToSpeaker(player)
         task.wait(0.1)
         pcall(function() if hrp.Parent then hrp.AssemblyLinearVelocity = Vector3.zero hrp.AssemblyAngularVelocity = Vector3.zero end end)
         pcall(function() hum.WalkSpeed = wasSpeed end)
+        pcall(function() if hrp.Parent and State.Active then hrp.CFrame = homeCF end end)
         if wasNoclip and State.Active then pcall(function() Features:ToggleNoclip(true) end) end
         if wasFly and State.Active then pcall(function() Features:ToggleFly(true) end) end
         task.wait(0.4)
@@ -1808,6 +2258,12 @@ local function ToggleVoiceReact()
                     end
                 end
             end
+            for pl, rec in pairs(V.Analyzers) do -- forget players who left
+                if not pl.Parent then
+                    if rec.analyzer then pcall(function() rec.analyzer:Destroy() end) end
+                    V.Analyzers[pl] = nil
+                end
+            end
             ticks = ticks + 1
             if ticks == 8 and not anyFound and V.StatusLabel then
                 V.StatusLabel.Text = "no mic inputs found - this game may not have voice chat / Audio API on"
@@ -1815,4 +2271,216 @@ local function ToggleVoiceReact()
         end
     end)
     return true
+end
+
+-- ===== SHOW-OFF PACK (all built from YOUR OWN body / animator, so friends in your game SEE them) =====
+-- Each one: Features:ToggleX(val) (val nil = flip) -> returns the new on/off state, is undone cleanly on off /
+-- unload / respawn, and costs almost nothing per frame. State.FunStopAll() switches all four off.
+do
+    local LP = Players.LocalPlayer
+    State.Features.Pogo = {On = false, Gen = 0, Power = 70, Cooldown = 0.25}
+    State.Features.Stilts = {On = false, Gen = 0, Height = 12, Hum = nil, Orig = nil}
+    State.Features.Moonwalk = {On = false, Gen = 0, Turn = 0.35, Hum = nil, Orig = nil}
+    State.Features.Copycat = {On = false, Gen = 0, Target = nil, Range = 80, Active = {}, Failed = {}}
+
+    -- POGO: you bounce like a spring every time you land (a velocity kick on your own body: everyone sees it).
+    function Features:TogglePogo(val)
+        local P = State.Features.Pogo
+        if val == nil then val = not P.On end
+        val = val and true or false
+        if val == P.On then return P.On end
+        P.On = val
+        P.Gen += 1
+        SyncToggle("Pogo", val)
+        if not val then Notify("Pogo off") return false end
+        local gen = P.Gen
+        Notify("Pogo ON - you bounce on every landing")
+        task.spawn(function()
+            local last = 0
+            while State.Active and P.On and P.Gen == gen do
+                RunService.Heartbeat:Wait()
+                local _, hrp, hum = GetChar()
+                if hrp and hum and hum.Health > 0 and not hum.Sit and not State.Features.Fly.Enabled
+                    and hum.FloorMaterial ~= Enum.Material.Air then
+                    local now = tick()
+                    if now - last > math.clamp(tonumber(P.Cooldown) or 0.25, 0.1, 1) then
+                        last = now
+                        pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+                        local v = hrp.AssemblyLinearVelocity
+                        hrp.AssemblyLinearVelocity = Vector3.new(v.X, math.clamp(tonumber(P.Power) or 70, 10, 300), v.Z)
+                    end
+                end
+            end
+        end)
+        return true
+    end
+
+    -- STILTS: raises your Humanoid HipHeight, so you walk around tall on invisible legs (others see you hovering
+    -- up there with dangling legs). HipHeight goes back to its original value on off / respawn / unload.
+    local function stiltsRestore()
+        local S = State.Features.Stilts
+        if S.Hum and S.Hum.Parent and type(S.Orig) == "number" then pcall(function() S.Hum.HipHeight = S.Orig end) end
+        S.Hum, S.Orig = nil, nil
+    end
+    function Features:ToggleStilts(val)
+        local S = State.Features.Stilts
+        if val == nil then val = not S.On end
+        val = val and true or false
+        if val == S.On then return S.On end
+        S.On = val
+        S.Gen += 1
+        SyncToggle("Stilts", val)
+        if not val then stiltsRestore() Notify("Stilts off") return false end
+        stiltsRestore()
+        local gen = S.Gen
+        Notify("Stilts ON - tall on invisible legs (others see it)")
+        task.spawn(function()
+            while State.Active and S.On and S.Gen == gen do
+                local _, _, hum = GetChar()
+                if hum then
+                    if S.Hum ~= hum then stiltsRestore() S.Hum = hum S.Orig = hum.HipHeight end
+                    local want = S.Orig + math.clamp(tonumber(S.Height) or 12, 0, 40)
+                    if math.abs(hum.HipHeight - want) > 0.05 then hum.HipHeight = want end
+                end
+                task.wait(0.2)
+            end
+            if S.Gen == gen then stiltsRestore() end -- ended by unload (a manual off already restored)
+        end)
+        return true
+    end
+
+    -- MOONWALK: you face BACKWARDS while you walk (AutoRotate off + your body turned to look the other way).
+    local function moonRestore()
+        local M = State.Features.Moonwalk
+        if M.Hum and M.Hum.Parent and M.Orig ~= nil then pcall(function() M.Hum.AutoRotate = M.Orig end) end
+        M.Hum, M.Orig = nil, nil
+    end
+    function Features:ToggleMoonwalk(val)
+        local M = State.Features.Moonwalk
+        if val == nil then val = not M.On end
+        val = val and true or false
+        if val == M.On then return M.On end
+        M.On = val
+        M.Gen += 1
+        SyncToggle("Moonwalk", val)
+        if not val then moonRestore() Notify("Moonwalk off") return false end
+        moonRestore()
+        local gen = M.Gen
+        Notify("Moonwalk ON - you glide backwards (others see it)")
+        task.spawn(function()
+            while State.Active and M.On and M.Gen == gen do
+                RunService.Heartbeat:Wait()
+                local _, hrp, hum = GetChar()
+                if hrp and hum and hum.Health > 0 then
+                    if M.Hum ~= hum then moonRestore() M.Hum = hum M.Orig = hum.AutoRotate end
+                    if hum.AutoRotate then hum.AutoRotate = false end
+                    local md = hum.MoveDirection
+                    if md.Magnitude > 0.1 and not hum.Sit and not State.Features.Fly.Enabled then
+                        local back = Vector3.new(-md.X, 0, -md.Z)
+                        if back.Magnitude > 0.01 then
+                            local pos = hrp.Position
+                            hrp.CFrame = hrp.CFrame:Lerp(CFrame.lookAt(pos, pos + back), math.clamp(tonumber(M.Turn) or 0.35, 0.05, 1))
+                        end
+                    end
+                end
+            end
+            if M.Gen == gen then moonRestore() end
+        end)
+        return true
+    end
+
+    -- COPYCAT: while the player you copy STANDS STILL, whatever animations they play (emotes, dances) are played
+    -- on your own character too (own animator = replicated, everyone sees both of you dance). Target = the
+    -- player in State.Features.Copycat.Target, else the nearest player within Range studs. Stops when they move.
+    local function copyStop()
+        local C = State.Features.Copycat
+        for id, tr in pairs(C.Active) do
+            pcall(function() tr:Stop(0.2) end)
+            pcall(function() tr:Destroy() end)
+            C.Active[id] = nil
+        end
+        C.Failed = {}
+    end
+    function Features:ToggleCopycat(val, target)
+        local C = State.Features.Copycat
+        if target ~= nil then C.Target = target end
+        if val == nil then val = not C.On end
+        val = val and true or false
+        if val == C.On then return C.On end
+        C.On = val
+        C.Gen += 1
+        SyncToggle("Copycat", val)
+        if not val then copyStop() Notify("Copycat off") return false end
+        copyStop()
+        local gen = C.Gen
+        Notify("Copycat ON - copy the emotes of whoever stands near you")
+        task.spawn(function()
+            local curAnimator
+            while State.Active and C.On and C.Gen == gen do
+                task.wait(0.2)
+                local _, hrp, hum = GetChar()
+                local animator = hum and hum:FindFirstChildOfClass("Animator")
+                if animator ~= curAnimator then copyStop() curAnimator = animator end -- respawned: old tracks are gone
+                if animator and hrp and hum.Health > 0 then
+                    local src = C.Target
+                    if not (typeof(src) == "Instance" and src.Parent == Players and src ~= LP and src.Character) then
+                        src = nil
+                        local bd = tonumber(C.Range) or 80
+                        for _, pl in ipairs(Players:GetPlayers()) do
+                            local h = pl ~= LP and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
+                            if h then
+                                local d = (h.Position - hrp.Position).Magnitude
+                                if d < bd then bd = d src = pl end
+                            end
+                        end
+                    end
+                    local sHum = src and src.Character and src.Character:FindFirstChildOfClass("Humanoid")
+                    local sAnim = sHum and sHum:FindFirstChildOfClass("Animator")
+                    local want = {}
+                    if sAnim and sHum.Health > 0 and not sHum.Sit and sHum.MoveDirection.Magnitude < 0.1 then
+                        local own = {} -- animations YOUR animator already plays by itself (idle...): never double them
+                        for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+                            local a = tr.Animation
+                            if a and C.Active[a.AnimationId] == nil then own[a.AnimationId] = true end
+                        end
+                        for _, sTr in ipairs(sAnim:GetPlayingAnimationTracks()) do
+                            local a = sTr.Animation
+                            local id = a and a.AnimationId
+                            if id and id ~= "" and sTr.WeightTarget > 0.05 and not own[id] and not C.Failed[id] then want[id] = sTr end
+                        end
+                    end
+                    for id, tr in pairs(C.Active) do
+                        if not want[id] then
+                            pcall(function() tr:Stop(0.25) end)
+                            pcall(function() tr:Destroy() end)
+                            C.Active[id] = nil
+                        end
+                    end
+                    for id, sTr in pairs(want) do
+                        if not C.Active[id] then
+                            local ok = pcall(function()
+                                local a = Instance.new("Animation")
+                                a.AnimationId = id
+                                local tr = animator:LoadAnimation(a)
+                                tr.Priority = Enum.AnimationPriority.Action
+                                tr.Looped = sTr.Looped
+                                tr:Play(0.2)
+                                pcall(function() tr.TimePosition = sTr.TimePosition end)
+                                C.Active[id] = tr
+                            end)
+                            if not ok then C.Failed[id] = true end
+                        end
+                    end
+                end
+            end
+            if C.Gen == gen then copyStop() end
+        end)
+        return true
+    end
+
+    State.FunStopAll = function()
+        for _, n in ipairs({"Pogo", "Stilts", "Moonwalk", "Copycat"}) do
+            if State.Features[n] and State.Features[n].On then pcall(Features["Toggle" .. n], Features, false) end
+        end
+    end
 end

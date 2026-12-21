@@ -78,7 +78,7 @@ local State = {
         BlackHole = {On = false, Gen = 0, Reach = 70, Max = 50, StatusLabel = nil},
         Persist = {On = true},
         Invis = {On = false, Gen = 0, Alpha = 0.45, Real = nil, Ghost = nil},
-        Appear = {Theme = "Midnight", Hue = -1, Anim = true, Sound = true, Quick = true, WizDone = false, Favs = "", W = 0, H = 0},
+        Appear = {Theme = "Midnight", Hue = -1, Anim = true, Sound = true, WizDone = false, Favs = "", W = 0, H = 0},
         Dodge = {On = false, Gen = 0, Level = 1, AutoOn = false, Smart = false, OnlyGuns = false, Cone = 8, GunRange = 250, AimTime = 0.15, SmartTeam = true, Jump = 60, Noclip = 0.35, Mode = "Dash", Speed = 70, Dist = 6, Horizon = 0.7, HitRadius = 5, MinSpeed = 45, MaxSize = 6, Cooldown = 250, Range = 100, Count = 0, Status = nil},
         Esp = {On = false, Gen = 0, Cleanup = nil, AutoOn = false, Chams = true, Arrows = true, Tool = true, Boxes = true, Names = true, Health = true, Dist = true, Tracers = false, EnemiesOnly = true, MaxDist = 1500},
         FovDraw = {On = false, Gen = 0, Cleanup = nil, AutoOn = true, Filled = false, ColorIdx = 1, Thickness = 1, Alpha = 70},
@@ -196,7 +196,7 @@ local ESP_KEYS = {"Chams", "Arrows", "Tool", "Boxes", "Names", "Health", "Dist",
 local FOVD_KEYS = {"AutoOn", "Filled", "ColorIdx"}
 local TRIG_KEYS = {"TeamCheck", "Hold", "NeedRMB"}
 local PERSIST_KEYS = {"On"}
-local APPEAR_KEYS = {"Theme", "Hue", "Anim", "Sound", "Quick", "WizDone", "Favs", "W", "H"}
+local APPEAR_KEYS = {"Theme", "Hue", "Anim", "Sound", "WizDone", "Favs", "W", "H"}
 local DODGE_KEYS = {"Mode", "Level", "AutoOn", "Smart", "SmartTeam", "OnlyGuns"}
 StoreLoad("esp", State.Features.Esp, ESP_KEYS)
 StoreLoad("fovd", State.Features.FovDraw, FOVD_KEYS)

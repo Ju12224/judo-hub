@@ -285,7 +285,7 @@ local function BuildUI()
         color = "color colour", colour = "color colour", theme = "accent color appearance", save = "save settings reset",
         invisible = "invisibility hide ghost", ghost = "invisibility invisible", hide = "invisibility", gun = "dodge smart weapon trigger", scope = "zoom binoculars",
         compact = "compact layout", text = "text size accessibility", font = "text size", export = "backup export import", import = "backup export import", backup = "export import settings",
-        setup = "setup assistant wizard", wizard = "setup assistant", quick = "quick bar", shortcut = "keybind key", resize = "window size reset", opacity = "window opacity", scale = "ui scale",
+        setup = "setup assistant wizard", wizard = "setup assistant", shortcut = "keybind key", resize = "window size reset", opacity = "window opacity", scale = "ui scale",
         dodge = "dodge projectile sidestep", evade = "dodge projectile", projectile = "dodge projectile bullets", reload = "reload hub", smooth = "smoothing", prediction = "lead predict",
     }
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
@@ -394,12 +394,6 @@ local function BuildUI()
         {"Hide the window", "hide close window", false, function() if State.SetVisible then State.SetVisible(false) end end},
         {"Maximise / restore the window", "maximise maximize restore fullscreen big window", false, function() if State.ToggleMax then State.ToggleMax() end end},
         {"Reset window size and position", "reset window size position center centre", false, function() if State.ResetWin then State.ResetWin() end end},
-        {"Show / hide the Quick bar", "quick bar toggle pills top", false, function()
-            local ap = State.Features.Appear
-            ap.Quick = not ap.Quick
-            if State.QuickBar then State.QuickBar.Visible = ap.Quick end
-            StoreSave("appear", ap, APPEAR_KEYS)
-        end},
         {"Open the Test Lab", "test lab tests self selftest", false, function() SwitchTab("TestLab") end},
         {"Open the Quick start guide", "quick start guide help how tutorial learn", false, function() SwitchTab("Guide") end},
         {"Open the Info page", "info diagnostics log errors status", false, function() SwitchTab("Diagnostics") end},
@@ -2770,7 +2764,7 @@ local function BuildUI()
     end)
 
 
-    -- ============ POLISH: themes, scale/opacity/resize, favorites, quick bar, animations, setup assistant ============
+    -- ============ POLISH: themes, scale/opacity/resize, favorites, animations, setup assistant ============
     local A = State.Features.Appear
     local ScaleObj = Create("UIScale", {Parent = main, Scale = 1})
     local userScale = 1
@@ -3020,7 +3014,6 @@ local function BuildUI()
         end
         flag("Animations", "Anim")
         flag("Click sounds", "Sound")
-        flag("Quick bar (top of screen)", "Quick", function() if State.QuickBar then State.QuickBar.Visible = A.Quick end end)
 
         -- Compact mode + text size (accessibility). Text size scales every label that exists when you move the slider.
         local TS_ORIG = setmetatable({}, {__mode = "k"})
@@ -3184,74 +3177,6 @@ local function BuildUI()
         rebuild()
     end)
 
-    -- ---------- QUICK BAR ----------
-    safe("Quick bar", function()
-        local qb = Create("Frame", {Name = "QuickBar", Parent = gui, Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, Position = UDim2.new(0.5, -160, 0, 8), BackgroundColor3 = Config.Colors.Secondary, BorderSizePixel = 0, Visible = A.Quick})
-        State.QuickBar = qb
-        Create("UICorner", {CornerRadius = UDim.new(0, 9), Parent = qb})
-        Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = qb})
-        Create("UIPadding", {Parent = qb, PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 3), PaddingBottom = UDim.new(0, 3)})
-        Create("UIListLayout", {Parent = qb, FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = Enum.VerticalAlignment.Center})
-        local handle = Create("TextLabel", {LayoutOrder = 0, Size = UDim2.fromOffset(16, 24), BackgroundTransparency = 1, Text = "::", TextColor3 = Config.Colors.TextDark, TextSize = 14, Font = Enum.Font.GothamBold, Parent = qb})
-        local items = {
-            {"Aim", function() return State.Features.LockOn.On end, ToggleLockOn},
-            {"ESP", function() return State.Features.Esp.On end, ToggleVisEsp},
-            {"FOV", function() return State.Features.FovDraw.On end, ToggleFovDraw},
-            {"Trigger", function() return State.Features.Trigger.On end, ToggleTrigger},
-            {"Dodge", function() return State.Features.Dodge.On end, ToggleDodge},
-            {"Invis", function() return State.Features.Invis.On end, ToggleInvis},
-        }
-        local pills = {}
-        for i, it in ipairs(items) do
-            local b = Create("TextButton", {LayoutOrder = i, Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = Config.Colors.Card, Text = it[1], TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, AutoButtonColor = false, Parent = qb})
-            Create("UIPadding", {Parent = b, PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)})
-            Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = b})
-            pills[i] = b
-            table.insert(State.Connections, b.MouseButton1Click:Connect(function()
-                local ok, on = pcall(it[3])
-                if ok and it[1] == "Dodge" then State.Features.Dodge.AutoOn = on and true or false StoreSave("dodge", State.Features.Dodge, DODGE_KEYS) end
-                task.delay(0.05, State.QuickRefresh)
-            end))
-        end
-        -- The pills READ the real feature state (never a copy), so Panic, hotkeys, search actions and the Test Lab all show up here.
-        -- Polled 3x a second; a pill is only touched when its state really changed (no per-tick allocations).
-        local shown = {}
-        local function refresh()
-            for i, it in ipairs(items) do
-                local okq, on = pcall(it[2])
-                on = okq and on and true or false
-                local pill = pills[i]
-                if pill.Parent and shown[i] ~= on then
-                    shown[i] = on
-                    pill.BackgroundColor3 = on and Config.Colors.Accent or Config.Colors.Card
-                    pill.TextColor3 = on and Color3.fromRGB(12, 14, 20) or Config.Colors.Text
-                end
-            end
-        end
-        State.QuickRefresh = refresh
-        task.spawn(function()
-            while State.Active do
-                refresh()
-                task.wait(0.3)
-            end
-        end)
-        local qd, qs, qp
-        table.insert(State.Connections, handle.InputBegan:Connect(function(i)
-            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-                qd, qs, qp = true, i.Position, qb.AbsolutePosition - gui.AbsolutePosition
-            end
-        end))
-        table.insert(State.Connections, UserInputService.InputChanged:Connect(function(i)
-            if qd and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-                local d = i.Position - qs
-                qb.Position = UDim2.fromOffset(qp.X + d.X, qp.Y + d.Y)
-            end
-        end))
-        table.insert(State.Connections, UserInputService.InputEnded:Connect(function(i)
-            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then qd = false end
-        end))
-    end)
-
     -- ---------- SETUP ASSISTANT ----------
     safe("Setup assistant", function()
         local D = State.Features.Dodge
@@ -3290,7 +3215,7 @@ local function BuildUI()
                 {"Scope / binoculars", "Only locks while you are zoomed in", function() State.ApplyPreset(3) end, "This only works while zoomed in - the zoom threshold is in Aim lock.", "Aim"},
             }},
             {title = "Aim lock", text = "Do you want the aim lock running now?", choices = {
-                {"Turn it on", "Starts locking right away", function() setOn(State.Features.LockOn, ToggleLockOn, true) end, "You can also flip it from the Quick bar at the top of the screen.", nil},
+                {"Turn it on", "Starts locking right away", function() setOn(State.Features.LockOn, ToggleLockOn, true) end, nil, nil},
                 {"Leave it off", "Turn it on yourself later", function() setOn(State.Features.LockOn, ToggleLockOn, false) end, nil, nil},
             }},
             {title = "Teams", text = "Who should the aim lock avoid?", choices = {
@@ -3329,7 +3254,6 @@ local function BuildUI()
                 return {
                     {"Search (top bar)", "Type any word - aimbot, esp, color, key - and jump to the setting", nil, nil, nil},
                     {"Favorites", "Click the small star on any setting to pin it", nil, "Favorites shows everything you starred.", "Favorites"},
-                    {"Quick bar", "The buttons at the top of your screen flip Aim, ESP, FOV, Trigger and Dodge", nil, nil, nil},
                     {"Review the team list", "Make sure everyone is marked correctly", nil, "Teams lets you mark anyone it got wrong.", "Teams"},
                 }
             end},
@@ -3567,12 +3491,11 @@ local function BuildUI()
         UI:CreateInfo(secKey, "EVERYONE (orange): the effect uses your real character or the shared world, so every player sees it.\nONLY YOU (green): drawn or done on your own screen; other players cannot see it.\nMIXED (yellow): the settings and camera are yours, but the result (a turning character, real clicks) can be seen.\nBadges are a guide based on the feature's type - when in doubt, test with ONE friend first.")
     end)
 
-    -- ---------- PANIC: always visible (title bar + quick bar), calls the same stop-everything logic ----------
+    -- ---------- PANIC: always visible (title bar), calls the same stop-everything logic ----------
     safe("Panic bar", function()
         local function panic()
             State.SafeCall("panic", function() StopAll() end)
             if State.FunStopAll then pcall(State.FunStopAll) end
-            if State.QuickRefresh then task.delay(0.15, State.QuickRefresh) end -- pills catch up at once (the poll would too, within 0.3 s)
             pcall(function() local LX = State.Features.LockOn if type(LX.StopExtras) == "function" then LX.StopExtras() end end)
             for _, k in ipairs({"R3_Hud", "R3_Markers", "R3_Spectate", "Pogo", "Stilts", "Moonwalk", "Copycat"}) do
                 if State.Toggles[k] then pcall(function() State.Toggles[k]:Set(false) end) end
@@ -3582,13 +3505,6 @@ local function BuildUI()
         local pb = Create("TextButton", {Name = "PanicBtn", Parent = titleBar, Size = UDim2.new(0, 58, 0, 24), Position = UDim2.new(1, -130, 0.5, -13), BackgroundColor3 = Color3.fromRGB(190, 45, 55), Text = "PANIC", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 12, Font = Enum.Font.GothamBold, AutoButtonColor = true, ZIndex = 5})
         Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = pb})
         table.insert(State.Connections, pb.MouseButton1Click:Connect(panic))
-        local qb = State.QuickBar
-        if qb then
-            local qp = Create("TextButton", {Name = "QuickPanic", LayoutOrder = 99, Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = Color3.fromRGB(190, 45, 55), Text = "PANIC", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 12, Font = Enum.Font.GothamBold, AutoButtonColor = true, Parent = qb})
-            Create("UIPadding", {Parent = qp, PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)})
-            Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = qp})
-            table.insert(State.Connections, qp.MouseButton1Click:Connect(panic))
-        end
     end)
 
     -- ---------- "WHO CAN SEE THIS" badges next to features ----------
@@ -3746,7 +3662,6 @@ local function BuildUI()
             local api = State.LoopAPI
             if type(api) == "table" and type(api.StopAll) == "function" then pcall(api.StopAll) else pcall(StopAll) end
             if State.FunStopAll then pcall(State.FunStopAll) end
-            if State.QuickRefresh then pcall(State.QuickRefresh) end
         end
         local function runOne(t)
             local name = nameOf(t)
@@ -3823,13 +3738,13 @@ local function BuildUI()
         local pg = State.Pages.Guide
         if not pg then return end
         local hide = tostring(State.UIKey and State.UIKey.Name or "RightControl")
-        UI:CreateInfo(pg, "QUICK START  -  the one-minute tour. Nothing runs until YOU switch it on, and PANIC (title bar and Quick bar) stops everything at once.")
+        UI:CreateInfo(pg, "QUICK START  -  the one-minute tour. Nothing runs until YOU switch it on, and PANIC (title bar) stops everything at once.")
         local s1 = UI:CreateSection(pg, "1. Move around the window", true)
         UI:CreateInfo(s1, "- Drag the title bar to move it; double-click the title bar (or Ctrl+M) to maximise / restore.\n- Drag the little corner at the bottom-right to resize. Size and position are remembered.\n- Left side = categories. The pills under the page title = the pages inside a category.\n- " .. hide .. " hides / shows the window. The '-' button shrinks it to just the title bar.")
         local s2 = UI:CreateSection(pg, "2. Find anything fast", true)
-        UI:CreateInfo(s2, "- Click the search box (or Ctrl+F) and type a word: aimbot, esp, color, key, speed...\n- Up / Down picks a result, Enter opens it, Esc clears. The control you opened is outlined for a couple of seconds.\n- Typing an action runs it: panic, maximise, reload, quick bar, test lab.\n- Click the small star in the corner of any setting to pin it on the Favorites page.")
+        UI:CreateInfo(s2, "- Click the search box (or Ctrl+F) and type a word: aimbot, esp, color, key, speed...\n- Up / Down picks a result, Enter opens it, Esc clears. The control you opened is outlined for a couple of seconds.\n- Typing an action runs it: panic, maximise, reload, test lab.\n- Click the small star in the corner of any setting to pin it on the Favorites page.")
         local s3 = UI:CreateSection(pg, "3. Turn something on", true)
-        UI:CreateInfo(s3, "- Combat > Aim lock: switch it on, then tune Targeting and Movement below it. ESP & FOV and Trigger bot are pages next to it.\n- The Quick bar at the top of the screen has one-click pills (Aim, ESP, FOV, Trigger, Dodge, Invis). A lit pill = on.\n- Settings > Setup Assistant walks you through the basics. Settings > Profiles saves 3 full setups.\n- The small coloured badges say who can see an effect: EVERYONE, ONLY YOU or MIXED. When unsure, test with ONE friend first.")
+        UI:CreateInfo(s3, "- Combat > Aim lock: switch it on, then tune Targeting and Movement below it. ESP & FOV and Trigger bot are pages next to it.\n- Settings > Setup Assistant walks you through the basics. Settings > Profiles saves 3 full setups.\n- The small coloured badges say who can see an effect: EVERYONE, ONLY YOU or MIXED. When unsure, test with ONE friend first.")
         local s4 = UI:CreateSection(pg, "4. Keyboard", false)
         UI:CreateInfo(s4, "Ctrl+F search   |   [ and ]  or  Ctrl+Left / Ctrl+Right  previous / next page   |   Ctrl+Up / Ctrl+Down  previous / next category   |   Ctrl+1..6  jump to a category   |   Ctrl+M  maximise   |   " .. hide .. "  hide / show the window")
         local s5 = UI:CreateSection(pg, "5. If something goes wrong", false)

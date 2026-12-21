@@ -92,30 +92,92 @@ local State = {
     Sections = {}
 }
 
--- SETTINGS STORE: one file that remembers your settings between sessions (sliders, keybinds, ESP, FOV circle,
--- trigger bot options). Safe if the executor has no file functions - then nothing is saved.
+-- LOGGING / SAFE CALLS: live on State so they cost no top-level locals. State.Log prints to the F9 console.
+do
+    State.LogLines = {}
+    State.Log = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        local line = table.concat(parts, " ")
+        local buf = State.LogLines
+        buf[#buf + 1] = line
+        if #buf > 200 then table.remove(buf, 1) end
+        print("[Judo Hub] " .. line)
+    end
+    -- State.SafeCall("what I was doing", fn, args...) -> ok, result. An error is warned (with a traceback) instead of thrown.
+    State.SafeCall = function(label, fn, ...)
+        if type(fn) ~= "function" then return false, "not a function" end
+        local ok, a = xpcall(fn, function(e) return debug.traceback(tostring(e), 2) end, ...)
+        if not ok then
+            warn("[Judo Hub] error in " .. tostring(label) .. ": " .. tostring(a))
+            local buf = State.LogLines
+            buf[#buf + 1] = "ERROR " .. tostring(label) .. ": " .. tostring(a):sub(1, 200)
+            if #buf > 200 then table.remove(buf, 1) end
+        end
+        return ok, a
+    end
+end
+
+-- SETTINGS STORE. Solara's file functions may not touch the real workspace folder, so the store lives in
+-- getgenv().JudoStore FIRST (survives reloads and teleports for as long as Roblox stays open) and a file
+-- (judo-hub-settings.json) is only a best-effort extra for executors where it does work.
+local env = (getgenv and getgenv()) or _G
 local STORE_FILE = "judo-hub-settings.json"
 State.Store = {}
-pcall(function()
-    if readfile then
-        local ok, raw = pcall(readfile, STORE_FILE)
-        if ok and type(raw) == "string" and #raw > 1 then State.Store = game:GetService("HttpService"):JSONDecode(raw) end
+State.StoreFrom = "fresh"
+do
+    if type(env.JudoStore) == "table" then
+        State.Store = env.JudoStore
+        State.StoreFrom = "memory"
+    elseif readfile then
+        for _, path in ipairs({STORE_FILE, "./" .. STORE_FILE}) do
+            local ok, raw = pcall(readfile, path)
+            if ok and type(raw) == "string" and #raw > 1 then
+                local ok2, dec = pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end)
+                if ok2 and type(dec) == "table" then
+                    State.Store = dec
+                    State.StoreFrom = "file"
+                    break
+                end
+            end
+        end
     end
-end)
-if type(State.Store) ~= "table" then State.Store = {} end
+end
 State.Store.sliders = type(State.Store.sliders) == "table" and State.Store.sliders or {}
 State.Store.keys = type(State.Store.keys) == "table" and State.Store.keys or {}
-local storeToken = 0
-local function SaveStore()
-    storeToken += 1
-    local my = storeToken
-    task.delay(1, function()
-        if my ~= storeToken or not writefile then return end
-        pcall(function() writefile(STORE_FILE, game:GetService("HttpService"):JSONEncode(State.Store)) end)
-    end)
+State.Store.sections = type(State.Store.sections) == "table" and State.Store.sections or {}
+env.JudoStore = State.Store
+-- remember the web loader address too (so Reload / keep-after-teleport still know it if only the file survives)
+if type(env.JudoLoaderURL) == "string" and env.JudoLoaderURL ~= "" then
+    State.Store.loaderURL = env.JudoLoaderURL
+elseif type(State.Store.loaderURL) == "string" and State.Store.loaderURL ~= "" then
+    env.JudoLoaderURL = State.Store.loaderURL
 end
-State.FlushStore = function()
-    if writefile then pcall(function() writefile(STORE_FILE, game:GetService("HttpService"):JSONEncode(State.Store)) end) end
+local SaveStore
+do
+    local dirty = false
+    local function writeFile()
+        dirty = false
+        if not writefile then return end
+        pcall(function() writefile(STORE_FILE, game:GetService("HttpService"):JSONEncode(State.Store)) end)
+    end
+    SaveStore = function()
+        env.JudoStore = State.Store -- memory copy is updated at once; the file write is debounced
+        if dirty then return end
+        dirty = true
+        task.delay(1, writeFile)
+    end
+    State.FlushStore = function()
+        env.JudoStore = State.Store
+        writeFile()
+    end
+    -- If another part swaps State.Store for a fresh table (the "reset" button), keep the global in step.
+    task.spawn(function()
+        while State.Active do
+            task.wait(1)
+            if State.Active and env.JudoStore ~= State.Store then env.JudoStore = State.Store end
+        end
+    end)
 end
 local function StoreLoad(name, tbl, keys)
     local saved = State.Store[name]
@@ -145,15 +207,15 @@ StoreLoad("persist", State.Features.Persist, PERSIST_KEYS)
 StoreLoad("appear", State.Features.Appear, APPEAR_KEYS)
 
 -- CLEANUP PREVIOUS
-local env = (getgenv and getgenv()) or _G
+-- (env is declared above, next to the settings store)
 if env.JudoUnload then
     -- If the old copy's cleanup errors, still load the new one (and remove the old window by name).
     local ok, err = pcall(env.JudoUnload)
     if not ok then warn("[Judo Hub] old copy's cleanup failed: " .. tostring(err)) end
     env.JudoUnload = nil
 end
-for _, holder in pairs({(gethui and gethui()) or nil, Players.LocalPlayer:FindFirstChild("PlayerGui")}) do
-    if holder then
+for _, holder in pairs({(gethui and select(2, pcall(gethui))) or nil, Players.LocalPlayer:FindFirstChild("PlayerGui")}) do
+    if typeof(holder) == "Instance" then
         for _, name in pairs({"JudoHub", "JudoCursor"}) do
             local old = holder:FindFirstChild(name)
             if old then old:Destroy() end
@@ -164,7 +226,11 @@ end
 -- UTILITIES
 local function Create(class, props)
     local inst = Instance.new(class)
-    for k, v in pairs(props) do inst[k] = v end
+    local parent
+    for k, v in pairs(props) do
+        if k == "Parent" then parent = v else inst[k] = v end -- Parent goes LAST: fewer layout/replication updates
+    end
+    if parent ~= nil then inst.Parent = parent end
     -- A UIListLayout sorts its children BY NAME unless told otherwise, and our controls all share a few
     -- generic names ("Frame", "TextButton"): that is what made a section's content jump ABOVE its header.
     -- Force insertion order: sort by LayoutOrder and number each new child in the order it was added.
@@ -192,19 +258,34 @@ local function SyncToggle(name, val)
     if State.Toggles[name] then State.Toggles[name]:Set(val) end
 end
 
-local function Notify(text)
-    if not State.ToastHolder then return end
+local function Notify(text, kind)
+    text = tostring(text)
+    local lines = State.LogLines
+    if lines then lines[#lines + 1] = "toast: " .. text if #lines > 200 then table.remove(lines, 1) end end
+    local holder = State.ToastHolder
+    if not holder or not holder.Parent then return end
+    local now = tick()
+    if State.LastToast == text and now - (State.LastToastAt or 0) < 0.4 then return end -- no duplicate spam
+    State.LastToast, State.LastToastAt = text, now
+    local live = State.Toasts or {}
+    State.Toasts = live
+    while #live >= 5 do -- at most 5 on screen: drop the oldest
+        local old = table.remove(live, 1)
+        if old and old.Parent then old:Destroy() end
+    end
+    local barColor = (kind == "error" and Config.Colors.Danger) or (kind == "success" and Config.Colors.Success) or Config.Colors.Accent
     -- A card toast with an accent bar; slides in from the right, fades out after ~2.5s.
     local toast = Create("Frame", {
-        Parent = State.ToastHolder,
+        Parent = holder,
         Size = UDim2.new(1, 0, 0, 40),
         BackgroundColor3 = Config.Colors.Card,
         BorderSizePixel = 0,
         BackgroundTransparency = 1
     })
+    table.insert(live, toast)
     Create("UICorner", {CornerRadius = UDim.new(0, 8), Parent = toast})
     local stroke = Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Transparency = 1, Parent = toast})
-    local bar = Create("Frame", {Parent = toast, Size = UDim2.new(0, 3, 1, -14), Position = UDim2.new(0, 6, 0, 7), BackgroundColor3 = Config.Colors.Accent, BorderSizePixel = 0, BackgroundTransparency = 1})
+    local bar = Create("Frame", {Parent = toast, Size = UDim2.new(0, 3, 1, -14), Position = UDim2.new(0, 6, 0, 7), BackgroundColor3 = barColor, BorderSizePixel = 0, BackgroundTransparency = 1})
     Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = bar})
     local label = Create("TextLabel", {
         Parent = toast,
@@ -221,6 +302,7 @@ local function Notify(text)
     })
 
     local function fade(to)
+        if not toast.Parent then return end
         TweenService:Create(toast, TweenInfo.new(0.25), {BackgroundTransparency = to}):Play()
         TweenService:Create(stroke, TweenInfo.new(0.25), {Transparency = to}):Play()
         TweenService:Create(bar, TweenInfo.new(0.25), {BackgroundTransparency = to}):Play()
@@ -230,27 +312,44 @@ local function Notify(text)
     task.delay(2.5, function()
         fade(1)
         task.wait(0.3)
-        toast:Destroy()
+        for i = #live, 1, -1 do if live[i] == toast then table.remove(live, i) end end
+        if toast.Parent then toast:Destroy() end
     end)
 end
 
--- RELOAD: re-read judo-hub.lua from the executor's workspace folder and run it. The new copy's startup
--- unloads this one (env.JudoUnload), so it's a clean swap. The new file is compiled FIRST: if it has a
+-- RELOAD: run the newest hub. FIRST choice is the web loader (getgenv().JudoLoaderURL + game:HttpGet), because
+-- this executor's file functions may not see the real workspace folder; files are only a fallback. The new copy's
+-- startup unloads this one (env.JudoUnload), so it's a clean swap. The new code is compiled FIRST: if it has a
 -- syntax error you get a message and keep the working copy running instead of losing the hub.
 local RELOAD_PATHS = {"judo-hub.lua", "./judo-hub.lua", "workspace/judo-hub.lua", "JudoHub/judo-hub.lua"} -- first = live link to the project folder
 local function ReloadHub()
     local genv = getgenv and getgenv() or {}
-    if genv.JudoLoaderURL and loadstring then
-        local okh, body = pcall(function() return game:HttpGet(genv.JudoLoaderURL .. "?t=" .. os.time()) end)
-        local fn = okh and type(body) == "string" and loadstring(body)
-        if fn then
-            Notify("Reloading from the web ...")
-            task.defer(function() fn() end)
-            return
+    local webErr
+    local url = genv.JudoLoaderURL
+    if type(url) == "string" and url ~= "" and loadstring then
+        local sep = url:find("?", 1, true) and "&" or "?"
+        local okh, body = pcall(function() return game:HttpGet(url .. sep .. "t=" .. os.time()) end)
+        if okh and type(body) == "string" and #body > 20 then
+            local fn, perr = loadstring(body)
+            if fn then
+                Notify("Reloading from the web ...", "success")
+                if State.FlushStore then pcall(State.FlushStore) end
+                task.defer(function()
+                    local okr, rerr = pcall(fn)
+                    if not okr then warn("[Judo Hub] reloaded copy errored: " .. tostring(rerr)) end
+                end)
+                return
+            end
+            webErr = "web script has a syntax error: " .. tostring(perr)
+        else
+            webErr = "download failed: " .. tostring(body)
         end
-        warn("[Judo Hub] reload from web failed: " .. tostring(body))
+        warn("[Judo Hub] reload from web failed: " .. webErr)
     end
-    if not (readfile and loadstring) then Notify("This executor can't reload from files") return end
+    if not (readfile and loadstring) then
+        Notify(webErr and "Reload failed (see F9 console)" or "No web loader set and no file access - can't reload", "error")
+        return
+    end
     local src, from
     local why = {}
     for _, path in ipairs(RELOAD_PATHS) do
@@ -262,49 +361,61 @@ local function ReloadHub()
     if not src then
         warn("[Judo Hub] reload: could not read the hub file. Tried: " .. table.concat(why, " | "))
         -- Diagnose: can this executor round-trip a file, and what does it see in its workspace?
-        local okw, werr = pcall(function() writefile("judo-rt.txt", "ok") end)
-        local okr2, rd = pcall(function() return readfile("judo-rt.txt") end)
-        warn("[Judo Hub] diag: writefile=" .. tostring(okw) .. (okw and "" or (" " .. tostring(werr))) .. " readback=" .. tostring(okr2 and rd or rd))
+        if writefile and readfile then
+            local okw, werr = pcall(function() writefile("judo-rt.txt", "ok") end)
+            local okr2, rd = pcall(function() return readfile("judo-rt.txt") end)
+            warn("[Judo Hub] diag: writefile=" .. tostring(okw) .. (okw and "" or (" " .. tostring(werr))) .. " readback=" .. tostring(rd))
+        end
         if listfiles then
             local okl, list = pcall(listfiles, "")
             if okl and type(list) == "table" then warn("[Judo Hub] diag: workspace sees: " .. table.concat(list, ", "):sub(1, 400)) else warn("[Judo Hub] diag: listfiles failed: " .. tostring(list)) end
         end
-        Notify("Reload: file not readable (see F9 console)")
+        Notify("Reload: nothing readable (see F9 console)", "error")
         return
     end
     local fn, err = loadstring(src)
     if not fn then
         warn("[Judo Hub] reload failed - syntax error in " .. from .. ": " .. tostring(err))
-        Notify("Reload failed: syntax error (kept current hub)")
+        Notify("Reload failed: syntax error (kept current hub)", "error")
         return
     end
-    Notify("Reloading from " .. from .. " ...")
-    task.defer(function() fn() end) -- defer so this click/keypress finishes before we unload ourselves
+    Notify("Reloading from " .. from .. " ...", "success")
+    if State.FlushStore then pcall(State.FlushStore) end
+    task.defer(function() -- defer so this click/keypress finishes before we unload ourselves
+        local okr, rerr = pcall(fn)
+        if not okr then warn("[Judo Hub] reloaded copy errored: " .. tostring(rerr)) end
+    end)
 end
 
 -- KEEP AFTER TELEPORT: when the game sends you to another place / server (a TeleportService hop, a lobby ->
 -- match jump), the old copy of the hub dies with the old place. Ask the executor to run the hub again as soon as
--- the new place loads. This cannot survive quitting to the Roblox home screen or closing the game: the executor
--- itself only exists while a game is open.
+-- the new place loads. The queued code first restores your settings into getgenv().JudoStore (a snapshot, used only
+-- if the executor wiped its globals), then loads the web loader. This cannot survive quitting to the Roblox home
+-- screen or closing the game: the executor itself only exists while a game is open.
 local function QueueRehub()
     local q = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
     if not q then State.QueueInfo = "no queue_on_teleport in this executor" return false, State.QueueInfo end
     local genv = getgenv and getgenv() or {}
-    if genv.JudoLoaderURL then
-        local code = ("task.wait(3) local ok, f = pcall(function() return loadstring(game:HttpGet(%q))() end)"):format(genv.JudoLoaderURL)
+    local json = ""
+    pcall(function() json = game:GetService("HttpService"):JSONEncode(State.Store) end)
+    -- shared prefix: skip if another queued copy already ran in the last 5s (several queue calls must not load the hub twice)
+    local prefix = ("local g = (getgenv and getgenv()) or _G if g.JudoQueuedAt and os.time() - g.JudoQueuedAt < 5 then return end g.JudoQueuedAt = os.time() if type(g.JudoStore) ~= 'table' then pcall(function() g.JudoStore = game:GetService('HttpService'):JSONDecode(%q) end) end "):format(json)
+    local url = genv.JudoLoaderURL
+    if type(url) == "string" and url ~= "" then
+        local code = prefix .. ("g.JudoLoaderURL = g.JudoLoaderURL or %q task.wait(3) local ok, err = pcall(function() local f = loadstring(game:HttpGet(%q)) f() end) if not ok then warn('[Judo Hub] rehub failed: ' .. tostring(err)) end"):format(url, url)
         local okq, errq = pcall(q, code)
         if okq then State.RehubQueued = true end
         State.QueueInfo = okq and "queued OK (reloads from the web loader)" or ("queue_on_teleport failed: " .. tostring(errq))
         return okq, State.QueueInfo
     end
-    if not readfile then State.QueueInfo = "no readfile in this executor" return false, State.QueueInfo end
+    if not readfile then State.QueueInfo = "no web loader set and no readfile in this executor" return false, State.QueueInfo end
     local path
     for _, pth in ipairs(RELOAD_PATHS) do
         local okr, data = pcall(readfile, pth)
         if okr and type(data) == "string" and #data > 100 then path = pth break end
     end
-    if not path then State.QueueInfo = "queue_on_teleport exists but judo-hub.lua can't be read from the workspace" return false, State.QueueInfo end
-    local code = ("task.wait(3) for _, p in ipairs({%q, 'judo-hub.lua', './judo-hub.lua', 'workspace/judo-hub.lua'}) do local ok, src = pcall(readfile, p) if ok and type(src) == 'string' and #src > 100 then local f = loadstring(src) if f then task.spawn(f) end break end end"):format(path)
+    if not path then State.QueueInfo = "queue_on_teleport exists but there is no web loader and judo-hub.lua can't be read from the workspace" return false, State.QueueInfo end
+    local code = prefix .. ("task.wait(3) for _, p in ipairs({%q, 'judo-hub.lua', './judo-hub.lua', 'workspace/judo-hub.lua'}) do local ok, src = pcall(readfile, p) if ok and type(src) == 'string' and #src > 100 then local f = loadstring(src) if f then task.spawn(f) end break end end"):format(path)
     local ok, err = pcall(q, code)
     if ok then State.RehubQueued = true end
     State.QueueInfo = ok and ("queued OK (reads " .. path .. ")") or ("queue_on_teleport failed: " .. tostring(err))
@@ -380,7 +491,49 @@ local function SmallButton(parent, text, color, x, w)
     return b
 end
 
+-- TOOLTIPS: UI:Tip(someGuiObject, "text") shows a small note under it after hovering ~0.5s. Controls return their
+-- row as .Frame (toggle / slider / keybind) so you can do UI:Tip(ret.Frame, "..."). Buttons take a 4th argument.
+do
+    local tipLbl, tipOrigin
+    local tipToken = 0
+    function UI:Tip(inst, text)
+        if typeof(inst) ~= "Instance" or type(text) ~= "string" or text == "" then return end
+        table.insert(State.Connections, inst.MouseEnter:Connect(function()
+            tipToken += 1
+            local my = tipToken
+            task.delay(0.5, function()
+                if my ~= tipToken or not State.Active or not inst.Parent then return end
+                local gui = inst:FindFirstAncestorOfClass("ScreenGui")
+                if not gui then return end
+                if not tipLbl or not tipLbl.Parent then
+                    tipLbl = Create("TextLabel", {Name = "JudoTip", Parent = gui, Size = UDim2.new(0, 230, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = Config.Colors.Secondary, BorderSizePixel = 0, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 200, Visible = false, Text = ""})
+                    Create("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5), Parent = tipLbl})
+                    Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = tipLbl})
+                    Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = tipLbl})
+                    tipOrigin = nil
+                end
+                tipLbl.Text = text
+                tipLbl.Position = UDim2.new(0, 0, 0, 0)
+                tipLbl.Visible = true
+                if not tipOrigin then
+                    RunService.Heartbeat:Wait() -- let the layout settle once, then learn where this gui's (0,0) really is
+                    if my ~= tipToken or not tipLbl.Parent then return end
+                    tipOrigin = tipLbl.AbsolutePosition
+                end
+                local target = inst.AbsolutePosition - tipOrigin + Vector2.new(0, inst.AbsoluteSize.Y + 4)
+                local gw = gui.AbsoluteSize.X
+                tipLbl.Position = UDim2.new(0, math.max(0, math.min(target.X, gw - 240)), 0, math.max(0, target.Y))
+            end)
+        end))
+        table.insert(State.Connections, inst.MouseLeave:Connect(function()
+            tipToken += 1
+            if tipLbl and tipLbl.Parent then tipLbl.Visible = false end
+        end))
+    end
+end
+
 function UI:CreateToggle(parent, featureName, text, default, callback)
+    default = default and true or false
     local row = Card(parent, 38)
     Create("TextLabel", {Size = UDim2.new(1, -70, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = text, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, Parent = row})
     local box = Create("Frame", {Size = UDim2.new(0, 38, 0, 20), Position = UDim2.new(1, -50, 0.5, -10), BackgroundColor3 = default and Config.Colors.Accent or Config.Colors.Off, BorderSizePixel = 0, Parent = row})
@@ -388,8 +541,9 @@ function UI:CreateToggle(parent, featureName, text, default, callback)
     local dot = Create("Frame", {Size = UDim2.new(0, 14, 0, 14), Position = default and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7), BackgroundColor3 = Config.Colors.Text, BorderSizePixel = 0, Parent = box})
     Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = dot})
 
-    local obj = {Active = default}
+    local obj = {Active = default, Frame = row}
     function obj:Set(val)
+        val = val and true or false
         obj.Active = val
         Tween(box, 0.18, {BackgroundColor3 = val and Config.Colors.Accent or Config.Colors.Off})
         Tween(dot, 0.18, {Position = val and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)})
@@ -397,16 +551,38 @@ function UI:CreateToggle(parent, featureName, text, default, callback)
 
     local hit = Create("TextButton", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", Parent = row})
     CardHover(row, hit)
-    table.insert(State.Connections, hit.MouseButton1Click:Connect(function() callback(not obj.Active) end))
+    -- press feedback: the knob squeezes while the mouse is down
+    table.insert(State.Connections, hit.MouseButton1Down:Connect(function() Tween(dot, 0.08, {Size = UDim2.new(0, 18, 0, 14)}) end))
+    table.insert(State.Connections, hit.MouseButton1Up:Connect(function() Tween(dot, 0.12, {Size = UDim2.new(0, 14, 0, 14)}) end))
+    table.insert(State.Connections, hit.MouseLeave:Connect(function() Tween(dot, 0.12, {Size = UDim2.new(0, 14, 0, 14)}) end))
+    table.insert(State.Connections, hit.MouseButton1Click:Connect(function()
+        if callback then State.SafeCall("toggle " .. tostring(featureName), callback, not obj.Active) end
+    end))
     State.Toggles[featureName] = obj
+    return obj
 end
 
+-- A slider. Drag it, CLICK THE NUMBER and type an exact value (Enter to apply), or right-click the bar to reset.
+-- fmt(v) formats the number shown; typed numbers are matched against what fmt displays.
 function UI:CreateSlider(parent, text, min, max, default, callback, fmt, noSave)
-    local savedV = (not noSave) and State.Store.sliders[text]
-    if type(savedV) == "number" and savedV >= min and savedV <= max then default = math.floor(savedV) else savedV = nil end
+    if max <= min then max = min + 1 end
+    local origDefault = math.clamp(math.floor((default or min) + 0.5), min, max)
+    local store = State.Store.sliders
+    if type(store) ~= "table" then store = {} State.Store.sliders = store end
+    local savedV = (not noSave) and store[text]
+    if type(savedV) == "number" and savedV >= min and savedV <= max then default = math.floor(savedV) else savedV = nil default = math.clamp(default or min, min, max) end
+    local function show(v)
+        if fmt then
+            local ok, s = pcall(fmt, v)
+            if ok then return tostring(s) end
+        end
+        return tostring(v)
+    end
     local row = Card(parent, 54)
-    Create("TextLabel", {Size = UDim2.new(1, -90, 0, 20), Position = UDim2.new(0, 12, 0, 6), BackgroundTransparency = 1, Text = text, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, Parent = row})
-    local valueLbl = Create("TextLabel", {Size = UDim2.new(0, 70, 0, 20), Position = UDim2.new(1, -82, 0, 6), BackgroundTransparency = 1, Text = fmt and fmt(default) or tostring(default), TextColor3 = Config.Colors.Accent, TextSize = 13, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right, Parent = row})
+    Create("TextLabel", {Size = UDim2.new(1, -112, 0, 20), Position = UDim2.new(0, 12, 0, 6), BackgroundTransparency = 1, Text = text, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = row})
+    local valueBox = Create("TextBox", {Size = UDim2.new(0, 90, 0, 20), Position = UDim2.new(1, -102, 0, 6), BackgroundColor3 = Config.Colors.Header, BackgroundTransparency = 1, Text = show(default), PlaceholderText = "type a value", TextColor3 = Config.Colors.Accent, TextSize = 13, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right, ClearTextOnFocus = false, Parent = row})
+    Create("UICorner", {CornerRadius = UDim.new(0, 5), Parent = valueBox})
+    Create("UIPadding", {PaddingRight = UDim.new(0, 5), Parent = valueBox})
     local hit = Create("Frame", {Size = UDim2.new(1, -24, 0, 22), Position = UDim2.new(0, 12, 0, 28), BackgroundTransparency = 1, Parent = row})
     local bg = Create("Frame", {Size = UDim2.new(1, 0, 0, 6), Position = UDim2.new(0, 0, 0.5, -3), BackgroundColor3 = Config.Colors.Off, BorderSizePixel = 0, Parent = hit})
     Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = bg})
@@ -414,83 +590,166 @@ function UI:CreateSlider(parent, text, min, max, default, callback, fmt, noSave)
     local fill = Create("Frame", {Size = UDim2.new(frac, 0, 1, 0), BackgroundColor3 = Config.Colors.Accent, BorderSizePixel = 0, Parent = bg})
     Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = fill})
     Create("UIGradient", {Color = ColorSequence.new(Config.Colors.Accent, Config.Colors.Accent2), Parent = fill})
-    local knob = Create("Frame", {Size = UDim2.new(0, 14, 0, 14), Position = UDim2.new(frac, -7, 0.5, -7), BackgroundColor3 = Config.Colors.Text, BorderSizePixel = 0, ZIndex = 2, Parent = bg})
+    local knob = Create("Frame", {Size = UDim2.new(0, 14, 0, 14), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(frac, 0, 0.5, 0), BackgroundColor3 = Config.Colors.Text, BorderSizePixel = 0, ZIndex = 2, Parent = bg})
     Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = knob})
+
+    local lastVal = default
+    local function visual(v)
+        local pos = math.clamp((v - min) / (max - min), 0, 1)
+        fill.Size = UDim2.new(pos, 0, 1, 0)
+        knob.Position = UDim2.new(pos, 0, 0.5, 0)
+        valueBox.Text = show(v)
+    end
+    -- commit: move the bar, remember it, tell the feature (only when the value really changed)
+    local function commit(val)
+        val = math.clamp(val, min, max)
+        visual(val)
+        if val == lastVal then return end
+        lastVal = val
+        if not noSave then
+            local s = State.Store.sliders
+            if type(s) ~= "table" then s = {} State.Store.sliders = s end
+            s[text] = val
+            SaveStore()
+        end
+        if callback then State.SafeCall("slider " .. text, callback, val) end
+    end
+    -- "type the number you see": find the slider step whose displayed number is closest to what was typed
+    local function parseTyped(s)
+        local n = tonumber(tostring(s):match("%-?%d+%.?%d*"))
+        if not n then return nil end
+        if fmt and (max - min) <= 20000 then
+            local best, bestD = nil, math.huge
+            for r = min, max do
+                local sr = tonumber(show(r):match("%-?%d+%.?%d*"))
+                if sr then
+                    local d = math.abs(sr - n)
+                    if d < bestD then best, bestD = r, d if d == 0 then break end end
+                end
+            end
+            if best then return best end
+        end
+        return math.clamp(math.floor(n + 0.5), min, max)
+    end
+    table.insert(State.Connections, valueBox.Focused:Connect(function()
+        Tween(valueBox, 0.1, {BackgroundTransparency = 0.3})
+    end))
+    table.insert(State.Connections, valueBox.FocusLost:Connect(function()
+        Tween(valueBox, 0.1, {BackgroundTransparency = 1})
+        local v = parseTyped(valueBox.Text)
+        if v then commit(v) else visual(lastVal) end
+        visual(lastVal)
+    end))
 
     local dragging = false
     local function update(input)
         local pos = math.clamp((input.Position.X - bg.AbsolutePosition.X) / math.max(bg.AbsoluteSize.X, 1), 0, 1)
-        local val = math.floor(min + (max - min) * pos)
-        fill.Size = UDim2.new(pos, 0, 1, 0)
-        knob.Position = UDim2.new(pos, -7, 0.5, -7)
-        valueLbl.Text = fmt and fmt(val) or tostring(val)
-        if not noSave then State.Store.sliders[text] = val SaveStore() end
-        callback(val)
+        commit(math.floor(min + (max - min) * pos + 0.5))
     end
 
     CardHover(row, hit)
     table.insert(State.Connections, hit.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragging = true update(input) end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            Tween(knob, 0.1, {Size = UDim2.new(0, 18, 0, 18)})
+            update(input)
+        elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+            commit(origDefault) -- right-click = back to the default
+        end
     end))
     table.insert(State.Connections, UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragging = false end
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            dragging = false
+            Tween(knob, 0.12, {Size = UDim2.new(0, 14, 0, 14)})
+        end
     end))
     table.insert(State.Connections, UserInputService.InputChanged:Connect(function(input)
         if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then update(input) end
     end))
-    if savedV then pcall(callback, default) end -- apply the remembered value
+    if savedV and callback then State.SafeCall("slider " .. text, callback, default) end -- apply the remembered value
     -- Lets other code (presets) move the slider and its number without firing the callback.
-    return {Set = function(v)
-        local pos = math.clamp((v - min) / (max - min), 0, 1)
-        fill.Size = UDim2.new(pos, 0, 1, 0)
-        knob.Position = UDim2.new(pos, -7, 0.5, -7)
-        valueLbl.Text = fmt and fmt(v) or tostring(v)
+    return {Frame = row, Set = function(v)
+        v = math.clamp(tonumber(v) or min, min, max)
+        lastVal = v
+        visual(v)
     end}
 end
 
+-- A keybind row. Click it, press a key; Escape = unbind; click it again (or wait 10s) to cancel.
 function UI:CreateKeybind(parent, text, default, callback)
-    local sk = State.Store.keys[text]
+    default = default or Enum.KeyCode.Unknown
+    local keys = State.Store.keys
+    if type(keys) ~= "table" then keys = {} State.Store.keys = keys end
+    local sk = keys[text]
     local loadedKey = false
     if type(sk) == "string" then
         local okk, kc = pcall(function() return Enum.KeyCode[sk] end)
         if okk and kc then default = kc loadedKey = true end
     end
+    local function keyName(k) return (k == Enum.KeyCode.Unknown) and "none" or k.Name end
     local row = Card(parent, 38)
     Create("TextLabel", {Size = UDim2.new(1, -100, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = text, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, Parent = row})
-    local button = Create("TextButton", {Size = UDim2.new(0, 80, 0, 24), Position = UDim2.new(1, -90, 0.5, -12), BackgroundColor3 = Config.Colors.Header, Text = (default == Enum.KeyCode.Unknown) and "none" or default.Name, TextColor3 = Config.Colors.Accent, TextSize = 12, Font = Enum.Font.GothamBold, Parent = row})
+    local button = Create("TextButton", {Size = UDim2.new(0, 80, 0, 24), Position = UDim2.new(1, -90, 0.5, -12), BackgroundColor3 = Config.Colors.Header, Text = keyName(default), TextColor3 = Config.Colors.Accent, TextSize = 12, Font = Enum.Font.GothamBold, Parent = row})
     Create("UICorner", {CornerRadius = UDim.new(0, 5), Parent = button})
-    Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = button})
+    local stroke = Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = button})
+
+    local current = default
+    local capturing = false
+    local token = 0
+    local cancel
+    local function finish()
+        capturing = false
+        token += 1
+        State.Rebinding = false
+        State.ActiveRebind = nil
+        if State.CancelRebind == cancel then State.CancelRebind = nil end
+        stroke.Color = Config.Colors.Border
+    end
+    cancel = function()
+        button.Text = keyName(current)
+        finish()
+    end
+    local function assign(key) -- key == nil means "unbind"
+        current = key or Enum.KeyCode.Unknown
+        button.Text = keyName(current)
+        finish()
+        if callback then State.SafeCall("keybind " .. text, callback, current) end
+        local ks = State.Store.keys
+        if type(ks) ~= "table" then ks = {} State.Store.keys = ks end
+        ks[text] = current.Name
+        SaveStore()
+    end
 
     table.insert(State.Connections, button.MouseButton1Click:Connect(function()
+        if capturing then cancel() return end -- second click = cancel
+        if State.CancelRebind then pcall(State.CancelRebind) end -- only one row can listen at a time
+        capturing = true
+        token += 1
+        local my = token
         button.Text = "press a key..."
+        stroke.Color = Config.Colors.Accent
         State.Rebinding = true
-        State.ActiveRebind = function(key)
-            if key then
-                button.Text = key.Name
-                callback(key)
-                State.Store.keys[text] = key.Name SaveStore()
-            else
-                -- Escape = unbind (no key). "Unknown" never matches a real key press.
-                button.Text = "none"
-                callback(Enum.KeyCode.Unknown)
-                State.Store.keys[text] = "Unknown" SaveStore()
-            end
-        end
+        State.CancelRebind = cancel
+        -- called by the global input handler with the pressed KeyCode, or nil for Escape (= unbind, "Unknown" never matches a real key)
+        State.ActiveRebind = function(key) assign(key) end
+        task.delay(10, function() if capturing and token == my then cancel() end end)
     end))
-    if loadedKey then pcall(callback, default) end -- apply the remembered key
+    if loadedKey and callback then State.SafeCall("keybind " .. text, callback, default) end -- apply the remembered key
+    return {Frame = row, Set = function(k) current = k or Enum.KeyCode.Unknown button.Text = keyName(current) end}
 end
 
--- A plain full-width button. Returns the TextButton so the caller can wire .MouseButton1Click.
-function UI:CreateButton(parent, text, color)
+-- A plain full-width button. Returns the TextButton so the caller can wire .MouseButton1Click. Optional 4th arg = tooltip.
+function UI:CreateButton(parent, text, color, tip)
     local btn = Create("TextButton", {Size = UDim2.new(1, -10, 0, 34), BackgroundColor3 = color and Tone(color) or Config.Colors.Header, Text = text, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextWrapped = true, Parent = parent, AutoButtonColor = true})
     Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = btn})
     Create("UIStroke", {Color = color or Config.Colors.Border, Thickness = 1, Transparency = color and 0.55 or 0.4, Parent = btn})
+    if tip then UI:Tip(btn, tip) end
     return btn
 end
 
 -- A labelled text box. Returns the TextBox.
 function UI:CreateTextBox(parent, placeholder)
-    local box = Create("TextBox", {Size = UDim2.new(1, -10, 0, 32), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = placeholder, PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.Code, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, TextWrapped = true, Parent = parent})
+    local box = Create("TextBox", {Size = UDim2.new(1, -10, 0, 32), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = tostring(placeholder or ""), PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.Code, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, TextWrapped = true, Parent = parent})
     Create("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = box})
     Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = box})
     local stroke = Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = box})
@@ -499,7 +758,6 @@ function UI:CreateTextBox(parent, placeholder)
     return box
 end
 
--- A read-only info/output line. Returns the TextLabel so the caller can set .Text later.
 -- An option row: label on the left, a value pill on the right ("ON" lights up). Click anywhere to change it.
 -- Pass the text as "Label: Value"; assigning .Text later re-splits it, so old button-style code keeps working.
 function UI:CreateOption(parent, text, onClick)
@@ -508,6 +766,7 @@ function UI:CreateOption(parent, text, onClick)
     local pill = Create("TextLabel", {Size = UDim2.new(0, 132, 0, 22), Position = UDim2.new(1, -140, 0.5, -11), BackgroundColor3 = Config.Colors.Header, Text = "", TextSize = 11, Font = Enum.Font.GothamBold, TextTruncate = Enum.TextTruncate.AtEnd, Parent = row})
     Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = pill})
     local function render(t)
+        t = tostring(t)
         local name, val = t:match("^(.-):%s*(.*)$")
         if not name then name, val = t, "" end
         lbl.Text = name
@@ -519,10 +778,11 @@ function UI:CreateOption(parent, text, onClick)
     render(text)
     local hit = Create("TextButton", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", Parent = row})
     CardHover(row, hit)
-    if onClick then table.insert(State.Connections, hit.MouseButton1Click:Connect(onClick)) end
-    return setmetatable({MouseButton1Click = hit.MouseButton1Click}, {__newindex = function(_, k, v) if k == "Text" then render(v) end end})
+    if onClick then table.insert(State.Connections, hit.MouseButton1Click:Connect(function(...) State.SafeCall("option " .. tostring(text), onClick, ...) end)) end
+    return setmetatable({MouseButton1Click = hit.MouseButton1Click, Frame = row}, {__newindex = function(_, k, v) if k == "Text" then render(v) end end})
 end
 
+-- A read-only info/output line. Returns the TextLabel so the caller can set .Text later.
 function UI:CreateInfo(parent, text)
     local lbl = Create("TextLabel", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = text or "", TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, Parent = parent})
     Create("UIPadding", {PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2), Parent = lbl})
@@ -530,9 +790,12 @@ function UI:CreateInfo(parent, text)
 end
 
 -- A collapsible section. Returns a container frame -- create controls INTO it (UI:CreateButton(section, ...)).
--- Clicking the header shows/hides the group so a big tab stays tidy. Hidden bodies are skipped by the
--- page's UIListLayout, so collapsing actually closes the gap. startOpen defaults to true.
+-- Clicking the header shows/hides the group so a big tab stays tidy (and the hub remembers which you closed).
+-- Hidden bodies are skipped by the page's UIListLayout, so collapsing actually closes the gap. startOpen defaults to true.
 function UI:CreateSection(parent, title, startOpen)
+    local open = (startOpen ~= false)
+    local savedOpen = State.Store.sections and State.Store.sections[title]
+    if type(savedOpen) == "boolean" then open = savedOpen end
     local head = Create("TextButton", {Size = UDim2.new(1, -10, 0, 34), BackgroundColor3 = Config.Colors.Header, Text = "", AutoButtonColor = true, Parent = parent})
     Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = head})
     Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = head})
@@ -540,7 +803,7 @@ function UI:CreateSection(parent, title, startOpen)
     Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = accent})
     Create("TextLabel", {Size = UDim2.new(1, -44, 1, 0), Position = UDim2.new(0, 14, 0, 0), BackgroundTransparency = 1, Text = title, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = head})
     local arrow = Create("TextLabel", {Size = UDim2.new(0, 24, 1, 0), Position = UDim2.new(1, -28, 0, 0), BackgroundTransparency = 1, Text = "v", TextColor3 = Config.Colors.TextDark, TextSize = 13, Font = Enum.Font.GothamBold, Parent = head})
-    local body = Create("Frame", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Visible = (startOpen ~= false), Parent = parent})
+    local body = Create("Frame", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Visible = open, Parent = parent})
     Create("UIListLayout", {Parent = body, Padding = UDim.new(0, 6)})
     Create("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingBottom = UDim.new(0, 4), Parent = body})
     arrow.Text = body.Visible and "v" or ">"
@@ -548,7 +811,14 @@ function UI:CreateSection(parent, title, startOpen)
         body.Visible = o
         arrow.Text = o and "v" or ">"
     end
-    table.insert(State.Connections, head.MouseButton1Click:Connect(function() setOpen(not body.Visible) end))
+    table.insert(State.Connections, head.MouseButton1Click:Connect(function()
+        local o = not body.Visible
+        setOpen(o)
+        local s = State.Store.sections
+        if type(s) ~= "table" then s = {} State.Store.sections = s end
+        s[title] = o
+        SaveStore()
+    end))
     table.insert(State.Sections, {parent = parent, setOpen = setOpen})
     State.SectionBodies = State.SectionBodies or {}
     State.SectionBodies[body] = {setOpen = setOpen, title = title}
@@ -556,10 +826,11 @@ function UI:CreateSection(parent, title, startOpen)
 end
 
 -- A dropdown. items is a list of strings; onPick(value) fires on selection. Returns a table with
--- :SetItems(list) so the caller can refill it. The open list overlaps whatever's below it.
+-- :SetItems(list) so the caller can refill it, :Set(name) to change the shown value without firing onPick,
+-- :Close(), .Value (last pick) and .Frame. The open list overlaps whatever's below it; only one is open at a time.
 function UI:CreateDropdown(parent, placeholder, onPick)
     local holder = Create("Frame", {Size = UDim2.new(1, -10, 0, 30), BackgroundTransparency = 1, Parent = parent, ZIndex = 2})
-    local head = Create("TextButton", {Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Config.Colors.Card, Text = "  " .. placeholder, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = holder, ZIndex = 2})
+    local head = Create("TextButton", {Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Config.Colors.Card, Text = "  " .. tostring(placeholder), TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = holder, ZIndex = 2})
     Create("UIPadding", {PaddingRight = UDim.new(0, 26), Parent = head}) -- keep text clear of the arrow
     Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = head})
     Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = head})
@@ -572,31 +843,50 @@ function UI:CreateDropdown(parent, placeholder, onPick)
     local scroll = Create("ScrollingFrame", {Size = UDim2.new(1, -4, 1, -4), Position = UDim2.new(0, 2, 0, 2), BackgroundTransparency = 1, ScrollBarThickness = 3, BorderSizePixel = 0, Parent = list, ZIndex = 5, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y})
     Create("UIListLayout", {Parent = scroll, Padding = UDim.new(0, 2)})
 
-    local obj = {Open = false, Frame = holder}
-    local function setOpen(o)
-        obj.Open = o
-        list.Visible = o
-        arrow.Text = o and "^" or "v"
-        local rows = #scroll:GetChildren() - 1 -- minus the UIListLayout
-        local h = o and math.min(rows, 6) * 26 + 4 or 0
+    local obj = {Open = false, Frame = holder, Value = nil}
+    local function relayout()
+        local rows = 0
+        for _, c in ipairs(scroll:GetChildren()) do if c:IsA("GuiObject") then rows += 1 end end
+        local h = obj.Open and (math.min(math.max(rows, 1), 6) * 26 + 4) or 0
+        list.Visible = obj.Open
         list.Size = UDim2.new(1, 0, 0, h)
         -- Grow the holder too: the page's layout then pushes everything below it down, and the
         -- scrolling page can't clip the list (it used to get cut off near the bottom of a tab).
-        holder.Size = UDim2.new(1, -10, 0, o and (34 + h) or 30)
+        holder.Size = UDim2.new(1, -10, 0, obj.Open and (34 + h) or 30)
+    end
+    local function setOpen(o)
+        if o and State.OpenDropdown and State.OpenDropdown ~= obj then pcall(State.OpenDropdown.Close, State.OpenDropdown) end
+        obj.Open = o
+        State.OpenDropdown = o and obj or (State.OpenDropdown ~= obj and State.OpenDropdown or nil)
+        arrow.Text = o and "^" or "v"
+        relayout()
+    end
+    function obj:Close() if obj.Open then setOpen(false) end end
+    function obj:Set(name)
+        obj.Value = name
+        head.Text = "  " .. tostring(name)
     end
     table.insert(State.Connections, head.MouseButton1Click:Connect(function() setOpen(not obj.Open) end))
 
     function obj:SetItems(items)
-        for _, c in pairs(scroll:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+        for _, c in ipairs(scroll:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+        items = type(items) == "table" and items or {}
+        if #items == 0 then
+            Create("TextLabel", {Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "  (nothing to pick yet)", TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, Parent = scroll, ZIndex = 5})
+        end
         for _, name in ipairs(items) do
-            local row = Create("TextButton", {Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = Config.Colors.Header, Text = "  " .. name, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, Parent = scroll, ZIndex = 5})
+            name = tostring(name)
+            local picked = (name == obj.Value)
+            local row = Create("TextButton", {Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = Config.Colors.Header, Text = "  " .. name, TextColor3 = picked and Config.Colors.Accent or Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = scroll, ZIndex = 5})
             Create("UICorner", {CornerRadius = UDim.new(0, 5), Parent = row})
             table.insert(State.Connections, row.MouseButton1Click:Connect(function()
+                obj.Value = name
                 head.Text = "  " .. name
                 setOpen(false)
-                onPick(name)
+                if onPick then State.SafeCall("dropdown pick", onPick, name) end
             end))
         end
+        relayout() -- a list refilled while open resizes at once
     end
     return obj
 end
@@ -1482,4 +1772,47 @@ local function ReactToSpeaker(player)
         V.Reacting = false
     end)
 end
-
+
+local function ToggleVoiceReact()
+    local V = State.Features.Voice
+    if V.On then
+        V.On = false
+        V.Gen += 1
+        for _, rec in pairs(V.Analyzers) do if rec.analyzer then pcall(function() rec.analyzer:Destroy() end) end end
+        V.Analyzers = {}
+        Notify("Voice reactor off")
+        return false
+    end
+    V.On = true
+    V.Gen += 1
+    V.Analyzers = {}
+    V.Reacting = false -- clear any stuck flag from a prior reaction that may have errored out
+    local gen = V.Gen
+    Notify("Voice reactor ON - have a friend talk to test")
+    task.spawn(function()
+        local ticks, anyFound = 0, false
+        while State.Active and V.On and V.Gen == gen do
+            task.wait(0.15)
+            for _, pl in ipairs(Players:GetPlayers()) do
+                if pl ~= Players.LocalPlayer and pl.Character then
+                    local az = GetVoiceAnalyzer(pl)
+                    if az then
+                        anyFound = true
+                        local lvl = 0
+                        pcall(function() lvl = az.RmsLevel end)
+                        if lvl > V.Threshold and tick() - V.LastReact > 3 and not V.Reacting then
+                            V.LastReact = tick()
+                            if V.StatusLabel then V.StatusLabel.Text = "reacting to " .. pl.Name .. "  (lvl " .. string.format("%.2f", lvl) .. ")" end
+                            ReactToSpeaker(pl)
+                        end
+                    end
+                end
+            end
+            ticks = ticks + 1
+            if ticks == 8 and not anyFound and V.StatusLabel then
+                V.StatusLabel.Text = "no mic inputs found - this game may not have voice chat / Audio API on"
+            end
+        end
+    end)
+    return true
+end

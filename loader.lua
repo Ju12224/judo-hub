@@ -1,7 +1,7 @@
 -- Judo Hub loader: downloads the 4 parts, joins them into one script and runs it.
 -- One-line use:  loadstring(game:HttpGet("https://raw.githubusercontent.com/Ju12224/judo-hub/main/loader.lua"))()
 local BASE = "https://raw.githubusercontent.com/Ju12224/judo-hub/main/"
-local PARTS = {"judo-hub-1-core.lua", "judo-hub-2-features.lua", "judo-hub-3-aim-esp.lua", "judo-hub-4-ui.lua"}
+local PARTS = {"judo-hub-1-core.lua", "judo-hub-2-aim-team.lua", "judo-hub-3-dodge-tools.lua", "judo-hub-4-ui.lua"}
 
 local genv = getgenv and getgenv() or _G
 genv.JudoLoaderURL = BASE .. "loader.lua" -- the hub uses this to reload itself and to come back after a server hop

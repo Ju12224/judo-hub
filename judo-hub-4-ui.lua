@@ -1,8 +1,19 @@
 -- UI BUILD
 local function BuildUI()
     local parent = (gethui and gethui()) or Players.LocalPlayer:WaitForChild("PlayerGui")
-    local gui = Create("ScreenGui", {Name = "JudoHub", Parent = parent, ResetOnSpawn = false})
+    local gui = Create("ScreenGui", {Name = "JudoHub", Parent = parent, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 50})
     State.Gui = gui
+    -- Every risky block runs through safe(): an error is printed to F9 and the REST of the UI still builds.
+    -- (An uncaught error in the middle of BuildUI used to leave a window with no page selected = an empty dark box.)
+    State.UIErrors = {}
+    local function safe(name, fn, ...)
+        local ok, err = xpcall(fn, debug.traceback, ...)
+        if not ok then
+            State.UIErrors[#State.UIErrors + 1] = name
+            warn("[Judo Hub] UI block '" .. name .. "' failed (the rest of the hub still works):\n" .. tostring(err))
+        end
+        return ok
+    end
 
     State.ToastHolder = Create("Frame", {Name = "Toasts", Parent = gui, Size = UDim2.new(0, 260, 1, -20), Position = UDim2.new(1, -274, 0, 10), BackgroundTransparency = 1})
     Create("UIListLayout", {Parent = State.ToastHolder, VerticalAlignment = Enum.VerticalAlignment.Bottom, Padding = UDim.new(0, 5)})
@@ -203,8 +214,10 @@ local function BuildUI()
     end
 
     for i, c in ipairs(CATS) do CreateTabBtn(c[1], i) end
+    -- Select a page RIGHT AWAY: whatever fails later, the window always shows a real page (never an empty box).
+    safe("first page", SwitchTab, "Aim")
 
-    do -- (own scope: keeps this function under Luau's 200-locals limit)
+    safe("Search", function() -- (own scope: keeps this function under Luau's 200-locals limit)
     -- SMART SEARCH: remembers every control as it is built; typing in the title-bar box finds settings by name,
     -- by section/tab name, by nicknames ("aimbot", "wallhack", "hotkey"...) and by loose spelling, then jumps to it.
     State.SectionBodies = State.SectionBodies or {}
@@ -231,13 +244,16 @@ local function BuildUI()
         team = "team enemy teammate ignore marks", friends = "friends ignore", hotkey = "key keybind", bind = "keybind key", keys = "keybind",
         speed = "speed walk fly", walk = "walkspeed speed", jump = "jump power", fly = "fly", noclip = "noclip walls",
         color = "color colour", colour = "color colour", theme = "accent color appearance", save = "save settings reset",
+        invisible = "invisibility hide ghost", ghost = "invisibility invisible", hide = "invisibility", gun = "dodge smart weapon trigger", scope = "zoom binoculars",
+        compact = "compact layout", text = "text size accessibility", font = "text size", export = "backup export import", import = "backup export import", backup = "export import settings",
+        setup = "setup assistant wizard", wizard = "setup assistant", quick = "quick bar", shortcut = "keybind key", resize = "window size reset", opacity = "window opacity", scale = "ui scale",
         dodge = "dodge projectile sidestep", evade = "dodge projectile", projectile = "dodge projectile bullets", sound = "synthblox sound beat", beat = "synthblox beat", reload = "reload hub", smooth = "smoothing", prediction = "lead predict",
     }
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
     Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = searchBox})
     Create("UIPadding", {Parent = searchBox, PaddingLeft = UDim.new(0, 8)})
     Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = searchBox})
-    local panel = Create("ScrollingFrame", {Name = "SearchResults", Parent = main, Size = UDim2.new(0, 330, 0, 0), Position = UDim2.new(0, 132, 0, TB + 2), BackgroundColor3 = Config.Colors.Secondary, BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false, ZIndex = 200})
+    local panel = Create("ScrollingFrame", {Name = "SearchResults", Parent = main, Size = UDim2.new(0, 340, 0, 0), Position = UDim2.new(0, 132, 0, TB + 2), BackgroundColor3 = Config.Colors.Secondary, BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false, ZIndex = 200})
     Create("UICorner", {CornerRadius = UDim.new(0, 8), Parent = panel})
     Create("UIStroke", {Color = Config.Colors.Border, Thickness = 1, Parent = panel})
     Create("UIListLayout", {Parent = panel, Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder})
@@ -272,6 +288,7 @@ local function BuildUI()
         local label = e.label:lower()
         local hay = label .. " " .. (info.section or ""):lower() .. " " .. (info.pageLabel or ""):lower() .. " " .. (info.cat or ""):lower()
         local total = 0
+        if e.kind == "CreateSection" then total = total - 15 end
         for _, tk in ipairs(tokens) do
             local alts = {tk}
             local al = ALIASES[tk]
@@ -294,9 +311,30 @@ local function BuildUI()
                 end
             end
             if best == 0 then return 0 end
+            if label:sub(1, #tk) == tk then best = best + 25 end -- label starts with what you typed
             total = total + best
         end
-        return total
+        return math.max(total, 1)
+    end
+
+    -- current value of a control (for the results list): ON/OFF for toggles, the number/word for sliders and options
+    local function curVal(e)
+        local inst = e.inst
+        if not inst or not inst.Parent then return nil end
+        if e.kind == "CreateToggle" then
+            for _, c in ipairs(inst:GetChildren()) do
+                if c:IsA("Frame") and c.Size.X.Offset == 38 then return (c.BackgroundColor3 == Config.Colors.Accent) and "ON" or "OFF" end
+            end
+        elseif e.kind == "CreateOption" or e.kind == "CreateSlider" then
+            local n = 0
+            for _, c in ipairs(inst:GetChildren()) do
+                if c:IsA("TextLabel") then
+                    n += 1
+                    if n == 2 and c.Text ~= "" then return c.Text end
+                end
+            end
+        end
+        return nil
     end
 
     local function flash(inst)
@@ -324,7 +362,7 @@ local function BuildUI()
         end)
     end
 
-    State.Resolve, State.GoTo = resolve, goTo
+    State.Resolve, State.GoTo, State.SearchPanel = resolve, goTo, panel
     local lastResults, searchToken = {}, 0
     local function runSearch()
         for _, c in ipairs(panel:GetChildren()) do if c:IsA("TextButton") or c:IsA("TextLabel") then c:Destroy() end end
@@ -341,14 +379,16 @@ local function BuildUI()
         end
         table.sort(scored, function(a, b) return a.s > b.s end)
         lastResults = {}
-        local n = math.min(#scored, 8)
+        local n = math.min(#scored, 14)
         for i = 1, n do
             local e = scored[i].e
             lastResults[i] = e
             local info = resolve(e)
             local row = Create("TextButton", {LayoutOrder = i, Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = Config.Colors.Card, Text = "", AutoButtonColor = true, ZIndex = 201, Parent = panel})
             Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = row})
-            Create("TextLabel", {Size = UDim2.new(1, -10, 0, 18), Position = UDim2.new(0, 8, 0, 2), BackgroundTransparency = 1, Text = e.label, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row})
+            local val = curVal(e)
+            if val then Create("TextLabel", {Size = UDim2.new(0, 96, 0, 18), Position = UDim2.new(1, -104, 0, 2), BackgroundTransparency = 1, Text = val, TextColor3 = Config.Colors.Accent, TextSize = 12, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row}) end
+            Create("TextLabel", {Size = UDim2.new(1, val and -112 or -10, 0, 18), Position = UDim2.new(0, 8, 0, 2), BackgroundTransparency = 1, Text = e.label, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row})
             Create("TextLabel", {Size = UDim2.new(1, -10, 0, 14), Position = UDim2.new(0, 8, 0, 20), BackgroundTransparency = 1, Text = (info.cat or "") .. "  >  " .. (info.pageLabel or "") .. ((info.section ~= "" and info.section ~= e.label) and ("  >  " .. info.section) or ""), TextColor3 = Config.Colors.TextDark, TextSize = 11, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row})
             row.MouseButton1Click:Connect(function() goTo(e) end)
         end
@@ -356,7 +396,7 @@ local function BuildUI()
             Create("TextLabel", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = "Nothing found - try another word", TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.Gotham, ZIndex = 202, Parent = panel})
             n = 1
         end
-        panel.Size = UDim2.new(0, 330, 0, math.min(n, 8) * 38 + 8)
+        panel.Size = UDim2.new(0, 340, 0, math.min(n, 8) * 38 + 8)
         panel.Visible = true
     end
     table.insert(State.Connections, searchBox:GetPropertyChangedSignal("Text"):Connect(function()
@@ -367,7 +407,8 @@ local function BuildUI()
     table.insert(State.Connections, searchBox.FocusLost:Connect(function(enter)
         if enter and lastResults[1] then goTo(lastResults[1]) end
     end))
-    end -- search scope
+    State.SearchBox = searchBox
+    end) -- search scope
 
 
     -- PLAYERS PAGE: fling toggle + one row per player with TP and Fling buttons
@@ -591,7 +632,7 @@ local function BuildUI()
     local missileBtn = UI:CreateButton(secLimbs, "Limb missiles (at nearest)", Color3.fromRGB(180, 70, 40))
     table.insert(State.Connections, missileBtn.MouseButton1Click:Connect(function() LimbMissiles() end))
 
-    do -- aim tab scope (keeps the builder under Luau's 200-locals limit)
+    safe("Aim tab", function() -- aim tab scope (keeps the builder under Luau's 200-locals limit)
     -- AIM LOCK 2.0: auto-targets enemies only (team check), FOV circle, wall check, smoothing, prediction.
     UI:CreateInfo(aimPage, "AIM LOCK  -  on/off, presets, who it targets and how it moves. Teams, ESP & FOV and the trigger bot are the other tabs along the top. Everything is saved.")
     local secLock = UI:CreateSection(aimPage, "Lock  -  on / off & status", true)
@@ -898,10 +939,10 @@ local function BuildUI()
         for _, f in ipairs(syncList) do pcall(f) end
         LockSave()
     end
-    end -- aim tab scope
+    end) -- aim tab scope
 
-    -- VISUALS PAGE: ESP + FOV circle (drawn on your screen only). Trigger bot goes at the end of the Aim tab.
-    do
+    -- VISUALS PAGE: ESP + FOV circle (drawn on your screen only), plus the Trigger bot page.
+    safe("ESP, FOV, Trigger", function()
         local E, F, T = State.Features.Esp, State.Features.FovDraw, State.Features.Trigger
         if not FOV_COLORS[F.ColorIdx] then F.ColorIdx = 1 end
         UI:CreateInfo(visPage, "VISUALS  -  drawn on YOUR screen only. Everything here saves automatically and comes back next time.")
@@ -933,7 +974,7 @@ local function BuildUI()
         visToggle(secEsp, E, "esp", ESP_KEYS, "Tracers", "Tracer lines")
         visToggle(secEsp, E, "esp", ESP_KEYS, "EnemiesOnly", "Enemies only (hide teammates)")
         UI:CreateSlider(secEsp, "ESP max distance", 100, 3000, E.MaxDist, function(v) E.MaxDist = v end, function(v) return v .. " studs" end)
-        UI:CreateInfo(secEsp, "Colors: green = teammate, red = enemy, yellow = who your aim lock is on. Team colors come from the Aim tab's team engine.")
+        UI:CreateInfo(secEsp, "Colors: green = teammate, red = enemy, yellow = who your aim lock is on. Team colors come from the team engine (Combat > Teams). Only drawn on your screen.")
 
         local secFov = UI:CreateSection(visPage, "FOV circle  -  show the aim lock's reach", true)
         local fovBtn = UI:CreateButton(secFov, "FOV circle: OFF", Color3.fromRGB(40, 140, 110))
@@ -952,7 +993,7 @@ local function BuildUI()
         visToggle(secFov, F, "fovd", FOVD_KEYS, "Filled", "Filled circle")
         UI:CreateSlider(secFov, "Line thickness", 1, 6, F.Thickness, function(v) F.Thickness = v end)
         UI:CreateSlider(secFov, "Opacity", 10, 100, F.Alpha, function(v) F.Alpha = v end, function(v) return v .. "%" end)
-        UI:CreateInfo(secFov, "The circle's size is the FOV slider in Aim > Targeting. It only limits the aim lock when '360 scan' is OFF - with 360 scan on, the lock looks everywhere.")
+        UI:CreateInfo(secFov, "The circle's size is the FOV slider in Combat > Aim lock > Targeting. It only limits the aim lock when '360 scan' is OFF - with 360 scan on, the lock looks everywhere.")
 
         -- TRIGGER BOT (end of the Aim tab)
         local secTrig = UI:CreateSection(trigPage, "Trigger bot  -  auto-fire on enemies", true)
@@ -970,12 +1011,41 @@ local function BuildUI()
         UI:CreateSlider(secTrig, "Max range", 50, 2000, T.MaxDist, function(v) T.MaxDist = v end, function(v) return v .. " studs" end)
 
         -- bring back what was on last time
-        if E.AutoOn and ToggleVisEsp() then espBtn2.Text = "ESP: ON (click to turn off)" end
-        if F.AutoOn and ToggleFovDraw() then fovBtn.Text = "FOV circle: ON (click to turn off)" end
-    end
+        local okE, onE = pcall(function() return E.AutoOn and ToggleVisEsp() end)
+        if okE and onE then espBtn2.Text = "ESP: ON (click to turn off)" elseif not okE then warn("[Judo Hub] ESP auto-start failed: " .. tostring(onE)) end
+        local okF, onF = pcall(function() return F.AutoOn and ToggleFovDraw() end)
+        if okF and onF then fovBtn.Text = "FOV circle: ON (click to turn off)" elseif not okF then warn("[Judo Hub] FOV circle auto-start failed: " .. tostring(onF)) end
+    end)
+
+    -- STABILIZER page section (moves only your own character, so other players see the results)
+    safe("Stabilizer", function()
+        local Z = Stabilizer
+        local sec = UI:CreateSection(bodyPage, "Stabilizer  -  anti-void, anti-fling, rescue from walls", true)
+        UI:CreateInfo(sec, "Keeps your own character safe: puts you back on solid ground if you fall into the void, stops sudden huge speeds (someone flinging you), and lifts you out of walls. It only moves your own character, so other players see it too. It pauses while invisibility, fly, noclip, fling, spin or dodge is on.")
+        local statusLbl = UI:CreateInfo(sec, "off")
+        local btn = UI:CreateButton(sec, "Stabilizer: OFF", Color3.fromRGB(40, 140, 110))
+        table.insert(State.Connections, btn.MouseButton1Click:Connect(function()
+            local on = ToggleStabilizer()
+            btn.Text = on and "Stabilizer: ON (click to turn off)" or "Stabilizer: OFF"
+            if on then
+                task.spawn(function()
+                    while State.Active and Z.On do
+                        statusLbl.Text = tostring(Z.Status ~= "" and Z.Status or "on") .. ("  |  saves %d, flings stopped %d, rescues %d"):format(Z.Saves, Z.Flings, Z.Rescues)
+                        task.wait(0.5)
+                    end
+                    btn.Text = "Stabilizer: OFF"
+                    statusLbl.Text = "off"
+                end)
+            end
+        end))
+        UI:CreateToggle(sec, "StabVoid", "Anti-void (return to safe ground)", Z.AntiVoid, function(on) Z.AntiVoid = on State.Toggles.StabVoid:Set(on) end)
+        UI:CreateToggle(sec, "StabFling", "Anti-fling (cap extreme speed)", Z.AntiFling, function(on) Z.AntiFling = on State.Toggles.StabFling:Set(on) end)
+        UI:CreateToggle(sec, "StabRescue", "Rescue from walls", Z.Rescue, function(on) Z.Rescue = on State.Toggles.StabRescue:Set(on) end)
+        UI:CreateSlider(sec, "Max speed before anti-fling", 80, 400, Z.MaxSpeed, function(v) Z.MaxSpeed = v end, function(v) return v .. " st/s" end)
+    end)
 
     -- INVISIBILITY page section
-    do
+    safe("Invisibility", function()
         local I = State.Features.Invis
         local sec = UI:CreateSection(bodyPage, "Invisibility  -  hide from other players", true)
         UI:CreateInfo(sec, "Moves your real body under the map where nobody can see it, and you control a see-through copy that only you see. Other players see you vanish. While hidden you can't use tools or touch game objects, and a game that checks where players are may react. Use only in your own game / with friends.")
@@ -990,22 +1060,15 @@ local function BuildUI()
                 end)
             end
         end))
-        local look
-        local looks = {{"See-through", 0.45}, {"Faint ghost", 0.75}, {"Solid", 0}}
-        local li = 1
-        look = UI:CreateOption(sec, "Your copy looks: See-through", function()
-            li = li % #looks + 1
-            I.Alpha = looks[li][2]
-            look.Text = "Your copy looks: " .. looks[li][1]
-        end)
-        UI:CreateInfo(sec, "The copy look applies the next time you turn invisibility on.")
-    end
+        UI:CreateSlider(sec, "Your copy: how see-through (0 = solid)", 0, 90, math.clamp(math.floor(I.Alpha * 100 + 0.5), 0, 90), function(v) I.Alpha = v / 100 end, function(v) return v .. "%" end)
+        UI:CreateInfo(sec, "Only changes the copy YOU see - other players never see the copy. It applies the next time you turn invisibility on.")
+    end)
 
     -- PROJECTILE DODGE page
-    do
+    safe("Dodge", function()
         local D = State.Features.Dodge
         local sec = UI:CreateSection(dodgePage, "Projectile dodge  -  sidestep incoming shots", true)
-        UI:CreateInfo(sec, "Watches for fast-moving parts (bullets, arrows, thrown objects) that are heading at you and sidesteps just before they arrive. It cannot dodge instant-hit weapons - there is no projectile to see. Only use it in your own game / with friends.")
+        UI:CreateInfo(sec, "Watches for fast-moving parts (bullets, arrows, thrown objects) that are heading at you and sidesteps just before they arrive. It cannot dodge instant-hit weapons - there is no projectile to see. Dodging moves your REAL character, so other players see every sidestep (levels 2-3 also pass through walls and launch you, which looks odd to them). Only use it in your own game / with friends.")
         D.Status = UI:CreateInfo(sec, "off")
         local btn = UI:CreateButton(sec, "Projectile dodge: OFF", Color3.fromRGB(40, 140, 110))
         table.insert(State.Connections, btn.MouseButton1Click:Connect(function()
@@ -1014,7 +1077,8 @@ local function BuildUI()
             StoreSave("dodge", D, DODGE_KEYS)
             btn.Text = on and "Projectile dodge: ON (click to turn off)" or "Projectile dodge: OFF"
         end))
-        if D.AutoOn and ToggleDodge() then btn.Text = "Projectile dodge: ON (click to turn off)" end -- it was on last time
+        local okD, onD = pcall(function() return D.AutoOn and ToggleDodge() end) -- it was on last time
+        if okD and onD then btn.Text = "Projectile dodge: ON (click to turn off)" elseif not okD then warn("[Judo Hub] dodge auto-start failed: " .. tostring(onD)) end
         UI:CreateToggle(sec, "DodgeSmart", "Smart detect: dodge when a gun is aimed at me", D.Smart, function(on) D.Smart = on State.Toggles.DodgeSmart:Set(on) StoreSave("dodge", D, DODGE_KEYS) end)
         UI:CreateInfo(sec, "Dodges when another player holding a tool points their head at you with a clear line of sight. It uses the Level below, so level 3 does the wild moves. Works for instant-hit guns. (It only reacts to the direction they face, so a very quick flick can slip past.)")
         local lvlOpt
@@ -1053,7 +1117,7 @@ local function BuildUI()
         UI:CreateSlider(sec, "Ignore parts bigger than", 1, 20, D.MaxSize, function(v) D.MaxSize = v end, function(v) return v .. " studs" end)
         UI:CreateSlider(sec, "Time between dodges", 100, 800, D.Cooldown, function(v) D.Cooldown = v end, function(v) return v .. " ms" end)
         UI:CreateSlider(sec, "Scan range", 40, 200, D.Range, function(v) D.Range = v end, function(v) return v .. " studs" end)
-    end
+    end)
 
     -- TORNADO SPIN: your character spins fast (root rotation replicates).
     local secSpin = UI:CreateSection(bodyPage, "Tornado spin", true)
@@ -1521,6 +1585,10 @@ local function BuildUI()
     local A = State.Features.Appear
     local ScaleObj = Create("UIScale", {Parent = main, Scale = 1})
     local userScale = 1
+    -- extra UI preferences (compact mode, text size, last page) live in their own settings slot
+    local U2_KEYS = {"Last", "Compact", "Text"}
+    local U2 = {Last = "Aim", Compact = false, Text = 100}
+    pcall(StoreLoad, "ui2", U2, U2_KEYS)
     local function C3(r, g, b) return Color3.fromRGB(r, g, b) end
     local THEMES = {
         {"Midnight", {Main = C3(17, 18, 23), Secondary = C3(28, 30, 38), Accent = C3(96, 165, 250), Accent2 = C3(167, 139, 250), Text = C3(244, 245, 250), TextDark = C3(176, 183, 198), Header = C3(36, 39, 50), Card = C3(25, 27, 35), CardHover = C3(31, 34, 44), Off = C3(62, 66, 80), Sidebar = C3(21, 22, 28), Border = C3(42, 45, 55)}},
@@ -1604,8 +1672,9 @@ local function BuildUI()
     end
 
     -- Resize grip (bottom-right corner).
-    local grip = Create("TextButton", {Name = "ResizeGrip", Parent = main, Size = UDim2.fromOffset(20, 20), Position = UDim2.new(1, -20, 1, -20), BackgroundTransparency = 1, Text = "◢", TextColor3 = Config.Colors.TextDark, TextSize = 13, Font = Enum.Font.GothamBold, AutoButtonColor = false, ZIndex = 50})
-    local rs
+    local grip, rs
+    safe("Resize grip", function()
+    grip = Create("TextButton", {Name = "ResizeGrip", Parent = main, Size = UDim2.fromOffset(20, 20), Position = UDim2.new(1, -20, 1, -20), BackgroundTransparency = 1, Text = "◢", TextColor3 = Config.Colors.TextDark, TextSize = 13, Font = Enum.Font.GothamBold, AutoButtonColor = false, ZIndex = 50})
     table.insert(State.Connections, grip.InputBegan:Connect(function(i)
         if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
             rs = {p = i.Position, w = main.AbsoluteSize.X, h = main.AbsoluteSize.Y}
@@ -1627,10 +1696,26 @@ local function BuildUI()
             StoreSave("appear", A, APPEAR_KEYS)
         end
     end))
-    if A.W >= 460 and A.H >= 360 then
-        Config.WindowSize = Vector2.new(A.W, A.H)
-        main.Size = UDim2.fromOffset(A.W, A.H)
+    end) -- resize grip
+    -- Saved window size, then shrink to fit the screen (a 600x500 window is taller than a small Roblox window).
+    local function fitToScreen()
+        local w, h = Config.WindowSize.X, Config.WindowSize.Y
+        if A.W >= 460 and A.H >= 360 then w, h = A.W, A.H end
+        local sz = gui.AbsoluteSize
+        if sz.X > 200 and sz.Y > 200 then
+            w = math.clamp(w, 380, math.max(380, sz.X - 24))
+            h = math.clamp(h, 300, math.max(300, sz.Y - 24))
+        end
+        local resized = (math.abs(main.Size.X.Offset - w) > 1 or math.abs(main.Size.Y.Offset - h) > 1)
+        Config.WindowSize = Vector2.new(w, h)
+        if not State.Minimized then main.Size = UDim2.fromOffset(w, h) end
+        if resized then main.Position = UDim2.new(0.5, -w / 2, 0.5, -h / 2) end
+        local ap = main.AbsolutePosition - gui.AbsolutePosition
+        if sz.X > 200 and (ap.X > sz.X - 80 or ap.X < 80 - w or ap.Y > sz.Y - 40 or ap.Y < -4) then
+            main.Position = UDim2.new(0.5, -w / 2, 0.5, -h / 2) -- window was off-screen: put it back in the middle
+        end
     end
+    safe("fit window", fitToScreen)
 
     -- Animations: window pops in/out, pages slide in.
     State.SetVisible = function(v)
@@ -1653,27 +1738,35 @@ local function BuildUI()
         local baseSwitch = SwitchTab
         SwitchTab = function(name)
             baseSwitch(name)
-            local pg = State.Pages[name]
-            if A.Anim and pg and pg.Visible then
-                local target = pg.Position
-                pg.Position = target + UDim2.fromOffset(0, 12)
-                Tween(pg, 0.16, {Position = target})
-            end
+            pcall(function()
+                local pg = State.Pages[name]
+                if A.Anim and pg and pg.Visible then
+                    local target = pg.Position
+                    pg.Position = target + UDim2.fromOffset(0, 12)
+                    Tween(pg, 0.16, {Position = target})
+                end
+                if U2 and State.PageCat[name] and name ~= "Favorites" then
+                    U2.Last = name
+                    StoreSave("ui2", U2, U2_KEYS)
+                end
+            end)
         end
     end
 
     -- Click sound anywhere on the window.
-    local clickSnd = Create("Sound", {Name = "JudoClick", Parent = gui, SoundId = "rbxassetid://6895079853", Volume = 0.3})
-    table.insert(State.Connections, UserInputService.InputBegan:Connect(function(i)
-        if A.Sound and State.Visible and i.UserInputType == Enum.UserInputType.MouseButton1 then
-            local ap, as = main.AbsolutePosition, main.AbsoluteSize
-            local p = i.Position
-            if p.X >= ap.X and p.X <= ap.X + as.X and p.Y >= ap.Y and p.Y <= ap.Y + as.Y + 40 then pcall(function() clickSnd:Play() end) end
-        end
-    end))
+    safe("Click sound", function()
+        local clickSnd = Create("Sound", {Name = "JudoClick", Parent = gui, SoundId = "rbxassetid://6895079853", Volume = 0.3})
+        table.insert(State.Connections, UserInputService.InputBegan:Connect(function(i)
+            if A.Sound and State.Visible and i.UserInputType == Enum.UserInputType.MouseButton1 then
+                local ap, as = main.AbsolutePosition, main.AbsoluteSize
+                local p = i.Position
+                if p.X >= ap.X and p.X <= ap.X + as.X and p.Y >= ap.Y and p.Y <= ap.Y + as.Y + 40 then pcall(function() clickSnd:Play() end) end
+            end
+        end))
+    end)
 
     -- ---------- APPEARANCE PAGE ----------
-    do
+    safe("Appearance", function()
         UI:CreateInfo(appearPage, "APPEARANCE  -  everything here applies instantly and is remembered. Drag the little corner at the bottom-right of the window to resize it.")
         local secTheme = UI:CreateSection(appearPage, "Theme and accent color", true)
         for _, t in ipairs(THEMES) do
@@ -1700,6 +1793,8 @@ local function BuildUI()
             main.Size = UDim2.fromOffset(600, 500)
             main.Position = UDim2.new(0.5, -300, 0.5, -250)
             A.W, A.H = 0, 0
+            pcall(fitToScreen)
+            main.Position = UDim2.new(0.5, -Config.WindowSize.X / 2, 0.5, -Config.WindowSize.Y / 2)
             StoreSave("appear", A, APPEAR_KEYS)
         end))
         local secFx = UI:CreateSection(appearPage, "Effects and helpers", true)
@@ -1715,10 +1810,102 @@ local function BuildUI()
         flag("Animations", "Anim")
         flag("Click sounds", "Sound")
         flag("Quick bar (top of screen)", "Quick", function() if State.QuickBar then State.QuickBar.Visible = A.Quick end end)
-    end
+
+        -- Compact mode + text size (accessibility). Text size scales every label that exists when you move the slider.
+        local TS_ORIG = setmetatable({}, {__mode = "k"})
+        local tsToken = 0
+        State.ApplyTextSize = function(pct)
+            U2.Text = pct
+            local m = pct / 100
+            for _, d in ipairs(main:GetDescendants()) do
+                if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+                    local o = TS_ORIG[d]
+                    if not o then o = d.TextSize TS_ORIG[d] = o end
+                    d.TextSize = math.max(8, math.floor(o * m + 0.5))
+                end
+            end
+        end
+        local hiddenInfo = {}
+        State.SetCompact = function(on)
+            U2.Compact = on and true or false
+            local pad = on and 2 or 6
+            local holders = {}
+            for _, pg in pairs(State.Pages) do holders[#holders + 1] = pg end
+            for body in pairs(State.SectionBodies or {}) do holders[#holders + 1] = body end
+            for _, h in ipairs(holders) do
+                local l = h:FindFirstChildOfClass("UIListLayout")
+                if l then l.Padding = UDim.new(0, pad) end
+                for _, c in ipairs(h:GetChildren()) do
+                    if c:IsA("TextLabel") and c.AutomaticSize == Enum.AutomaticSize.Y and #c.Text > 90 and on then
+                        c.Visible = false hiddenInfo[c] = true
+                    end
+                end
+            end
+            if not on then for c in pairs(hiddenInfo) do c.Visible = true end hiddenInfo = {} end
+            StoreSave("ui2", U2, U2_KEYS)
+        end
+        local secAcc = UI:CreateSection(appearPage, "Layout and text size", true)
+        local compactOpt
+        compactOpt = UI:CreateOption(secAcc, "Compact mode (tight spacing, long help text hidden): " .. (U2.Compact and "ON" or "OFF"), function()
+            State.SetCompact(not U2.Compact)
+            compactOpt.Text = "Compact mode (tight spacing, long help text hidden): " .. (U2.Compact and "ON" or "OFF")
+        end)
+        UI:CreateSlider(secAcc, "Text size", 80, 140, U2.Text, function(v)
+            tsToken += 1
+            local my = tsToken
+            task.delay(0.12, function() if my == tsToken and State.Active then pcall(State.ApplyTextSize, v) StoreSave("ui2", U2, U2_KEYS) end end)
+        end, function(v) return v .. "%" end, true)
+        UI:CreateInfo(secAcc, "Text size changes everything already on screen; items created later (new players joining) use normal size until you move the slider again. Keys: Ctrl+F = search, [ and ] = previous/next tab, Ctrl+1..6 = categories, " .. tostring(State.UIKey.Name) .. " = hide window (also closes the Setup Assistant).")
+
+        -- Backup: copy every remembered setting as text, paste it back later (or on another account).
+        local secBk = UI:CreateSection(appearPage, "Backup  -  export / import settings", false)
+        UI:CreateInfo(secBk, "Export copies all your remembered settings (sliders, keybinds, ESP, FOV circle, trigger, dodge, appearance, aim lock) to the clipboard as text. Paste it into the box and press Import to restore it. Reload the hub after importing.")
+        local HttpS = game:GetService("HttpService")
+        local exportBtn = UI:CreateButton(secBk, "Export settings to clipboard", Config.Colors.Header)
+        table.insert(State.Connections, exportBtn.MouseButton1Click:Connect(function()
+            local okE, txt = pcall(function()
+                if State.FlushStore then State.FlushStore() end
+                local pack = {}
+                for k, v in pairs(State.Store) do pack[k] = v end
+                if State.AimSaveNow then State.AimSaveNow() end
+                if readfile then
+                    local okR, raw = pcall(readfile, "judo-aimlock.json")
+                    if okR and type(raw) == "string" and #raw > 2 then pack.aim = HttpS:JSONDecode(raw) end
+                end
+                return "JUDOHUB1:" .. HttpS:JSONEncode(pack)
+            end)
+            if not okE then Notify("Export failed (see F9)") warn("[Judo Hub] export: " .. tostring(txt)) return end
+            if setclipboard then
+                local okC = pcall(setclipboard, txt)
+                Notify(okC and ("Settings copied (" .. #txt .. " characters)") or "Clipboard copy failed - text printed to F9")
+                if not okC then warn(txt) end
+            else
+                warn("[Judo Hub] this executor has no setclipboard - copy your settings from here:\n" .. txt)
+                Notify("No clipboard in this executor - settings printed to F9")
+            end
+        end))
+        local importBox = UI:CreateTextBox(secBk, "paste exported settings here")
+        local importBtn = UI:CreateButton(secBk, "Import pasted settings", Config.Colors.Header)
+        table.insert(State.Connections, importBtn.MouseButton1Click:Connect(function()
+            local raw = importBox.Text or ""
+            raw = raw:gsub("^%s+", ""):gsub("%s+$", "")
+            if raw:sub(1, 9) ~= "JUDOHUB1:" then Notify("That isn't exported Judo Hub text") return end
+            local okD, dec = pcall(function() return HttpS:JSONDecode(raw:sub(10)) end)
+            if not okD or type(dec) ~= "table" then Notify("Import failed: text is damaged") return end
+            local n = 0
+            for _, k in ipairs({"sliders", "keys", "esp", "fovd", "trig", "dodge", "persist", "appear", "ui2"}) do
+                if type(dec[k]) == "table" then State.Store[k] = dec[k] n += 1 end
+            end
+            if type(dec.aim) == "table" and writefile then pcall(function() writefile("judo-aimlock.json", HttpS:JSONEncode(dec.aim)) end) n += 1 end
+            if State.FlushStore then State.FlushStore() end
+            State.AimSaveNow = nil -- don't let the unload overwrite the imported aim settings
+            importBox.Text = ""
+            Notify("Imported " .. n .. " group(s) - press Reload hub to apply")
+        end))
+    end)
 
     -- ---------- FAVORITES (click the small star in the corner of any setting) ----------
-    do
+    safe("Favorites", function()
         local favList = {}
         for k in tostring(A.Favs):gmatch("[^|]+") do favList[#favList + 1] = k end
         local isFav = {}
@@ -1752,7 +1939,7 @@ local function BuildUI()
                 Create("TextLabel", {Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, Text = "No favorites yet - click a star on any setting.", TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.Gotham, Parent = rowsHolder})
             end
         end
-        for _, e in ipairs(State.Registry) do
+        for _, e in ipairs(State.Registry or {}) do
             if e.kind ~= "CreateSection" and e.inst and e.inst.Parent then
                 local info = State.Resolve(e)
                 if info.page and info.pname ~= "Favorites" then
@@ -1779,10 +1966,10 @@ local function BuildUI()
             end
         end
         rebuild()
-    end
+    end)
 
     -- ---------- QUICK BAR ----------
-    do
+    safe("Quick bar", function()
         local qb = Create("Frame", {Name = "QuickBar", Parent = gui, Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, Position = UDim2.new(0.5, -160, 0, 8), BackgroundColor3 = Config.Colors.Secondary, BorderSizePixel = 0, Visible = A.Quick})
         State.QuickBar = qb
         Create("UICorner", {CornerRadius = UDim.new(0, 9), Parent = qb})
@@ -1812,9 +1999,11 @@ local function BuildUI()
         task.spawn(function()
             while State.Active do
                 for i, it in ipairs(items) do
-                    local on = it[2]()
-                    pills[i].BackgroundColor3 = on and Config.Colors.Accent or Config.Colors.Card
-                    pills[i].TextColor3 = on and Color3.fromRGB(12, 14, 20) or Config.Colors.Text
+                    local okq, on = pcall(it[2])
+                    if okq and pills[i].Parent then
+                        pills[i].BackgroundColor3 = on and Config.Colors.Accent or Config.Colors.Card
+                        pills[i].TextColor3 = on and Color3.fromRGB(12, 14, 20) or Config.Colors.Text
+                    end
                 end
                 task.wait(0.3)
             end
@@ -1834,10 +2023,10 @@ local function BuildUI()
         table.insert(State.Connections, UserInputService.InputEnded:Connect(function(i)
             if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then qd = false end
         end))
-    end
+    end)
 
     -- ---------- SETUP ASSISTANT ----------
-    do
+    safe("Setup assistant", function()
         local D = State.Features.Dodge
         local P = State.Features.Persist
         local function setOn(tbl, fn, want)
@@ -1919,7 +2108,9 @@ local function BuildUI()
             end},
         }
 
+        -- The backdrop starts BELOW the title bar, so the window's own X / minimise buttons are never covered.
         local overlay = Create("Frame", {Name = "Assistant", Parent = main, Size = UDim2.new(1, 0, 1, -TB), Position = UDim2.new(0, 0, 0, TB), BackgroundColor3 = Config.Colors.Main, BorderSizePixel = 0, Visible = false, ZIndex = 300})
+        State.AssistOverlay = overlay
         local barBg = Create("Frame", {Parent = overlay, Size = UDim2.new(1, 0, 0, 4), BackgroundColor3 = Config.Colors.Off, BorderSizePixel = 0})
         local bar = Create("Frame", {Parent = barBg, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = Config.Colors.Accent, BorderSizePixel = 0})
         Create("UIGradient", {Color = ColorSequence.new(Config.Colors.Accent, Config.Colors.Accent2), Parent = bar})
@@ -1942,7 +2133,8 @@ local function BuildUI()
         local backB = navBtn("Back", 0, 20, 90)
         local skipB = navBtn("Skip step", 0.5, -50, 100)
         local nextB = navBtn("Next", 1, -130, 110, true)
-        local closeB = Create("TextButton", {Parent = overlay, Size = UDim2.new(0, 70, 0, 20), Position = UDim2.new(1, -90, 0, 14), BackgroundTransparency = 1, Text = "Close", TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.GothamMedium})
+        local closeB = Create("TextButton", {Parent = overlay, Size = UDim2.new(0, 80, 0, 24), Position = UDim2.new(1, -96, 0, 10), BackgroundColor3 = Config.Colors.Header, Text = "Close  X", TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamBold, AutoButtonColor = true})
+        Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = closeB})
 
         local cur, tipTarget = 1, nil
         local show
@@ -2024,7 +2216,8 @@ local function BuildUI()
             end
         end))
 
-        local assistBtn = Create("TextButton", {Name = "AssistBtn", Parent = main, Size = UDim2.new(0, SB - 16, 0, 36), Position = UDim2.new(0, 8, 1, -46), BackgroundColor3 = Config.Colors.Accent, Text = "Setup Assistant", TextColor3 = Color3.fromRGB(12, 14, 20), TextSize = 13, Font = Enum.Font.GothamBold, AutoButtonColor = true})
+        local assistBtn
+        assistBtn = Create("TextButton", {Name = "AssistBtn", Parent = main, Size = UDim2.new(0, SB - 16, 0, 36), Position = UDim2.new(0, 8, 1, -46), BackgroundColor3 = Config.Colors.Accent, Text = "Setup Assistant", TextColor3 = Color3.fromRGB(12, 14, 20), TextSize = 13, Font = Enum.Font.GothamBold, AutoButtonColor = true})
         Create("UICorner", {CornerRadius = UDim.new(0, 9), Parent = assistBtn})
         Create("UIGradient", {Color = ColorSequence.new(Config.Colors.Accent, Config.Colors.Accent2), Rotation = 20, Parent = assistBtn})
         local function openAssistant(fromStart)
@@ -2040,18 +2233,103 @@ local function BuildUI()
         end
         table.insert(State.Connections, assistBtn.MouseButton1Click:Connect(function() openAssistant(A.WizDone) end))
         State.OpenAssistant = openAssistant
-        State.OnMinimize = function(min)
-            assistBtn.Visible = not min
-            grip.Visible = not min
-            if min then overlay.Visible = false end
+        State.AssistBtn = assistBtn
+        -- Anything that could cover the window can always be dismissed: the window key / Close button / this watchdog.
+        State.CloseOverlays = function()
+            local was = overlay.Visible
+            overlay.Visible = false
+            if State.SearchPanel then State.SearchPanel.Visible = false end
+            return was
         end
+        task.spawn(function()
+            while State.Active do
+                task.wait(0.4)
+                -- An open backdrop with no content (or a hidden/minimised window) is hidden automatically.
+                if overlay.Visible and (State.Minimized or not State.Visible or titleLbl.Text == "" or descLbl.Text == "") then
+                    overlay.Visible = false
+                end
+            end
+        end)
         -- (no auto-open: press "Setup Assistant" when you want it)
+    end)
+    State.OnMinimize = function(min)
+        if grip then grip.Visible = not min end
+        if State.AssistBtn then State.AssistBtn.Visible = not min end
+        if min and State.AssistOverlay then State.AssistOverlay.Visible = false end
     end
 
     -- apply saved look last, now that everything exists
-    if A.Theme ~= "Midnight" or A.Hue >= 0 then ApplyColors(buildColors(A.Theme, A.Hue)) end
+    if A.Theme ~= "Midnight" or A.Hue >= 0 then safe("saved theme", function() ApplyColors(buildColors(A.Theme, A.Hue)) end) end
+    if U2.Compact and State.SetCompact then safe("compact mode", State.SetCompact, true) end
+    if U2.Text ~= 100 and State.ApplyTextSize then safe("text size", State.ApplyTextSize, U2.Text) end
 
-    SwitchTab("Aim")
+    -- Keyboard helpers (used by the key handler below)
+    State.StepTab = function(d)
+        local ci = State.CurrentCat or 1
+        local subs = CATS[ci][2]
+        local idx = 1
+        for i, sp in ipairs(subs) do if sp[1] == State.CurrentTab then idx = i end end
+        SwitchTab(subs[(idx - 1 + d) % #subs + 1][1])
+    end
+    State.GoCat = function(i)
+        local c = CATS[i]
+        if c then SwitchTab(State.LastSub[i] or c[2][1][1]) end
+    end
+
+    -- Toasts: colour by meaning (green = on/saved, red = off/failed), no duplicates, at most 5 on screen, a timer line.
+    safe("Toasts", function()
+        local oldNotify = Notify
+        local lastText, lastAt = nil, 0
+        Notify = function(text)
+            text = tostring(text)
+            if text == lastText and tick() - lastAt < 0.4 then return end
+            lastText, lastAt = text, tick()
+            local holder = State.ToastHolder
+            if not holder or not holder.Parent then return end
+            local okT = pcall(function()
+                local kids = {}
+                for _, c in ipairs(holder:GetChildren()) do if c:IsA("Frame") then kids[#kids + 1] = c end end
+                while #kids >= 5 do table.remove(kids, 1):Destroy() end
+                local low = text:lower()
+                local col = Config.Colors.Accent
+                if low:find("enabled") or low:find("saved") or low:find("applied") or low:find("done") or low:find("copied") or low:find("imported") or low:find("%f[%a]on%f[%A]") then col = Config.Colors.Success end
+                if low:find("disabled") or low:find("fail") or low:find("can't") or low:find("cannot") or low:find("error") or low:find("no character") or low:find("won't") or low:find("%f[%a]off%f[%A]") then col = Config.Colors.Danger end
+                local life = math.clamp(1.8 + #text / 35, 2.2, 5)
+                local toast = Create("Frame", {Parent = holder, Size = UDim2.new(1, 0, 0, #text > 42 and 54 or 40), BackgroundColor3 = Config.Colors.Card, BorderSizePixel = 0, BackgroundTransparency = 1})
+                Create("UICorner", {CornerRadius = UDim.new(0, 8), Parent = toast})
+                local stroke = Create("UIStroke", {Color = col, Thickness = 1, Transparency = 1, Parent = toast})
+                local bar = Create("Frame", {Parent = toast, Size = UDim2.new(0, 3, 1, -14), Position = UDim2.new(0, 6, 0, 7), BackgroundColor3 = col, BorderSizePixel = 0, BackgroundTransparency = 1})
+                Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = bar})
+                local timer = Create("Frame", {Parent = toast, Size = UDim2.new(1, -20, 0, 2), Position = UDim2.new(0, 10, 1, -4), BackgroundColor3 = col, BorderSizePixel = 0, BackgroundTransparency = 1})
+                local label = Create("TextLabel", {Parent = toast, Size = UDim2.new(1, -28, 1, -6), Position = UDim2.new(0, 18, 0, 0), BackgroundTransparency = 1, Text = text, TextColor3 = Config.Colors.Text, TextTransparency = 1, TextSize = 12, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.GothamMedium})
+                local function fade(to)
+                    Tween(toast, 0.25, {BackgroundTransparency = to})
+                    Tween(stroke, 0.25, {Transparency = to == 0 and 0.4 or 1})
+                    Tween(bar, 0.25, {BackgroundTransparency = to})
+                    Tween(timer, 0.25, {BackgroundTransparency = to == 0 and 0.4 or 1})
+                    Tween(label, 0.25, {TextTransparency = to})
+                end
+                fade(0)
+                Tween(timer, life, {Size = UDim2.new(0, 0, 0, 2)})
+                task.delay(life, function()
+                    if not toast.Parent then return end
+                    fade(1)
+                    task.wait(0.3)
+                    toast:Destroy()
+                end)
+            end)
+            if not okT then pcall(oldNotify, text) end
+        end
+    end)
+
+    -- Final safety net: if some block failed, say so; make sure a real page and the window are showing.
+    State.Visible, State.Minimized = true, false
+    main.Visible = true
+    local startPage = (U2.Last and State.Pages[U2.Last] and State.PageCat[U2.Last] and U2.Last ~= "Favorites") and U2.Last or "Aim"
+    if not safe("select page", SwitchTab, startPage) then safe("select page (fallback)", SwitchTab, "Aim") end
+    if #State.UIErrors > 0 then
+        task.delay(1, function() Notify("UI: " .. #State.UIErrors .. " block(s) failed to build (" .. table.concat(State.UIErrors, ", "):sub(1, 60) .. ") - details in F9") end)
+    end
 end
 
 -- INPUT/KEYBINDS
@@ -2065,7 +2343,23 @@ table.insert(State.Connections, UserInputService.InputBegan:Connect(function(inp
     if gpe or UserInputService:GetFocusedTextBox() then return end
     State.KeysDown[input.KeyCode] = true
     if input.KeyCode == Enum.KeyCode.Unknown then return end -- mouse clicks etc. report Unknown: never match an unbound hotkey
+    if State.Visible and not State.Minimized and (UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)) then
+        local kc = input.KeyCode
+        local catKeys = {[Enum.KeyCode.One] = 1, [Enum.KeyCode.Two] = 2, [Enum.KeyCode.Three] = 3, [Enum.KeyCode.Four] = 4, [Enum.KeyCode.Five] = 5, [Enum.KeyCode.Six] = 6}
+        if kc == Enum.KeyCode.F and State.SearchBox then
+            task.defer(function() State.SearchBox:CaptureFocus() end)
+            return
+        elseif catKeys[kc] and State.GoCat then
+            pcall(State.GoCat, catKeys[kc])
+            return
+        end
+    end
+    if State.Visible and not State.Minimized and State.StepTab and (input.KeyCode == Enum.KeyCode.LeftBracket or input.KeyCode == Enum.KeyCode.RightBracket) then
+        pcall(State.StepTab, input.KeyCode == Enum.KeyCode.RightBracket and 1 or -1)
+        return
+    end
     if input.KeyCode == State.UIKey then
+        if State.CloseOverlays and State.Visible and State.CloseOverlays() then return end -- first press just closes a covering panel
         if State.SetVisible then
             State.SetVisible(not State.Visible)
         else

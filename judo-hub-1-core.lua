@@ -75,7 +75,6 @@ local State = {
         Voice = {On = false, Gen = 0, Analyzers = {}, Threshold = 0.05, LastReact = 0, Reacting = false, StatusLabel = nil},
         LockOn = {On = false, Gen = 0, Target = nil, AimPart = nil, Pinned = nil, Part = "Auto", Cam = true, Face = true, Cleanup = nil, IgnoreTeam = true, IgnoreFriends = false, Scan360 = true, Range = 1000, Mode = "Smart", WCenter = 1, WDist = 0.6, WHealth = 0.4, WThreat = 0.5, PingComp = true, Ping = 0, Vel = Vector3.zero, Fov = 900, Wall = false, Smooth = 1, Predict = 0.1, ZoomOnly = false, ZoomFov = 50, Hold = false, Sticky = true, Banned = {}, Info = nil, NextKey = Enum.KeyCode.Unknown, TeamMarks = {}, EnemyMarks = {}, Hurt = {}, Scanning = false, ScanCleanup = nil, OnMarks = nil, Learn = true, Squad = false, Near = {}, UnknownTeam = "enemy", BulletSpeed = 0, EspOn = false, EspGen = 0, EspCleanup = nil},
         Spin = {On = false, Gen = 0, Speed = 30},
-        Synth = {On = false, Testing = false, JumpPending = false, JumpBound = false, Gen = 0, Bpm = 120, Pattern = "J.L.J.LL", Slam = 90, StayPut = true, StepLabel = nil},
         BlackHole = {On = false, Gen = 0, Reach = 70, Max = 50, StatusLabel = nil},
         Persist = {On = true},
         Invis = {On = false, Gen = 0, Alpha = 0.45, Real = nil, Ghost = nil},

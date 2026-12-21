@@ -86,6 +86,8 @@ local function StopDodge()
         local c, h = GetChar()
         DodgeRestore(c, h, h and h.Position or Vector3.zero, true)
     end
+    -- hub unloading: the trainer's fake shots must not outlive it (a plain "dodge off" leaves the trainer running as a baseline)
+    if not State.Active and State.DodgeTrainerStop then pcall(State.DodgeTrainerStop) end
 end
 
 -- INVISIBILITY (void-hide): your REAL character is moved far under the map and anchored there, where nobody
@@ -109,7 +111,9 @@ local function StopInvis()
         if gh then rh.CFrame = gh.CFrame end -- come back where the copy is standing
         rh.AssemblyLinearVelocity = Vector3.zero
         rh.Anchored = false
-        SafeUnstick(real, rh, nil) -- never reappear inside a wall
+        rh.AssemblyAngularVelocity = Vector3.zero
+        local sn = State.SafeNet
+        SafeUnstick(real, rh, sn and sn.Last) -- never reappear inside a wall (falls back to the last safe ground)
     end
     if alive and (lp.Character == ghost or lp.Character == nil) then lp.Character = real end
     local cam = workspace.CurrentCamera
@@ -117,7 +121,15 @@ local function StopInvis()
         cam.CameraSubject = rhum
         if cam.CameraType ~= Enum.CameraType.Custom and cam.CameraType ~= Enum.CameraType.Scriptable then cam.CameraType = Enum.CameraType.Custom end
     end
-    if ghost then pcall(function() ghost:Destroy() end) end
+    if ghost then
+        pcall(function() -- a tool equipped onto the copy is the REAL tool object: send it home or it would be destroyed with the copy
+            local bp = lp:FindFirstChildOfClass("Backpack")
+            for _, ch in ipairs(ghost:GetChildren()) do
+                if ch:IsA("Tool") and bp then ch.Parent = bp end
+            end
+        end)
+        pcall(function() ghost:Destroy() end)
+    end
     if alive and I.Tool and I.Tool.Parent and rhum then pcall(function() rhum:EquipTool(I.Tool) end) end -- hand the tool back
     I.Tool = nil
     I.Real, I.Ghost = nil, nil
@@ -140,11 +152,13 @@ local function ToggleInvis()
     if I.UnequipTools == nil then I.UnequipTools = true end -- put a held tool back in the backpack while hidden
     if I.FollowTeleport == nil then I.FollowTeleport = true end -- if the game teleports your real body, the copy follows
     if I.KeepOnRespawn == nil then I.KeepOnRespawn = false end -- hide again automatically after you respawn
+    if I.ResetOnGhostDeath == nil then I.ResetOnGhostDeath = true end -- Reset pressed while hidden kills only the copy: also reset the real body so you respawn
     local lp = Players.LocalPlayer
     local real = lp.Character
     local rh = real and real:FindFirstChild("HumanoidRootPart")
     local rhum = real and real:FindFirstChildOfClass("Humanoid")
     if not (rh and rhum and rhum.Health > 0) then Notify("No character") return false end
+    if rhum.SeatPart or rhum.Sit then Notify("Get out of the seat / vehicle first (hiding would drag it under the map)") return false end
     real.Archivable = true
     local okc, ghost = pcall(function() return real:Clone() end)
     if not okc or not ghost then Notify("Could not copy your character") return false end
@@ -206,7 +220,12 @@ local function ToggleInvis()
             if not lost and cc ~= ghost and cc ~= real and cc ~= nil then lost = true end -- a new character spawned
             if lost then
                 if I.Gen == gen then
+                    local ghostDied = gh.Health <= 0 and real.Parent ~= nil and rhum.Health > 0
                     StopInvis()
+                    if ghostDied and I.ResetOnGhostDeath ~= false then
+                        pcall(function() rhum.Health = 0 end) -- you pressed Reset on the copy: reset the real body too
+                        Notify("Reset while hidden: respawning")
+                    end
                     I.Status = "visible (invisibility ended)"
                     if I.StatusLabel then pcall(function() I.StatusLabel.Text = I.Status end) end
                     Notify("Invisibility ended")
@@ -236,6 +255,11 @@ local function ToggleInvis()
                 I.StatusT = tick()
                 I.Status = ("HIDDEN %ds | body %d studs under map | tool %s | %d teleport follows | %d auto re-hides%s"):format(math.floor(tick() - (I.Since or tick())), math.floor((ghrp.Position.Y - rh.Position.Y) + 0.5), I.Tool and (I.Tool.Parent and I.Tool.Name .. " (backpack)" or "lost") or "none held", I.Follows or 0, I.Rehides or 0, I.KeepOnRespawn and " | auto re-hide ON" or "")
                 if I.StatusLabel then pcall(function() I.StatusLabel.Text = I.Status end) end
+            end
+            if I.UnequipTools ~= false then -- a tool equipped while hidden would be destroyed with the copy (or fire from under the map)
+                if ghost:FindFirstChildOfClass("Tool") then pcall(function() gh:UnequipTools() end) end
+                local rt = real:FindFirstChildOfClass("Tool")
+                if rt then I.Tool = I.Tool or rt pcall(function() rhum:UnequipTools() end) end
             end
             -- keep the copy matching the real humanoid movement stats (sprint scripts, speed pads) so it feels like you
             pcall(function()
@@ -408,6 +432,9 @@ do
         if D.DrawDebug == nil then D.DrawDebug = false end -- draw red lines to incoming parts (only you see them)
         D.SoundRange = D.SoundRange or 180 -- studs; how far away a gunshot sound / flash counts
         D.ReplayMax = D.ReplayMax or 40 -- replay log entries kept (10..100)
+        D.MaxParts = D.MaxParts or 500 -- most parts looked at per scan (150..1500); brand-new parts are always tracked even past this cap
+        if D.IgnoreFalling == nil then D.IgnoreFalling = true end -- ignore parts falling almost straight down below 160 st/s (rain, leaves, debris)
+        if D.PauseOnChaos == nil then D.PauseOnChaos = true end -- no projectile dodge while YOUR black hole / telekinesis / limb rain is flinging parts around you
         D.AdaptH = D.AdaptH or 0 -- learned extra reaction time in seconds (0..0.35); runtime value
         D.Misses = D.Misses or 0
         D.Learned = D.Learned or {}
@@ -652,7 +679,7 @@ local DODGE_LEVELS = {"1 - Real movement", "2 - Noclip + high jump", "3 - All ou
 -- walls (raycast), ledges and void (ground raycast at the landing spot). Reaction scales with D.TTI (time to impact):
 -- very short = instant blink, long = a real run-up slide. Everything here moves the REAL character, so others see it.
 local function DodgeMove(D, char, hrp, hum, v, c, rayParams)
-    local lvl = D.Level
+    local lvl = math.clamp(math.floor(tonumber(D.Level) or 1), 1, 3)
     local pos = hrp.Position
     local tti = D.TTI or 0.3
     local right = hrp.CFrame.RightVector
@@ -774,6 +801,8 @@ local function ToggleDodge()
     local charCache = setmetatable({}, {__mode = "k"}) -- part -> {parent, belongsToHumanoidModel}
     local queue, qn = {}, 0 -- new instances waiting to be checked as tracers / fire sounds / flashes
     local conns, dbg = {}, {}
+    local skipBig = setmetatable({}, {__mode = "k"}) -- anchored parts bigger than D.MaxSize (floors, walls): classified once
+    local fresh, fn = {}, 0 -- parts that appeared in the last few seconds: still tracked when a crowded scan hits the part cap
     local pending, okRun, lastHp, ping, pingT, warned = nil, 0, nil, 0, 0, false
     -- cheap on purpose: one table lookup per new instance; only candidates (big thin parts, beams, sounds, lights) are queued
     local c1 = workspace.DescendantAdded:Connect(function(d)
@@ -784,6 +813,7 @@ local function ToggleDodge()
             if DodgeX.PartClass[cn] then
                 born[d] = t
                 local s = d.Size
+                if fn < 150 and math.max(s.X, s.Y, s.Z) <= D.MaxSize then fn += 1 fresh[fn] = d end
                 if D.Hitscan ~= false and qn < 60 and (s.X >= 6 or s.Y >= 6 or s.Z >= 6) then qn += 1 queue[qn] = {d, t, 0} end
             elseif D.Hitscan ~= false and qn < 60 then
                 qn += 1 queue[qn] = {d, t, 0}
@@ -809,7 +839,7 @@ local function ToggleDodge()
                 acc = 0
                 local okS, errS = pcall(function()
                     local char, hrp, hum = GetChar()
-                    if not (char and hrp and hum and hum.Health > 0) then last = {} lastHp = nil qn = 0 return end
+                    if not (char and hrp and hum and hum.Health > 0) then last = {} lastHp = nil qn = 0 fn = 0 fresh = {} return end
                     local now = tick()
                     local me = hrp.Position
                     local G = DodgeX.Diag
@@ -844,16 +874,48 @@ local function ToggleDodge()
                         if okRun >= 6 then okRun = 0 D.AdaptH = math.max(0, D.AdaptH - 0.02) end
                     end
 
+                    -- your own chaos (black hole, telekinesis, limb rain, juggle) makes lots of fast parts around you: don't dodge those
+                    local F = State.Features
+                    local chaos = D.PauseOnChaos ~= false and (F.BlackHole.On or F.Telekinesis.On or F.Troll.Raining or F.Troll.Juggling ~= nil)
+                    -- seated / ragdolled / dead-ish: a sidestep would drag the vehicle or do nothing
+                    local seated = hum.SeatPart ~= nil or hum.PlatformStand
+                    local myRoot = hrp.AssemblyRootPart -- when seated this is the whole vehicle: its own parts are never "incoming"
                     overlap.FilterDescendantsInstances = {char}
-                    local parts = workspace:GetPartBoundsInRadius(me, D.Range, overlap)
+                    overlap.MaxParts = math.clamp(math.floor(tonumber(D.MaxParts) or 500), 150, 1500)
+                    local parts = chaos and {} or workspace:GetPartBoundsInRadius(me, D.Range, overlap)
+                    G.chaos = chaos
                     G.parts = #parts
+                    -- compact the list of brand-new parts; when the scan hit its part cap, add the new ones the cap cut off
+                    if fn > 0 then
+                        local inq
+                        if #parts >= overlap.MaxParts then
+                            G.trunc = (G.trunc or 0) + 1
+                            inq = {}
+                            for i = 1, #parts do inq[parts[i]] = true end
+                        end
+                        local w = 0
+                        for i = 1, fn do
+                            local fp = fresh[i]
+                            if fp.Parent and now - (born[fp] or 0) < 4 then
+                                w += 1
+                                fresh[w] = fp
+                                if inq and not inq[fp] and (fp.Position - me).Magnitude <= D.Range * 1.2 then parts[#parts + 1] = fp end
+                            end
+                        end
+                        for i = w + 1, fn do fresh[i] = nil end
+                        fn = w
+                    end
                     local seen = {}
                     local worstV, worstT, worstC, worstKey
                     local threats = {}
                     local nFast = 0
                     local grav = Vector3.new(0, -workspace.Gravity, 0)
                     local learned = D.Learned
+                    local ignoreFall = D.IgnoreFalling ~= false
+                    local teamCheck = D.SmartTeam
                     for _, part in ipairs(parts) do
+                      local sb = skipBig[part]
+                      if not (sb and sb > D.MaxSize) then -- (big static scenery was already classified: no further property reads)
                         local pos = part.Position
                         local prev = last[part]
                         if part.Anchored and prev and prev.pos == pos then
@@ -870,7 +932,7 @@ local function ToggleDodge()
                                     cc = {par, (m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil)}
                                     charCache[part] = cc
                                 end
-                                if not cc[2] then -- skip players / NPCs
+                                if not cc[2] and not (myRoot and part.AssemblyRootPart == myRoot) then -- skip players / NPCs and the vehicle you sit in
                                     local pv = part.AssemblyLinearVelocity
                                     local v = pv
                                     local acc3 = Vector3.zero
@@ -898,8 +960,10 @@ local function ToggleDodge()
                                             end
                                         end
                                     end
-                                    seen[part] = {pos = pos, t = now, pv = pv, a = acc3}
-                                    if v.Magnitude >= math.max(D.MinSpeed, 1) then
+                                    local rec = {pos = pos, t = now, pv = pv, a = acc3, o = prev and prev.o or pos, team = prev and prev.team}
+                                    seen[part] = rec
+                                    local vm = v.Magnitude
+                                    if vm >= math.max(D.MinSpeed, 1) and not (ignoreFall and v.Y < -0.85 * vm and vm < 160) then
                                         nFast += 1
                                         local key
                                         if prev and D.Learning ~= false and born[part] and now - born[part] < 3 and not DodgeX.Generic[part.Name] then
@@ -919,14 +983,22 @@ local function ToggleDodge()
                                                 if dd < bestD then bestD, tc, c = dd, t, rp end
                                             end
                                         end
-                                        if tc and c and tc > 0 and tc <= horizon and c.Magnitude <= D.HitRadius + big / 2 then
+                                        if tc and c and tc > 0 and tc <= horizon and c.Magnitude <= D.HitRadius + big / 2 and teamCheck and rec.team == nil then
+                                            -- whose shot is it? the player standing where it first appeared (cached per part)
+                                            local opl = DodgeX.NearestPlayer(rec.o, 14, lp)
+                                            rec.team = (opl ~= nil and LockSameTeam(opl)) and true or false
+                                        end
+                                        if tc and c and tc > 0 and tc <= horizon and c.Magnitude <= D.HitRadius + big / 2 and not (teamCheck and rec.team) then
                                             if #threats < 8 then threats[#threats + 1] = {v = v, t = tc, c = c, pos = pos} end
                                             if not worstT or tc < worstT then worstV, worstT, worstC, worstKey = v, tc, c, key or (part.Name .. "|" .. part.ClassName) end
                                         end
                                     end
                                 end
+                            elseif part.Anchored then
+                                skipBig[part] = big
                             end
                         end
+                      end
                     end
                     last = seen
                     G.fast = nFast
@@ -1004,9 +1076,10 @@ local function ToggleDodge()
                     end
                     if lineThreat and (not threatened or lineThreat.dist < threatened.dist) then threatened = lineThreat end
 
-                    local falling = me.Y < workspace.FallenPartsDestroyHeight + 60 -- already near the void: never start a dodge
-                    if threatened and not worstV and not falling and now - lastSmart >= (threatened.hot and D.Cooldown or math.max(D.Cooldown, 600)) / 1000 then
+                    local falling = me.Y < workspace.FallenPartsDestroyHeight + 60 or seated -- near the void, seated or ragdolled: never start a dodge
+                    if threatened and not worstV and not falling and now - lastDodge >= D.Cooldown / 1000 and now - lastSmart >= (threatened.hot and D.Cooldown or math.max(D.Cooldown, 600)) / 1000 then
                         lastSmart = now
+                        lastDodge = now
                         local p = me - threatened.from
                         local perp = p - threatened.look * p:Dot(threatened.look)
                         rayParams.FilterDescendantsInstances = {char}
@@ -1021,10 +1094,11 @@ local function ToggleDodge()
                     end
                     if D.Status and now - (D.StatusT or 0) > 0.5 and now - lastDodge > 2.5 then
                         D.StatusT = now
-                        D.Status.Text = ("ON L%d %s  |  fast parts: %d  |  incoming: %d%s  |  dodges: %d  |  react +%.2fs"):format(D.Level, D.Mode, nFast, #threats, worstT and (" (" .. ("%.2f"):format(worstT) .. "s)") or "", D.Count, D.AdaptH) .. (D.Smart and "  |  smart detect on" or "") .. (D.Hitscan ~= false and "  |  instant-hit watch on" or "") .. "  |  moves your real body"
+                        D.Status.Text = (chaos and "PAUSED - your own black hole / telekinesis / limb rain is moving parts around you" or seated and "PAUSED - seated or ragdolled (no sidestep)" or "") .. ("ON L%d %s  |  fast parts: %d  |  incoming: %d%s  |  dodges: %d  |  react +%.2fs"):format(D.Level, D.Mode, nFast, #threats, worstT and (" (" .. ("%.2f"):format(worstT) .. "s)") or "", D.Count, D.AdaptH) .. (D.Smart and "  |  smart detect on" or "") .. (D.Hitscan ~= false and "  |  instant-hit watch on" or "") .. "  |  moves your real body"
                     end
                     if worstV and not falling and now - lastDodge >= D.Cooldown / 1000 then
                         lastDodge = now
+                        lastSmart = now
                         rayParams.FilterDescendantsInstances = {char}
                         local right = hrp.CFrame.RightVector
                         right = Vector3.new(right.X, 0, right.Z)
@@ -1171,6 +1245,10 @@ end
 --   Rescue: if you end up inside a wall (e.g. after noclip) you are lifted out of it.
 -- Not wired to a button yet: call ToggleStabilizer() (returns true when turned on). Stabilizer.Status is a text line.
 local Stabilizer = {On = false, Gen = 0, Safe = nil, Saves = 0, Flings = 0, Rescues = 0, AntiVoid = true, AntiFling = true, Rescue = true, MaxSpeed = 160, Status = ""}
+-- False-trigger guards (round 5): anti-fling never touches you while seated (your velocity IS the vehicle's), while any of your own
+-- movement features is on, or when your WalkSpeed / jump boost legitimately makes you fast; a speed between MaxSpeed and 4x MaxSpeed
+-- must last two checks in a row (a jump pad or spring is brief), 4x MaxSpeed is cut at once. Ground is only remembered while standing
+-- on something that is not hazardous.
 local function ToggleStabilizer()
     local Z = Stabilizer
     if Z.On then Z.On = false Z.Gen += 1 Notify("Stabilizer off") return false end
@@ -1194,11 +1272,12 @@ local function ToggleStabilizer()
                 if killY ~= killY or killY < -50000 then killY = -500 end -- NaN / absurd: fall back to the default
                 local voidY = killY + 60
                 -- remember safe ground: standing on something, not near the void, moving slowly
-                if hum.FloorMaterial ~= Enum.Material.Air and pos.Y > voidY + 40 and hrp.AssemblyLinearVelocity.Magnitude < 40 and now - lastSafeAt > 0.5 then
+                local seatedNow = hum.SeatPart ~= nil or hum.Sit
+                if not seatedNow and hum.FloorMaterial ~= Enum.Material.Air and pos.Y > voidY + 40 and hrp.AssemblyLinearVelocity.Magnitude < 40 and now - lastSafeAt > 0.5 and hum.FloorMaterial ~= Enum.Material.CrackedLava then
                     lastSafeAt = now
                     Z.Safe = hrp.CFrame
                 end
-                local rescueCF = Z.Safe
+                local rescueCF = Z.Safe or (State.SafeNet and State.SafeNet.Last)
                 if not rescueCF then local sp = workspace:FindFirstChildWhichIsA("SpawnLocation", true) rescueCF = sp and sp.CFrame end -- no remembered ground yet: use a spawn pad
                 if Z.AntiVoid and pos.Y < voidY and rescueCF then
                     hrp.AssemblyLinearVelocity = Vector3.zero
@@ -1207,19 +1286,29 @@ local function ToggleStabilizer()
                     Notify("Stabilizer: pulled you out of the void")
                     return
                 end
-                local busy = F.Fling.Enabled or F.Fling.Busy or F.Fly.Enabled or F.Spin.On or F.Dodge.On or F.Noclip.Enabled
+                local busy = seatedNow or F.Fling.Enabled or F.Fling.Busy or F.Fly.Enabled or F.Spin.On or F.Dodge.On or F.Noclip.Enabled
+                    or F.Synth.On or F.Telekinesis.On or F.Vehicle.On or (State.FollowAPI and State.FollowAPI.State.On) or (F.Copycat and F.Copycat.On)
+                    or (F.Pogo and F.Pogo.On) or (F.Stilts and F.Stilts.On) or (F.Moonwalk and F.Moonwalk.On)
+                    or F.WalkSpeed.Enabled or F.JumpPower.Enabled or F.Troll.Raining
                 local vel = hrp.AssemblyLinearVelocity
                 local flingSpeed = Vector3.new(vel.X, math.max(vel.Y, 0), vel.Z).Magnitude -- a long fall is fast but not a fling
-                if Z.AntiFling and not busy and flingSpeed > Z.MaxSpeed and pos.Y > voidY then
-                    hrp.AssemblyLinearVelocity = Vector3.zero
-                    hrp.AssemblyAngularVelocity = Vector3.zero
-                    Z.Flings += 1
+                local limit = math.max(Z.MaxSpeed, hum.WalkSpeed * 2.5 + 20)
+                if Z.AntiFling and not busy and flingSpeed > limit and pos.Y > voidY then
+                    Z.Strikes = (Z.Strikes or 0) + 1
+                    if Z.Strikes >= 2 or flingSpeed > limit * 4 then
+                        Z.Strikes = 0
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                        hrp.AssemblyAngularVelocity = Vector3.zero
+                        Z.Flings += 1
+                    end
+                else
+                    Z.Strikes = 0
                 end
                 if Z.Rescue and not F.Noclip.Enabled and not next(DodgeNC.Parts) and now - lastStuckCheck > 1 then
                     lastStuckCheck = now
                     SafeOverlap.FilterDescendantsInstances = {char}
-                    if SafeStuck(hrp.CFrame) and hum.FloorMaterial == Enum.Material.Air then
-                        if SafeUnstick(char, hrp, Z.Safe) then Z.Rescues += 1 end
+                    if not seatedNow and SafeStuck(hrp.CFrame) and hum.FloorMaterial == Enum.Material.Air then
+                        if SafeUnstick(char, hrp, rescueCF) then Z.Rescues += 1 end
                     end
                 end
                 Z.Status = ("saves %d | flings stopped %d | rescues %d"):format(Z.Saves, Z.Flings, Z.Rescues)
@@ -1362,13 +1451,423 @@ end
 --   T = twirl (an instant half turn, everyone sees you spin on the beat)   R = random pick of J / L / T / .
 -- Each character is one step; two steps per beat, so 120 BPM = 4 steps a second. S.Swing (0..0.5, default 0) pushes
 -- every other step late for a groove. Hops stop under ceilings and nothing fires near the void.
+-- ===== SYNTH BOARD MODEL (for the step-grid UI) =====
+local SynthX = {}
+do
+    SynthX.Rows = {
+        {name = "Jump", letter = "J", desc = "real jump hit - everyone sees and hears it"},
+        {name = "Landing slam", letter = "L", desc = "hop up, slam down - everyone sees and hears the landing"},
+        {name = "Half-turn", letter = "T", desc = "instant half turn - everyone sees you spin"},
+        {name = "Random", letter = "R", desc = "picks jump / slam / half-turn / rest at random"},
+        {name = "Wave emote", letter = "W", desc = "plays the wave emote (R15 default emote) - everyone sees it"},
+        {name = "Sit-pop", letter = "S", desc = "sit down and pop back up - everyone sees it"},
+        {name = "Squat bounce", letter = "Q", desc = "dip your body height for a moment - everyone sees it"},
+    }
+    SynthX.Valid = {J = true, L = true, T = true, R = true, W = true, S = true, Q = true, ["."] = true}
+    SynthX.Presets = {
+        {name = "basic beat", pattern = "J.L.J.LL", bpm = 120, kit = "drums"},
+        {name = "march", pattern = "JLJLJLJL", bpm = 100, kit = "drums"},
+        {name = "chaos", pattern = "RRRRRRRR", bpm = 140, kit = "bloop"},
+        {name = "spin show", pattern = "T.T.J.T.L.T.J.T.", bpm = 120, kit = "chiptune"},
+        {name = "wave party", pattern = "W...J.L.W...S.L.", bpm = 90, kit = "chiptune"},
+        {name = "heartbeat", pattern = "L.L.....J.......", bpm = 80, kit = "drums"},
+    }
+    function SynthX.Clean(str)
+        str = tostring(str or ""):upper():sub(1, 64)
+        local out = {}
+        for i = 1, #str do
+            local ch = str:sub(i, i)
+            out[i] = SynthX.Valid[ch] and ch or "."
+        end
+        if #out == 0 then return "." end
+        return table.concat(out)
+    end
+    function SynthX.RowByKey(k)
+        k = tostring(k):lower()
+        for _, r in ipairs(SynthX.Rows) do
+            if r.name:lower() == k or r.letter:lower() == k then return r end
+        end
+    end
+end
+
+-- ===== SYNTHBLOX AUDIO LAYER =====
+-- [AUDIO: ONLY YOU HEAR THIS] Every Sound below is created by a script on YOUR machine (in SoundService, folder "JudoSynth"),
+-- so other players never hear it. What everyone still SEES is the real character's jumps/spins; other players also hear the
+-- stock jump / landing / footstep sounds the game's own character-sound script plays when your character jumps.
+-- Each row letter is a "voice" of the current kit (sound id + PlaybackSpeed pitch + volume). The audio is triggered by the SAME
+-- step clock as the moves (inside the SynthBlox loop), so it is in sync, and it plays even when you are dead / seated / flying
+-- or the move is skipped. Rest steps (".") are silent. Preview plays the same pattern with the same clock but moves nothing.
+SynthX.Aud = {}
+do
+    local A = SynthX.Aud
+    local P = "rbxasset://sounds/"
+    local function semi(n) return 2 ^ (n / 12) end
+    A.Enabled = true
+    A.Volume = 0.6
+    A.Kit = "drums"
+    A.Muted = {}
+    A.Pool, A.Info, A.Warned = {}, {}, {}
+    A.PrevOn, A.PrevGen, A.Testing, A.Plays, A.Last = false, 0, false, 0, "no audio played yet"
+    A.MaxSounds = 32
+    A.Fallback = {P .. "electronicpingshort.wav", P .. "button.wav", "rbxassetid://6895079853"}
+    A.KitOrder = {"drums", "chiptune", "bloop"}
+    -- voices[letter] = {ids = {primary, backup...}, speed = PlaybackSpeed, vol = relative volume}
+    A.KitDefs = {
+        drums = {desc = "drum kit: kick, snare, hats, toms", voices = {
+            J = {ids = {P .. "bass.wav", P .. "hit.wav"}, speed = 0.6, vol = 1.6},                 -- kick
+            L = {ids = {P .. "snap.mp3", P .. "clickfast.wav"}, speed = 0.8, vol = 1.3},           -- snare
+            T = {ids = {P .. "switch.wav", P .. "button.wav"}, speed = 2.0, vol = 0.8},            -- closed hat
+            W = {ids = {P .. "hit.wav", P .. "snap.mp3"}, speed = 1.3, vol = 1.0},                 -- clap
+            S = {ids = {P .. "bass.wav", P .. "hit.wav"}, speed = 1.0, vol = 1.3},                 -- tom
+            Q = {ids = {P .. "clickfast.wav", P .. "button.wav"}, speed = 1.5, vol = 1.0},        -- rim
+        }},
+        chiptune = {desc = "beeps at notes C D E G A (ping pitched with PlaybackSpeed)", voices = {
+            J = {ids = {P .. "electronicpingshort.wav"}, speed = semi(0), vol = 1.2},   -- C
+            S = {ids = {P .. "electronicpingshort.wav"}, speed = semi(2), vol = 1.2},   -- D
+            L = {ids = {P .. "electronicpingshort.wav"}, speed = semi(4), vol = 1.2},   -- E
+            T = {ids = {P .. "electronicpingshort.wav"}, speed = semi(7), vol = 1.2},   -- G
+            W = {ids = {P .. "electronicpingshort.wav"}, speed = semi(9), vol = 1.2},   -- A
+            Q = {ids = {P .. "electronicpingshort.wav"}, speed = semi(12), vol = 1.2},  -- high C
+        }},
+        bloop = {desc = "cartoon bloops: jumps, clicks, splats", voices = {
+            J = {ids = {P .. "action_jump.mp3", P .. "button.wav"}, speed = 1.0, vol = 1.2},
+            L = {ids = {P .. "action_jump_land.mp3", P .. "hit.wav"}, speed = 0.9, vol = 1.3},
+            T = {ids = {P .. "button.wav", P .. "switch.wav"}, speed = 1.6, vol = 1.0},
+            W = {ids = {P .. "uuhhh.mp3", P .. "snap.mp3"}, speed = 1.4, vol = 0.9},
+            S = {ids = {P .. "splat.wav", P .. "impact_water.mp3"}, speed = 1.3, vol = 1.0},
+            Q = {ids = {P .. "snap.mp3", P .. "clickfast.wav"}, speed = 1.8, vol = 1.0},
+        }},
+    }
+
+    function A.Log(msg, loud)
+        A.Last = tostring(msg)
+        if loud then warn("[Judo Hub] synth: " .. A.Last) else print("[Judo Hub] synth: " .. A.Last) end
+    end
+
+    -- the "JudoSynth" folder in SoundService (re-created if something removed it; a stale one from an old run is deleted)
+    function A.Folder()
+        local f = A.Fold
+        if f and f.Parent then return f end
+        local SS = game:GetService("SoundService")
+        for _, c in ipairs(SS:GetChildren()) do
+            if c.Name == "JudoSynth" then pcall(function() c:Destroy() end) end
+        end
+        f = Instance.new("Folder")
+        f.Name = "JudoSynth"
+        f.Parent = SS
+        A.Fold = f
+        A.Pool, A.Info = {}, {}
+        return f
+    end
+
+    function A.Count()
+        local n = 0
+        for _, list in pairs(A.Pool) do n += #list end
+        return n
+    end
+
+    function A.NewSound(id)
+        local f = A.Folder()
+        local snd = Instance.new("Sound")
+        snd.Name = "JudoSynthVoice"
+        snd.Volume = 0
+        snd.SoundId = id
+        snd.Parent = f
+        if not A.Info[id] then
+            local info = {ok = false, bad = false, first = snd}
+            A.Info[id] = info
+            task.spawn(function() -- loud failure: a sound that never loads is logged, then voices use their backup id
+                local t0 = tick()
+                while State.Active and snd.Parent and not snd.IsLoaded and tick() - t0 < 6 do task.wait(0.1) end
+                if not (State.Active and snd.Parent) then return end
+                if snd.IsLoaded then
+                    info.ok = true info.bad = false
+                else
+                    info.bad = true
+                    A.Log("sound FAILED to load (6s): " .. id .. " - using a backup sound instead", true)
+                end
+            end)
+        end
+        return snd
+    end
+
+    -- a pooled Sound for this id: a free one, else a new one (max 3 per id, 32 total), else the oldest is restarted
+    function A.Get(id)
+        local okF = pcall(A.Folder)
+        if not okF then return nil end
+        local list = A.Pool[id]
+        if not list then list = {idx = 0} A.Pool[id] = list end
+        for i = #list, 1, -1 do if not list[i].Parent then table.remove(list, i) end end
+        for _, s in ipairs(list) do
+            if not s.IsPlaying then return s end
+        end
+        if #list < 3 and A.Count() < A.MaxSounds then
+            local ok, s = pcall(A.NewSound, id)
+            if ok and s then list[#list + 1] = s return s end
+            A.Log("could not create a Sound (" .. tostring(s) .. ")", true)
+        end
+        if #list == 0 then return nil end
+        list.idx = (list.idx % #list) + 1
+        return list[list.idx]
+    end
+
+    function A.Usable(id)
+        local i = A.Info[id]
+        if i and i.bad then
+            if i.first and i.first.Parent and i.first.IsLoaded then i.bad = false i.ok = true else return false end
+        end
+        return true
+    end
+
+    -- play one voice now. force = ignore Enabled (used by Test beep)
+    function A.PlayVoice(v, force)
+        if not (A.Enabled or force) then return false end
+        local chosen
+        for _, id in ipairs(v.ids) do if A.Usable(id) then chosen = id break end end
+        if not chosen then
+            for _, id in ipairs(A.Fallback) do if A.Usable(id) then chosen = id break end end
+        end
+        if not chosen then chosen = v.ids[1] end
+        if chosen ~= v.ids[1] and not A.Warned[v.ids[1]] then
+            A.Warned[v.ids[1]] = true
+            A.Log(("sound %s is not available, falling back to %s"):format(v.ids[1], chosen), true)
+        end
+        local snd = A.Get(chosen)
+        if not snd then return false end
+        local ok = pcall(function()
+            snd.PlaybackSpeed = math.clamp(v.speed or 1, 0.1, 4)
+            snd.Volume = math.clamp((v.vol or 1) * A.Volume * 1.6, 0, 10)
+            snd.TimePosition = 0
+            snd:Play()
+        end)
+        if ok then A.Plays += 1 end
+        return ok
+    end
+
+    -- one step of the pattern: letter (already resolved if it was R); wasRandom = the step was an R
+    function A.Hit(letter, wasRandom)
+        if not A.Enabled or letter == "." then return false end
+        if A.Muted[letter] or (wasRandom and A.Muted.R) then return false end
+        local kit = A.KitDefs[A.Kit]
+        local v = kit and kit.voices[letter]
+        if not v then return false end
+        local ok, res = pcall(A.PlayVoice, v)
+        if not ok then A.Log("play error: " .. tostring(res), true) return false end
+        return res
+    end
+
+    -- create/load the first two ids of every voice of the current kit ahead of time
+    function A.Prewarm()
+        local kit = A.KitDefs[A.Kit]
+        if not kit then return end
+        pcall(function()
+            for _, v in pairs(kit.voices) do
+                for i = 1, math.min(2, #v.ids) do A.Get(v.ids[i]) end
+            end
+        end)
+    end
+
+    function A.Silence()
+        for _, list in pairs(A.Pool) do
+            for _, s in ipairs(list) do pcall(function() s:Stop() end) end
+        end
+    end
+
+    function A.StopPreview()
+        local was = A.PrevOn
+        A.PrevOn = false
+        A.PrevGen += 1
+        A.Silence()
+        local S = State.Features.Synth
+        if was and not S.On then S.CurStep = 0 end
+        return was
+    end
+
+    -- remove every Sound (Panic / unload)
+    function A.Destroy()
+        A.PrevOn = false
+        A.PrevGen += 1
+        A.Testing = false
+        A.Silence()
+        local f = A.Fold
+        A.Fold = nil
+        A.Pool, A.Info = {}, {}
+        if f then pcall(function() f:Destroy() end) end
+    end
+
+    -- audio-only run of the pattern on the same kind of step clock (no character movement). Toggles: call again to stop.
+    function A.Preview(passes)
+        local S = State.Features.Synth
+        if A.PrevOn then A.StopPreview() A.Log("preview stopped") return false end
+        if S.On then A.Log("SynthBlox is running and already plays this audio - stop it first to use Preview", true) return false end
+        if not A.Enabled then A.Log("audio is switched off (Audio.Set('Enabled', true))", true) return false end
+        passes = math.clamp(math.floor(tonumber(passes) or 4), 1, 32)
+        A.PrevOn = true
+        A.PrevGen += 1
+        local gen = A.PrevGen
+        A.Prewarm()
+        A.Log(("preview: kit %s, %d pass(es), volume %d%% (only you hear this)"):format(A.Kit, passes, math.floor(A.Volume * 100 + 0.5)))
+        task.spawn(function()
+            local step, nextT, count = 0, tick() + 0.1, 0
+            local RPICK = {"J", "L", "T", "."}
+            while State.Active and A.PrevOn and A.PrevGen == gen and not S.On do
+                RunService.Heartbeat:Wait()
+                local interval = math.max(30 / math.clamp(S.Bpm, 20, 300), 0.05)
+                local now = tick()
+                if now >= nextT then
+                    if now - nextT > 1 then nextT = now end
+                    local pat = SynthX.Clean(S.Pattern)
+                    step = (step % #pat) + 1
+                    local sw = S.Swing or 0
+                    nextT = nextT + interval * (1 + ((step % 2 == 1) and sw or -sw))
+                    local c = pat:sub(step, step)
+                    local wasR = (c == "R")
+                    if wasR then c = RPICK[math.random(1, #RPICK)] end
+                    A.Hit(c, wasR)
+                    S.CurStep = step
+                    count += 1
+                    if count >= passes * #pat then break end
+                end
+            end
+            if A.PrevGen == gen then
+                A.PrevOn = false
+                if not S.On then S.CurStep = 0 end
+            end
+        end)
+        return true
+    end
+
+    -- Test beep: loads the current kit's sounds (waits up to 3 s), logs "N/N sounds loaded", plays 3 notes (C E G)
+    function A.TestBeep(cb)
+        if A.Testing then return false end
+        A.Testing = true
+        task.spawn(function()
+            local ping = A.Fallback[1]
+            local ids, seen, snds = {}, {}, {}
+            local function add(id) if not seen[id] then seen[id] = true ids[#ids + 1] = id end end
+            add(ping)
+            local kit = A.KitDefs[A.Kit]
+            if kit then
+                for _, l in ipairs({"J", "L", "T", "W", "S", "Q"}) do
+                    local v = kit.voices[l]
+                    if v then add(v.ids[1]) end
+                end
+            end
+            for _, id in ipairs(ids) do snds[id] = A.Get(id) end
+            local t0 = tick()
+            local function loadedCount()
+                local n = 0
+                for _, id in ipairs(ids) do
+                    local s = snds[id]
+                    if s and s.Parent and s.IsLoaded then n += 1 end
+                end
+                return n
+            end
+            while State.Active and loadedCount() < #ids and tick() - t0 < 3 do task.wait(0.1) end
+            local good = loadedCount()
+            local line = ("[Judo Hub] synth audio test: %d/%d sounds loaded"):format(good, #ids)
+            print(line)
+            A.Last = line
+            if good < #ids then
+                for _, id in ipairs(ids) do
+                    local s = snds[id]
+                    if not (s and s.Parent and s.IsLoaded) then
+                        local info = A.Info[id]
+                        if info then info.bad = true end
+                        warn("[Judo Hub] synth audio test: NOT loaded: " .. id .. " (a backup sound will be used)")
+                    end
+                end
+            end
+            Notify(line:gsub("^%[Judo Hub%] ", "") .. (good == #ids and "  - if you heard 3 beeps, audio works" or "  - some sounds failed, see output"))
+            if State.Active then
+                for _, n in ipairs({0, 4, 7}) do
+                    if not State.Active or not A.Testing then break end
+                    A.PlayVoice({ids = {ping}, speed = semi(n), vol = 1.3}, true)
+                    task.wait(0.3)
+                end
+            end
+            A.Testing = false
+            if cb then pcall(cb, good, #ids) end
+        end)
+        return true
+    end
+
+    function A.StatusLine()
+        local ok, bad, failed = 0, 0, {}
+        for id, info in pairs(A.Info) do
+            if info.bad and not (info.first and info.first.IsLoaded) then bad += 1 failed[#failed + 1] = id
+            elseif info.first and info.first.IsLoaded then ok += 1 end
+        end
+        local muted = {}
+        for _, r in ipairs(SynthX.Rows) do if A.Muted[r.letter] then muted[#muted + 1] = r.letter end end
+        return ("audio %s | kit %s | volume %d%% | %d id(s) loaded, %d failed%s | %d note(s) played | muted: %s | %s | only YOU hear this audio"):format(
+            A.Enabled and "ON" or "OFF", A.Kit, math.floor(A.Volume * 100 + 0.5), ok, bad,
+            bad > 0 and (" (" .. table.concat(failed, ", ") .. ")") or "", A.Plays,
+            #muted > 0 and table.concat(muted, "") or "none", A.PrevOn and "previewing" or "idle")
+    end
+
+    function A.SetKit(name)
+        local k = tostring(name or ""):lower()
+        if A.KitDefs[k] then A.Kit = k if A.Enabled then A.Prewarm() end return true end
+        A.Log("unknown kit '" .. tostring(name) .. "' (use drums, chiptune or bloop)", true)
+        return false
+    end
+
+    function A.Mute(row, on)
+        local r = SynthX.RowByKey(row)
+        if not r then return nil end
+        if on == nil then on = not A.Muted[r.letter] end
+        A.Muted[r.letter] = (on == true) or nil
+        return A.Muted[r.letter] == true
+    end
+
+    function A.MuteString()
+        local out = {}
+        for _, r in ipairs(SynthX.Rows) do if A.Muted[r.letter] then out[#out + 1] = r.letter end end
+        return table.concat(out)
+    end
+
+    function A.SetMuteString(s)
+        A.Muted = {}
+        for ch in tostring(s or ""):upper():gmatch("%a") do
+            if SynthX.Valid[ch] then A.Muted[ch] = true end
+        end
+    end
+
+    function A.Set(key, value)
+        key = tostring(key or ""):lower()
+        if key == "enabled" then
+            A.Enabled = (value == true or value == 1 or value == "true")
+            if not A.Enabled then A.StopPreview() else A.Prewarm() end
+            return A.Enabled
+        elseif key == "volume" then
+            A.Volume = math.clamp(tonumber(value) or A.Volume, 0, 1)
+            return A.Volume
+        elseif key == "kit" then
+            if A.SetKit(value) then return A.Kit end
+            return false
+        end
+        return nil
+    end
+    -- unload: the hub disconnects everything in State.Connections, so a stand-in "connection" removes the sounds too
+    table.insert(State.Connections, {Disconnect = function() A.Destroy() end})
+end
+
 local function ToggleSynth()
     local S = State.Features.Synth
-    if S.On then S.On = false S.Gen += 1 TrollX.UnbindJump() Notify("SynthBlox stopped") return false end
+    if S.On then
+        S.On = false S.Gen += 1 S.CurStep = 0 TrollX.UnbindJump()
+        SynthX.Aud.Silence()
+        Notify("SynthBlox stopped")
+        return false
+    end
+    SynthX.Aud.StopPreview()
+    SynthX.Aud.Prewarm()
     S.Swing = math.clamp(S.Swing or 0, 0, 0.5)
     S.TestGen = S.TestGen or 0
     S.On = true
     S.Gen += 1
+    S.CurStep = 0
     local gen = S.Gen
     Notify(State.Features.Fly.Enabled and "SynthBlox ON (turn Fly off or hits won't land)" or "SynthBlox ON")
     task.spawn(function()
@@ -1385,7 +1884,9 @@ local function ToggleSynth()
                 step = (step % #pat) + 1
                 nextT = nextT + interval * (1 + ((step % 2 == 1) and S.Swing or -S.Swing))
                 local c = pat:sub(step, step):upper()
-                if c == "R" then c = RPICK[math.random(1, #RPICK)] end
+                local wasR = (c == "R")
+                if wasR then c = RPICK[math.random(1, #RPICK)] end
+                SynthX.Aud.Hit(c, wasR) -- local audio on the SAME step as the move (plays even if the move below is skipped)
                 local char, hrp, hum = GetChar()
                 if hrp and hum and hum.Health > 0 and not State.Features.Fly.Enabled and TrollX.Safe(hrp) then
                     if c == "J" then
@@ -1407,17 +1908,150 @@ local function ToggleSynth()
                         hrp.AssemblyLinearVelocity = Vector3.new(0, -math.clamp(S.Slam, 30, 150), 0)
                     elseif c == "T" then
                         hrp.CFrame = hrp.CFrame * CFrame.Angles(0, math.pi, 0)
+                    elseif c == "W" then
+                        pcall(function() hum:PlayEmote("wave") end)
+                    elseif c == "S" then
+                        if not hum.SeatPart then
+                            hum.Sit = true
+                            task.delay(0.12, function() if hum.Parent then hum.Sit = false end end)
+                        end
+                    elseif c == "Q" then
+                        local base = hum.HipHeight
+                        local F2 = State.Features
+                        if base > 1.2 and not (F2.Stilts and F2.Stilts.On) and not (F2.Spin.On and F2.Spin.Bob) then
+                            hum.HipHeight = base - 1
+                            task.delay(0.15, function() if hum.Parent then hum.HipHeight = base end end)
+                        end
                     end
                 end
+                S.CurStep = step
                 if S.StepLabel then S.StepLabel.Text = ("step %d/%d  [%s]"):format(step, #pat, c) end
             end
         end
         if S.StepLabel then S.StepLabel.Text = "stopped" end
-        if S.Gen == gen or not S.On then TrollX.UnbindJump() end -- clean undo: no leftover render-step binding
+        if S.Gen == gen or not S.On then TrollX.UnbindJump() S.CurStep = 0 end -- clean undo: no leftover render-step binding
     end)
     return true
 end
 
+-- SYNTH BOARD API (for the step-grid UI): the pattern text stays the single source of truth (same letters as the old text box).
+-- A step column holds ONE letter, so setting a row on a step replaces whatever was there; turning it off makes the step a rest ".".
+State.SynthAPI = {
+    Get = function()
+        local S = State.Features.Synth
+        local pat = SynthX.Clean(S.Pattern)
+        local steps = {}
+        for _, r in ipairs(SynthX.Rows) do
+            local arr = {}
+            for i = 1, #pat do arr[i] = pat:sub(i, i) == r.letter end
+            steps[r.name] = arr
+        end
+        local A = SynthX.Aud
+        return {pattern = pat, bpm = S.Bpm, swing = S.Swing or 0, length = #pat, steps = steps, current = S.CurStep or 0,
+            kit = A.Kit, audio = A.Enabled, volume = A.Volume, previewing = A.PrevOn}
+    end,
+    SetStep = function(rowName, idx, on)
+        local S = State.Features.Synth
+        local r = SynthX.RowByKey(rowName)
+        local pat = SynthX.Clean(S.Pattern)
+        idx = math.floor(tonumber(idx) or 0)
+        if not r or idx < 1 or idx > #pat then return false end
+        local ch = on and r.letter or ((pat:sub(idx, idx) == r.letter) and "." or pat:sub(idx, idx))
+        S.Pattern = pat:sub(1, idx - 1) .. ch .. pat:sub(idx + 1)
+        return true
+    end,
+    SetPattern = function(str) State.Features.Synth.Pattern = SynthX.Clean(str) return true end,
+    SetBpm = function(n) local S = State.Features.Synth S.Bpm = math.clamp(tonumber(n) or S.Bpm, 20, 300) return S.Bpm end,
+    SetSwing = function(n) local S = State.Features.Synth S.Swing = math.clamp(tonumber(n) or 0, 0, 0.5) return S.Swing end,
+    SetLength = function(n)
+        local S = State.Features.Synth
+        n = math.clamp(math.floor(tonumber(n) or 8), 4, 32)
+        local pat = SynthX.Clean(S.Pattern)
+        if #pat > n then pat = pat:sub(1, n) else pat = pat .. string.rep(".", n - #pat) end
+        S.Pattern = pat
+        return n
+    end,
+    Play = function() local S = State.Features.Synth if not S.On then ToggleSynth() end return S.On end,
+    Stop = function() local S = State.Features.Synth if S.On then ToggleSynth() end return not S.On end,
+    IsPlaying = function() return State.Features.Synth.On == true end,
+    CurrentStep = function() return State.Features.Synth.CurStep or 0 end,
+    Rows = function()
+        local out = {}
+        for i, r in ipairs(SynthX.Rows) do out[i] = {name = r.name, letter = r.letter, desc = r.desc} end
+        return out
+    end,
+    Randomize = function()
+        local S = State.Features.Synth
+        local n = #SynthX.Clean(S.Pattern)
+        local pool = {"J", "L", "T", "W", "S", "Q", ".", ".", "J", "L"}
+        local out = {}
+        for i = 1, n do out[i] = pool[math.random(1, #pool)] end
+        S.Pattern = table.concat(out)
+        return S.Pattern
+    end,
+    Clear = function() local S = State.Features.Synth S.Pattern = string.rep(".", #SynthX.Clean(S.Pattern)) return S.Pattern end,
+    Export = function()
+        local S = State.Features.Synth
+        local A = SynthX.Aud
+        -- bpm|swing|pattern|kit|volume|mutedLetters   (the last three are optional when importing; old 3-field strings still work)
+        return ("%d|%.2f|%s|%s|%.2f|%s"):format(S.Bpm, S.Swing or 0, SynthX.Clean(S.Pattern), A.Kit, A.Volume, A.MuteString())
+    end,
+    Import = function(str)
+        local S = State.Features.Synth
+        local A = SynthX.Aud
+        local fields = {}
+        for f in (tostring(str) .. "|"):gmatch("([^|]*)|") do fields[#fields + 1] = f end
+        local b = fields[1] and fields[1]:match("^%s*(%d+)%s*$")
+        local sw = fields[2] and fields[2]:match("^%s*([%d%.]+)%s*$")
+        local pat = fields[3]
+        if not (b and sw and pat and pat:match("%S")) then
+            if tostring(str):match("%S") and not tostring(str):find("|", 1, true) then S.Pattern = SynthX.Clean(str) return true end
+            return false
+        end
+        S.Bpm = math.clamp(tonumber(b) or S.Bpm, 20, 300)
+        S.Swing = math.clamp(tonumber(sw) or 0, 0, 0.5)
+        S.Pattern = SynthX.Clean(pat)
+        if fields[4] and fields[4]:match("%S") then A.SetKit(fields[4]) end
+        if fields[5] and tonumber(fields[5]) then A.Volume = math.clamp(tonumber(fields[5]), 0, 1) end
+        if fields[6] ~= nil then A.SetMuteString(fields[6]) end
+        return true
+    end,
+    Presets = function()
+        local out = {}
+        for i, p in ipairs(SynthX.Presets) do out[i] = {name = p.name, pattern = p.pattern, bpm = p.bpm, kit = p.kit} end
+        return out
+    end,
+    LoadPreset = function(name)
+        local S = State.Features.Synth
+        for _, p in ipairs(SynthX.Presets) do
+            if p.name:lower() == tostring(name):lower() then
+                S.Pattern = p.pattern S.Bpm = p.bpm
+                if p.kit then SynthX.Aud.SetKit(p.kit) end
+                return true
+            end
+        end
+        return false
+    end,
+    -- AUDIO (only you hear it). Enabled(), Volume(), Kit() are getters; change them with Set(key, value).
+    Audio = {
+        Enabled = function() return SynthX.Aud.Enabled end,
+        Volume = function() return SynthX.Aud.Volume end,
+        Kit = function() return SynthX.Aud.Kit end,
+        Set = function(key, value) return SynthX.Aud.Set(key, value) end,   -- "Enabled" bool | "Volume" 0..1 | "Kit" name
+        Mute = function(row, on) return SynthX.Aud.Mute(row, on) end,       -- row name or letter; on=nil toggles; returns new state (nil = unknown row)
+        IsMuted = function(row) local r = SynthX.RowByKey(row) return r ~= nil and SynthX.Aud.Muted[r.letter] == true end,
+        Preview = function(passes) return SynthX.Aud.Preview(passes) end,   -- audio-only run of the pattern (toggle); true = started, false = stopped/refused
+        IsPreviewing = function() return SynthX.Aud.PrevOn == true end,
+        Stop = function() SynthX.Aud.StopPreview() SynthX.Aud.Silence() return true end,
+        TestBeep = function(cb) return SynthX.Aud.TestBeep(cb) end,        -- logs "[Judo Hub] synth audio test: N/N sounds loaded"; cb(loaded, total) optional
+        Status = function() return SynthX.Aud.StatusLine() end,
+        Kits = function()
+            local out = {}
+            for i, n in ipairs(SynthX.Aud.KitOrder) do out[i] = {name = n, desc = SynthX.Aud.KitDefs[n].desc} end
+            return out
+        end,
+    },
+}
 -- HEAR TEST: a slow, labelled run so your alt can tell you what it hears. 4 jump hits, then 4 quiet
 -- landings, then 4 loud landings, 2 seconds apart (jumps: 3 real-jump hits, then 3 forced-state hits). Each hit is announced on your screen.
 -- Panic (or a second press while it runs) cancels it. The real character does the jumping / landing, so others see and hear it.
@@ -1569,6 +2203,381 @@ State.FollowAPI = {
     Set = function(k, v) if FollowX[k] ~= nil and k ~= "On" and k ~= "Gen" then FollowX[k] = v return true end return false end,
 }
 
+-- ===== SAFE RETURN ("trap-free") =====
+-- A global safety net for every movement feature (dodge noclip / blink, Fly, Noclip, Fling, Tornado, Follow, SynthBlox, invisibility...).
+-- While you stand on solid, non-hazardous ground with no movement feature running, it remembers that spot (every 0.25 s; the newest
+-- one plus up to 8 older spots at least 15 studs apart). SafeNet.Return() puts you back on the newest spot (call it again within 12 s
+-- and it goes one spot further back, in case the first one was the problem). It also stops Fly / Noclip / Fling / Tornado / Follow /
+-- SynthBlox (SafeNet.StopMoves), gives collisions back, unseats you, zeroes your speed and unanchors you.
+-- AUTO (SafeNet.Auto, default on) acts by itself only when something is clearly wrong: falling into the void, a NaN / absurd
+-- position, a runaway speed, or sitting inside solid geometry for 0.75 s with no noclip running. If it has to act more than 5 times
+-- in a minute it switches Auto off (something keeps pushing you) and says so. Moves your REAL character, so others see it.
+-- Settings (in-code defaults): SafeNet.Enabled (bool, true), SafeNet.Auto (bool, true), SafeNet.StopMoves (bool, true).
+-- API: State.SafeAPI.Return(stepsBack?) -> ok, note | .Check(immediate?) | .Status() -> string | .Set("Enabled"|"Auto"|"StopMoves", bool)
+do
+    local SN = {Enabled = true, Auto = true, StopMoves = true, Pts = {}, Last = nil, Returns = 0, AutoReturns = 0, StepBack = 0, LastReturnT = 0, Recent = {}, Status = "starting"}
+    State.SafeNet = SN
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    local stuckN = 0
+    local function killY()
+        local y = workspace.FallenPartsDestroyHeight
+        if y ~= y or y < -50000 then y = -500 end
+        return y
+    end
+    local function flatCF(cf)
+        local p, l = cf.Position, cf.LookVector
+        local f = Vector3.new(l.X, 0, l.Z)
+        if f.Magnitude < 0.01 then return CFrame.new(p) end
+        return CFrame.lookAt(p, p + f)
+    end
+    -- no movement feature that can leave you somewhere odd is running right now
+    local function quiet(F)
+        return not (F.Fly.Enabled or F.Noclip.Enabled or F.Fling.Enabled or F.Fling.Busy or F.Spin.On or F.Synth.On or FollowX.On
+            or tick() < DodgeNC.Until or next(DodgeNC.Parts) ~= nil)
+    end
+    local function record(char, hrp, hum, F)
+        if not quiet(F) or hum.SeatPart or hum.Sit or hum.PlatformStand then return end
+        local fm = hum.FloorMaterial
+        if fm == Enum.Material.Air or fm == Enum.Material.CrackedLava then return end
+        local pos = hrp.Position
+        if pos.Y ~= pos.Y or pos.Y < killY() + 150 then return end
+        if hrp.Anchored or hrp.AssemblyLinearVelocity.Magnitude > 30 then return end
+        rp.FilterDescendantsInstances = {char}
+        local r = workspace:Raycast(pos, Vector3.new(0, -10, 0), rp)
+        if not r or r.Material == Enum.Material.CrackedLava then return end
+        local fl = r.Instance
+        if DodgeX.Hazard(fl) or not (fl.Anchored or fl.AssemblyLinearVelocity.Magnitude < 1) then return end -- lava / kill bricks / moving platforms are not "safe ground"
+        SafeOverlap.FilterDescendantsInstances = {char}
+        if SafeStuck(hrp.CFrame) then return end
+        local cf = flatCF(hrp.CFrame)
+        SN.Last = cf
+        local pts = SN.Pts
+        local newest = pts[#pts]
+        if not newest or (newest.Position - cf.Position).Magnitude >= 15 then
+            pts[#pts + 1] = cf
+            while #pts > 8 do table.remove(pts, 1) end
+        end
+    end
+
+    function SN.Return(back, why)
+        local char, hrp, hum = GetChar()
+        if not (char and hrp and hum) then return false, "no character" end
+        local now = tick()
+        if back == nil then
+            if now - SN.LastReturnT > 12 then SN.StepBack = 0 else SN.StepBack += 1 end
+        end
+        SN.LastReturnT = now
+        local n = back or SN.StepBack
+        local cand = {}
+        local function addCand(cf)
+            local prevc = cand[#cand]
+            if cf and (not prevc or (prevc.Position - cf.Position).Magnitude > 6) then cand[#cand + 1] = cf end
+        end
+        addCand(SN.Last)
+        for i = #SN.Pts, 1, -1 do addCand(SN.Pts[i]) end
+        local target = cand[math.min(n + 1, #cand)]
+        if not target then
+            local sp = workspace:FindFirstChildWhichIsA("SpawnLocation", true)
+            target = sp and (sp.CFrame + Vector3.new(0, sp.Size.Y / 2 + 3, 0))
+        end
+        if not target then
+            Notify("Safe return: no safe ground remembered yet - stand on the ground for a moment first")
+            return false, "nothing recorded"
+        end
+        local F = State.Features
+        if SN.StopMoves then
+            pcall(function() if F.Fly.Enabled then Features:ToggleFly(false) end end)
+            pcall(function() if F.Noclip.Enabled then Features:ToggleNoclip(false) end end)
+            pcall(function() if F.Fling.Enabled or F.Fling.Busy then Features:ToggleFling(false) end end)
+            pcall(function() F.Spin.On = false F.Spin.Gen += 1 end)
+            pcall(function() FollowX.On = false FollowX.Gen += 1 FollowX.Status = "off" end)
+            pcall(function() F.Synth.On = false F.Synth.Gen += 1 TrollX.UnbindJump() end)
+        end
+        local function go()
+            local c2, h2, m2 = GetChar()
+            if not (c2 and h2 and m2) then return end
+            pcall(function()
+                if h2.Anchored then h2.Anchored = false end
+                m2.PlatformStand = false
+                h2.AssemblyLinearVelocity = Vector3.zero
+                h2.AssemblyAngularVelocity = Vector3.zero
+                h2.CFrame = target + Vector3.new(0, 3, 0)
+                for part in pairs(DodgeNC.Parts) do if part.Parent then part.CanCollide = true end end
+                DodgeNC.Parts = {}
+                DodgeNC.Until = 0
+            end)
+        end
+        if hum.SeatPart or hum.Sit then
+            pcall(function() hum.Sit = false end)
+            task.delay(0.15, go) -- let go of the seat first, or the whole vehicle would come along
+        else
+            go()
+        end
+        SN.Returns += 1
+        SessionNote("safe return" .. (why and (": " .. why) or ""))
+        Notify("Safe return: back on solid ground" .. (why and (" (" .. why .. ")") or ""))
+        return true, why or "manual"
+    end
+
+    -- looks for "something went wrong"; acts (returns the reason) or returns nil. immediate = skip the debounce (used by Panic).
+    function SN.Check(immediate)
+        local F = State.Features
+        local char, hrp, hum = GetChar()
+        if not (char and hrp and hum and hum.Health > 0) then stuckN = 0 return nil end
+        local now = tick()
+        local pos = hrp.Position
+        local reason
+        if pos.X ~= pos.X or pos.Y ~= pos.Y or pos.Z ~= pos.Z or pos.Magnitude > 1e6 then
+            reason = "your position went invalid"
+        elseif pos.Y < killY() + 120 and hum.FloorMaterial == Enum.Material.Air then
+            reason = "falling into the void"
+        end
+        local seated = hum.SeatPart ~= nil
+        if not reason then
+            local swimming = false
+            pcall(function() swimming = hum:GetState() == Enum.HumanoidStateType.Swimming end) -- water counts as terrain: not "stuck"
+            if not (F.Noclip.Enabled or F.Fly.Enabled or F.Fling.Enabled or F.Fling.Busy or now < DodgeNC.Until or next(DodgeNC.Parts) ~= nil or seated or swimming) then
+                SafeOverlap.FilterDescendantsInstances = {char}
+                if SafeStuck(hrp.CFrame) then stuckN += 1 else stuckN = 0 end
+                if stuckN >= (immediate and 1 or 3) then reason = "stuck inside a wall" end
+            else
+                stuckN = 0
+            end
+        end
+        if not reason and not seated and not (F.Fling.Enabled or F.Fling.Busy) and hrp.AssemblyLinearVelocity.Magnitude > 2500 then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            SessionNote("safe return: stopped a runaway speed")
+            Notify("Safe return: stopped a runaway speed")
+            return "runaway speed"
+        end
+        if not reason then return nil end
+        if not immediate and now - SN.LastReturnT < 2 then return nil end
+        local R = SN.Recent
+        R[#R + 1] = now
+        while R[1] and now - R[1] > 60 do table.remove(R, 1) end
+        if #R > 5 and not immediate then
+            SN.Auto = false
+            Notify("Safe return: switched its AUTO mode off - something keeps pushing you (" .. reason .. "). Turn Auto back on when it is fixed")
+            return nil
+        end
+        stuckN = 0
+        SN.AutoReturns += 1
+        if reason == "stuck inside a wall" and SafeUnstick(char, hrp, SN.Last and (SN.Last + Vector3.new(0, 3, 0)) or nil) then
+            SessionNote("safe return: lifted out of a wall")
+            Notify("Safe return: lifted you out of a wall")
+            return reason
+        end
+        SN.Return(nil, reason)
+        return reason
+    end
+
+    task.spawn(function()
+        while State.Active do
+            task.wait(0.25)
+            if SN.Enabled then
+                pcall(function()
+                    local char, hrp, hum = GetChar()
+                    if char and hrp and hum and hum.Health > 0 then
+                        local acted = SN.Auto and SN.Check(false)
+                        if not acted then record(char, hrp, hum, State.Features) end
+                    end
+                    SN.Status = ("safe spot %s | %d older | returns %d (auto %d) | auto %s"):format(SN.Last and "remembered" or "none yet", #SN.Pts, SN.Returns, SN.AutoReturns, SN.Auto and "on" or "off")
+                end)
+            end
+        end
+    end)
+    State.SafeAPI = {
+        Return = SN.Return,
+        Check = SN.Check,
+        Status = function() return SN.Status end,
+        Set = function(k, v) if k == "Enabled" or k == "Auto" or k == "StopMoves" then SN[k] = v and true or false return true end return false end,
+    }
+end
+
+-- ===== DODGE TRAINER (solo test: fake slow shots, only YOU see them) =====
+-- Spawns small, labelled "TEST SHOT" orange balls on YOUR machine only (they are never sent to the server, so nobody else sees
+-- them and they cannot touch, collide or hurt anything) and flies them at you one wave at a time. Each shot is graded on the
+-- closest it came to your body: PASS = it missed you (you dodged, or the dodge moved you), FAIL = it passed within HitRadius of you.
+-- A small on-screen panel shows PASS / FAIL / percent / how many shots the dodge reacted to / the result of the last shot, and the
+-- numbers are kept per dodge level. Run it with Dodge OFF first (standing still = FAIL) for a baseline, then with Level 1 / 2 / 3.
+-- The shots are always at least MinSpeed + 15 studs/s so the dodge's own speed filter sees them (still far slower than a real bullet).
+-- Switch it off with the same toggle; Panic and unload also remove every shot and the panel.
+-- Settings (State.DodgeTrainer, in-code defaults): Speed 40..200 studs/s (70), Interval 1..10 s between waves (3), Count 1..5 shots
+-- per wave (1), Spread 0..40 degrees between fanned shots (12), Dist 25..95 studs start distance (55), HitRadius 1.5..5 studs (2.8),
+-- Rounds 0..200 waves then stop, 0 = until switched off (0), Hud bool (true). Read-only: Pass, Fail, Total, Reacted, ByLevel, Last, Status (text),
+-- StatusLabel (assign a TextLabel to get the text pushed into it).
+State.DodgeTrainer = {On = false, Gen = 0, Speed = 70, Interval = 3, Count = 1, Spread = 12, Dist = 55, HitRadius = 2.8, Rounds = 0, Hud = true,
+    Pass = 0, Fail = 0, Total = 0, Reacted = 0, Issued = 0, ByLevel = {}, Last = "", Status = "off", StatusLabel = nil}
+local function ToggleDodgeTrainer()
+    local T = State.DodgeTrainer
+    if T.On then T.On = false T.Gen += 1 Notify("Dodge trainer off") return false end
+    local D = State.Features.Dodge
+    local _, h0, m0 = GetChar()
+    if not (h0 and m0 and m0.Health > 0) then Notify("No character") return false end
+    DodgeX.Defaults(D)
+    DodgeX.Generic["JudoTrainerShot"] = true -- never let the dodge "learn" the fake shots as a real projectile type
+    T.On = true
+    T.Gen += 1
+    local gen = T.Gen
+    T.Pass, T.Fail, T.Total, T.Reacted, T.Issued, T.ByLevel, T.Last = 0, 0, 0, 0, 0, {}, ""
+    T.Status = "starting"
+    State.DodgeTrainerStop = function() T.On = false T.Gen += 1 end
+    Notify(D.On and ("Dodge trainer ON (level " .. tostring(D.Level) .. ") - fake test shots, only you see them") or "Dodge trainer ON - Dodge is OFF, so this is a baseline: standing still = FAIL")
+    SessionNote("dodge trainer ON")
+    task.spawn(function()
+        local lp = Players.LocalPlayer
+        local folder = Instance.new("Folder")
+        folder.Name = "JudoTrainer (test shots - only you see them)"
+        folder.Parent = workspace
+        local hud, hudLabel
+        if T.Hud ~= false then
+            pcall(function()
+                local g = Instance.new("ScreenGui")
+                g.Name = "JudoTrainerHUD"
+                g.ResetOnSpawn = false
+                g.DisplayOrder = 80
+                g.Parent = (gethui and gethui()) or lp:WaitForChild("PlayerGui")
+                local l = Instance.new("TextLabel")
+                l.Size = UDim2.fromOffset(520, 46)
+                l.Position = UDim2.new(0.5, -260, 0, 10)
+                l.BackgroundColor3 = Color3.fromRGB(20, 20, 28)
+                l.BackgroundTransparency = 0.2
+                l.TextColor3 = Color3.fromRGB(255, 255, 255)
+                l.TextSize = 13
+                l.Font = Enum.Font.GothamBold
+                l.TextWrapped = true
+                l.Text = "DODGE TRAINER"
+                l.Parent = g
+                hud, hudLabel = g, l
+            end)
+        end
+        local shots = {}
+        local rays = RaycastParams.new()
+        rays.FilterType = Enum.RaycastFilterType.Exclude
+        local function summary()
+            local rate = (T.Total > 0) and math.floor(T.Pass / T.Total * 100 + 0.5) or 0
+            local tag = D.On and ("dodge ON, level " .. tostring(D.Level)) or "DODGE IS OFF (baseline: standing still = FAIL)"
+            return ("DODGE TRAINER - fake shots, only you see them\n%s | PASS %d | FAIL %d | %d%% | dodge reacted %d%s"):format(tag, T.Pass, T.Fail, rate, T.Reacted, T.Last ~= "" and (" | last: " .. T.Last) or "")
+        end
+        local function makeShot(from, dir, spd, maxTravel)
+            local part = Instance.new("Part")
+            part.Name = "JudoTrainerShot"
+            part.Shape = Enum.PartType.Ball
+            part.Size = Vector3.new(1.4, 1.4, 1.4)
+            part.Material = Enum.Material.Neon
+            part.Color = Color3.fromRGB(255, 170, 40)
+            part.Anchored = true
+            part.CanCollide = false
+            part.CanTouch = false
+            part.CastShadow = false
+            part.CFrame = CFrame.lookAt(from, from + dir)
+            local bb = Instance.new("BillboardGui")
+            bb.Size = UDim2.fromOffset(110, 16)
+            bb.StudsOffset = Vector3.new(0, 1.6, 0)
+            bb.AlwaysOnTop = true
+            bb.LightInfluence = 0
+            bb.MaxDistance = 250
+            local tl = Instance.new("TextLabel")
+            tl.Size = UDim2.fromScale(1, 1)
+            tl.BackgroundTransparency = 1
+            tl.TextColor3 = Color3.fromRGB(255, 190, 70)
+            tl.TextStrokeTransparency = 0.4
+            tl.TextSize = 12
+            tl.Font = Enum.Font.GothamBold
+            tl.Text = "TEST SHOT"
+            tl.Parent = bb
+            bb.Parent = part
+            part.Parent = folder
+            return {part = part, pos = from, dir = dir, spd = spd, trav = 0, maxT = maxTravel, minD = math.huge, c0 = D.Count, lvl = D.Level, on = D.On}
+        end
+        local function spawnWave(char, hrp)
+            local pos = hrp.Position
+            local spd = math.clamp(math.max(tonumber(T.Speed) or 70, (D.MinSpeed or 45) + 15), 30, 200)
+            local dist = math.clamp(tonumber(T.Dist) or 55, 25, math.max(30, (D.Range or 100) - 8))
+            local cnt = math.clamp(math.floor(tonumber(T.Count) or 1), 1, 5)
+            rays.FilterDescendantsInstances = {char, folder}
+            local base
+            for _ = 1, 8 do -- pick a direction with a clear line to you (a wall in between would just hide the shot)
+                local ang = math.random() * math.pi * 2
+                local from = pos + Vector3.new(math.cos(ang) * dist, math.random() * 3, math.sin(ang) * dist)
+                if not workspace:Raycast(from, pos - from, rays) then base = from - pos break end
+            end
+            if not base then T.Last = "no clear line to you here (walls) - move to open ground" return false end
+            local spread = math.rad(math.clamp(tonumber(T.Spread) or 12, 0, 40))
+            for k = 1, cnt do
+                local ang = (cnt > 1) and ((k - (cnt + 1) / 2) * spread) or 0
+                local from = pos + (CFrame.fromAxisAngle(Vector3.yAxis, ang) * base)
+                shots[#shots + 1] = makeShot(from, (pos - from).Unit, spd, dist + 14)
+            end
+            T.Issued += 1
+            return true
+        end
+        local nextWave, lastHud, warned = tick() + 1.5, 0, false
+        while State.Active and T.On and T.Gen == gen do
+            local dt = math.min(RunService.Heartbeat:Wait(), 0.1)
+            local okF, errF = pcall(function()
+                local char, hrp, hum = GetChar()
+                local alive = hrp ~= nil and hum ~= nil and hum.Health > 0
+                local now = tick()
+                local hitR = math.clamp(tonumber(T.HitRadius) or 2.8, 1.5, 5)
+                for i = #shots, 1, -1 do
+                    local s = shots[i]
+                    local step = s.spd * dt
+                    local np = s.pos + s.dir * step
+                    if alive then
+                        local d = DodgeX.SegDist(s.pos, np, hrp.Position)
+                        if d < s.minD then s.minD = d end
+                    end
+                    s.pos = np
+                    s.trav += step
+                    if s.part.Parent then s.part.CFrame = CFrame.lookAt(np, np + s.dir) end
+                    if s.trav >= s.maxT or not alive then
+                        table.remove(shots, i)
+                        pcall(function() s.part:Destroy() end)
+                        if alive and s.minD < math.huge then
+                            local hit = s.minD < hitR
+                            T.Total += 1
+                            local rec = T.ByLevel[s.lvl]
+                            if not rec then rec = {pass = 0, fail = 0, off = 0} T.ByLevel[s.lvl] = rec end
+                            if hit then T.Fail += 1 rec.fail += 1 else T.Pass += 1 rec.pass += 1 end
+                            if D.Count > s.c0 then T.Reacted += 1 end
+                            T.Last = ("%s (closest %.1f studs%s)"):format(hit and "FAIL - it would have hit" or "PASS - missed you", s.minD, s.on and (", level " .. tostring(s.lvl)) or ", dodge off")
+                        end
+                    end
+                end
+                local rounds = math.floor(tonumber(T.Rounds) or 0)
+                if alive and now >= nextWave and #shots <= 6 and (rounds <= 0 or T.Issued < rounds) then
+                    nextWave = now + math.clamp(tonumber(T.Interval) or 3, 1, 10)
+                    spawnWave(char, hrp)
+                end
+                if rounds > 0 and T.Issued >= rounds and #shots == 0 then
+                    T.On = false
+                    Notify(("Dodge trainer finished: PASS %d / FAIL %d"):format(T.Pass, T.Fail))
+                end
+                if now - lastHud > 0.2 then
+                    lastHud = now
+                    local txt = summary()
+                    if hudLabel then hudLabel.Text = txt end
+                    T.Status = (txt:gsub("\n", " | "))
+                    if T.StatusLabel then T.StatusLabel.Text = T.Status end
+                end
+            end)
+            if not okF and not warned then warned = true warn("[Judo Hub] dodge trainer error (will keep trying): " .. tostring(errF)) end
+        end
+        pcall(function() folder:Destroy() end)
+        if hud then pcall(function() hud:Destroy() end) end
+        if T.Gen == gen or not T.On then
+            T.On = false
+            T.Status = ("off - PASS %d / FAIL %d"):format(T.Pass, T.Fail)
+            if T.StatusLabel then pcall(function() T.StatusLabel.Text = T.Status end) end
+            SessionNote(("dodge trainer done: PASS %d / FAIL %d (dodge reacted %d)"):format(T.Pass, T.Fail, T.Reacted))
+        end
+    end)
+    return true
+end
+
 -- PANIC: force every troll loop off at once. Each loop is Gen-guarded, so bumping the Gen (and clearing
 -- the flags) makes them all exit on their next frame, and each loop puts back what it changed (AutoRotate, HipHeight,
 -- sim radius, camera). Every step runs on its own so one failing step can't stop the rest.
@@ -1605,15 +2614,19 @@ local function StopAll()
         F.Synth.On = false F.Synth.Gen += 1
         F.Synth.Testing = false F.Synth.TestGen = (F.Synth.TestGen or 0) + 1
         F.Synth.JumpPending = false
+        F.Synth.CurStep = 0
         pcall(function() RunService:UnbindFromRenderStep("JudoSynthJump") end)
         F.Synth.JumpBound = false
+        SynthX.Aud.Destroy() -- stops the preview / test beep and removes every pooled Sound
     end)
     stop(function() F.BlackHole.On = false F.BlackHole.Gen += 1 end)
     stop(function() FollowX.On = false FollowX.Gen += 1 FollowX.Status = "off" end)
     stop(function() Stabilizer.On = false Stabilizer.Gen += 1 end)
+    stop(function() if State.DodgeTrainerStop then State.DodgeTrainerStop() end end) -- fake test shots and their panel
     stop(function() SessionNote("PANIC: all loops stopped") end)
     stop(StopLockOn) stop(StopLockEsp) stop(StopTeamScan) stop(StopVisuals) stop(StopDodge) stop(StopInvis)
     stop(function() if F.Freecam and F.Freecam.Enabled and SetFreecam then SetFreecam(false) end end) -- give the camera back too
+    stop(function() local sn = State.SafeNet if sn and sn.Enabled then sn.Check(true) end end) -- if a stopped feature left you in the void / a wall, put you back
     Notify(("Panic: stopped all troll loops (%d steps)"):format(n))
 end
 
@@ -1641,6 +2654,7 @@ local function LoopStatus()
     end
     if Stabilizer.On then lines[#lines + 1] = "Stabilizer ON - " .. tostring(Stabilizer.Status) end
     if FollowX.On then lines[#lines + 1] = FollowX.Mode .. " ON - " .. tostring(FollowX.Status) end
+    if State.DodgeTrainer and State.DodgeTrainer.On then lines[#lines + 1] = "Dodge trainer ON - " .. tostring(State.DodgeTrainer.Status):sub(1, 80) end
     local genv = (getgenv and getgenv()) or _G
     if genv.JudoSpy and genv.JudoSpy.on then lines[#lines + 1] = "Remote spy ON" end
     if #lines == 0 then lines[1] = "nothing is running" end
@@ -2079,7 +3093,7 @@ function RemoteFirer.Discover(opts)
     for i, e in ipairs(list) do
         if (opts.shouldStop and opts.shouldStop()) or not State.Active then break end
         if opts.onProgress then opts.onProgress(i, #list, e.name) end
-        local args = (e.score ~= 0) and RemoteFirer.DetectSignature(e.inst) or nil -- skip Roblox's own remotes
+        local args = (e.score ~= 0 and not RemoteFirer.IsRisky(e.name)) and RemoteFirer.DetectSignature(e.inst) or nil -- skip Roblox's own remotes and risky ones
         if args then
             local opStr = RemoteFirer.CleanArgs(args, probe, true)
             local packed = RemoteFirer.ParseArgs(opStr)
@@ -2125,6 +3139,16 @@ function RemoteFirer.Discover(opts)
         end
     end
     return results
+end
+
+-- Auto-discovery fires remotes with a probe value on its own: never do that to remotes that look like they kick / ban / buy / teleport.
+RemoteFirer.RiskyWords = {"kick", "ban", "shutdown", "admin", "purchase", "robux", "gamepass", "premium", "teleport", "report"}
+function RemoteFirer.IsRisky(name)
+    local l = tostring(name):lower()
+    for _, w in ipairs(RemoteFirer.RiskyWords) do
+        if l:find(w, 1, true) then return true end
+    end
+    return false
 end
 
 function RemoteFirer.DetectSignature(remote)
@@ -2305,6 +3329,8 @@ do
         {"FOVCircle", flip(ToggleFovDraw), flip(ToggleFovDraw)},
         {"Trigger", flip(ToggleTrigger), flip(ToggleTrigger)},
         {"Dodge", flip(ToggleDodge), flip(ToggleDodge)},
+        {"DodgeTrainer", flip(ToggleDodgeTrainer), flip(ToggleDodgeTrainer)},
+        {"SafeReturn", function() State.SafeAPI.Return() end, function() State.SafeAPI.Check(false) end},
         {"Invisibility", flip(ToggleInvis), flip(ToggleInvis)},
         {"TornadoSpin", flip(ToggleSpin), flip(ToggleSpin)},
         {"Stabilizer", flip(ToggleStabilizer), flip(ToggleStabilizer)},

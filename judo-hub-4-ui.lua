@@ -33,12 +33,16 @@ local function BuildUI()
     Create("UIStroke", {Color = Color3.fromRGB(0, 0, 0), Thickness = 2, Parent = cursor})
 
     pcall(function() RunService:UnbindFromRenderStep("JudoMouseUnlock") end) -- in case an old copy left one behind
+    local lastCX, lastCY = -1, -1 -- (cursor position cache: a new UDim2 is only built when the mouse really moved)
     RunService:BindToRenderStep("JudoMouseUnlock", Enum.RenderPriority.Last.Value + 1, function()
         local open = State.Active and State.Visible and not State.Minimized
-        cursor.Visible = open
+        if cursor.Visible ~= open then cursor.Visible = open end
         if open then
             local loc = UserInputService:GetMouseLocation()
-            cursor.Position = UDim2.fromOffset(loc.X, loc.Y)
+            if loc.X ~= lastCX or loc.Y ~= lastCY then
+                lastCX, lastCY = loc.X, loc.Y
+                cursor.Position = UDim2.fromOffset(lastCX, lastCY)
+            end
         end
         if open then
             if State.SavedMouseIcon == nil then State.SavedMouseIcon = UserInputService.MouseIconEnabled end
@@ -93,6 +97,15 @@ local function BuildUI()
     local dragging, dragStart, startPos
     table.insert(State.Connections, titleBar.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            -- double-click on the empty part of the title bar = maximise / restore (State.ToggleMax is set up later; clicks on buttons/search don't count)
+            local now = os.clock()
+            if State.ToggleMax and State.LastTitleClick and now - State.LastTitleClick < 0.4 and not (State.TitleCtl and State.TitleCtl(input.Position)) then
+                State.LastTitleClick = nil
+                dragging = false
+                pcall(State.ToggleMax)
+                return
+            end
+            State.LastTitleClick = now
             dragging = true
             dragStart = input.Position
             startPos = main.AbsolutePosition - gui.AbsolutePosition -- where the window is now, in pixels
@@ -109,11 +122,14 @@ local function BuildUI()
         end
     end))
     table.insert(State.Connections, UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragging = false end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging and State.SaveWin then pcall(State.SaveWin) end -- remember where the window was dropped
+            dragging = false
+        end
     end))
 
     local function CreatePage(name)
-        local page = Create("ScrollingFrame", {Name = name, Parent = content, Size = UDim2.new(1, -16, 1, -50), Position = UDim2.new(0, 8, 0, 46), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = Config.Colors.Off, Visible = false, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(0, 0, 0, 0)})
+        local page = Create("ScrollingFrame", {Name = name, Parent = content, Size = UDim2.new(1, -16, 1, -50), Position = UDim2.new(0, 8, 0, 46), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 5, ElasticBehavior = Enum.ElasticBehavior.Never, ScrollingDirection = Enum.ScrollingDirection.Y, ScrollBarImageColor3 = Config.Colors.Off, Visible = false, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(0, 0, 0, 0)})
         Create("UIListLayout", {Parent = page, Padding = UDim.new(0, 6)})
         Create("UIPadding", {Parent = page, PaddingBottom = UDim.new(0, 10), PaddingRight = UDim.new(0, 4)})
         State.Pages[name] = page
@@ -134,7 +150,7 @@ local function BuildUI()
     local worldPage = CreatePage("World")
     local bodyPage = CreatePage("Body")
     local settPage = CreatePage("Settings")
-    CreatePage("Advanced") CreatePage("Diagnostics") -- (reached through State.Pages: no extra locals in this big function)
+    CreatePage("Advanced") CreatePage("Diagnostics") CreatePage("TestLab") CreatePage("Guide") -- (reached through State.Pages: no extra locals in this big function)
 
     -- NAVIGATION: 6 main categories in the sidebar; each one has its pages as pill tabs along the top.
     local CATS = {
@@ -142,7 +158,7 @@ local function BuildUI()
         {"Movement", {{"Movement", "Move"}, {"Body", "Body"}}},
         {"Players",  {{"Players", "Player list"}, {"Target", "Show on a player"}}},
         {"World",    {{"World", "World"}}},
-        {"Tools",    {{"Favorites", "Favorites"}, {"Testing", "Testing"}}},
+        {"Tools",    {{"Favorites", "Favorites"}, {"Testing", "Testing"}, {"TestLab", "Test Lab"}, {"Guide", "Quick start"}}},
         {"Settings", {{"Settings", "Settings"}, {"Appearance", "Appearance"}, {"Advanced", "Advanced"}, {"Diagnostics", "Info"}}},
     }
     local PageCat = {}
@@ -365,9 +381,63 @@ local function BuildUI()
         local old = inst.BackgroundColor3
         Tween(inst, 0.15, {BackgroundColor3 = Config.Colors.Accent})
         task.delay(0.5, function() if inst.Parent then Tween(inst, 0.4, {BackgroundColor3 = old}) end end)
+        -- plus an accent outline that stays about 2.5 s, so the found control is easy to spot on a busy page
+        local ring = Create("UIStroke", {Name = "JudoFind", Color = Config.Colors.Accent, Thickness = 2, Transparency = 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = inst})
+        task.delay(1.6, function() if ring.Parent then Tween(ring, 0.9, {Transparency = 1}) end end)
+        task.delay(2.6, function() if ring.Parent then ring:Destroy() end end)
+    end
+
+    -- SEARCH ACTIONS: typing "panic", "maximise", "reload"... offers the action itself as a result (Enter runs the top one,
+    -- except the disruptive ones marked noEnter, which need a click).
+    local ACT_LIST = {
+        {"Panic: stop everything", "panic stop freeze emergency kill off", false, function() if State.PanicNow then State.PanicNow() else pcall(StopAll) end end},
+        {"Hide the window", "hide close window", false, function() if State.SetVisible then State.SetVisible(false) end end},
+        {"Maximise / restore the window", "maximise maximize restore fullscreen big window", false, function() if State.ToggleMax then State.ToggleMax() end end},
+        {"Reset window size and position", "reset window size position center centre", false, function() if State.ResetWin then State.ResetWin() end end},
+        {"Show / hide the Quick bar", "quick bar toggle pills top", false, function()
+            local ap = State.Features.Appear
+            ap.Quick = not ap.Quick
+            if State.QuickBar then State.QuickBar.Visible = ap.Quick end
+            StoreSave("appear", ap, APPEAR_KEYS)
+        end},
+        {"Open the Test Lab", "test lab tests self selftest", false, function() SwitchTab("TestLab") end},
+        {"Open the Quick start guide", "quick start guide help how tutorial learn", false, function() SwitchTab("Guide") end},
+        {"Open the Info page", "info diagnostics log errors status", false, function() SwitchTab("Diagnostics") end},
+        {"Reload the hub", "reload restart refresh hub", true, function() ReloadHub() end},
+        {"Unload the hub (closes it completely)", "unload exit quit close hub remove", true, function() if env.JudoUnload then env.JudoUnload() end end},
+    }
+    local ACT = {}
+    for i, a in ipairs(ACT_LIST) do ACT[i] = {kind = "Action", label = a[1], hay = (a[1] .. " " .. a[2]):lower(), noEnter = a[3], act = a[4]} end
+    local function actScore(a, tokens)
+        local total = 0
+        for _, tk in ipairs(tokens) do
+            if #tk < 2 then return 0 end
+            local pos = a.hay:find(tk, 1, true)
+            if not pos then return 0 end
+            total = total + 90 - math.min(pos, 60) * 0.3
+            if a.hay:sub(1, #tk) == tk then total = total + 25 end
+        end
+        return total + 70 -- actions rank above plain settings with the same word
+    end
+    local function hexOf(c) return string.format("#%02X%02X%02X", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5)) end
+    local function esc(x) return (x:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")) end
+    -- label with the part you typed picked out in the accent colour (RichText)
+    local function hl(text, tokens)
+        local low = text:lower()
+        for _, tk in ipairs(tokens) do
+            local a, b = low:find(tk, 1, true)
+            if a then return esc(text:sub(1, a - 1)) .. '<font color="' .. hexOf(Config.Colors.Accent) .. '"><b>' .. esc(text:sub(a, b)) .. "</b></font>" .. esc(text:sub(b + 1)) end
+        end
+        return esc(text)
     end
 
     local function goTo(e)
+        if e.act then -- an action, not a setting
+            searchBox.Text = ""
+            panel.Visible = false
+            State.SafeCall("search action", e.act)
+            return
+        end
         local info = resolve(e)
         if not info.page then return end
         searchBox.Text = ""
@@ -380,17 +450,27 @@ local function BuildUI()
             RunService.Heartbeat:Wait()
             local page = info.page
             local y = e.inst.AbsolutePosition.Y - page.AbsolutePosition.Y + page.CanvasPosition.Y
-            page.CanvasPosition = Vector2.new(0, math.max(0, y - 24))
+            local want = Vector2.new(0, math.max(0, y - 24))
+            if State.Features.Appear.Anim then Tween(page, 0.3, {CanvasPosition = want}) else page.CanvasPosition = want end -- smooth scroll
             flash(e.inst)
         end)
     end
 
     State.Resolve, State.GoTo, State.SearchPanel = resolve, goTo, panel
     local lastResults, searchToken = {}, 0
+    local lastRows, selIdx = {}, 1
+    local function paintSel() -- highlight the row Enter would open; keep it inside the visible part of the list
+        for i, r in ipairs(lastRows) do
+            if r.Parent then r.BackgroundColor3 = (i == selIdx) and Config.Colors.Header or Config.Colors.Card end
+        end
+        local top, vh, cy = (selIdx - 1) * 38, panel.Size.Y.Offset, panel.CanvasPosition.Y
+        if top < cy then cy = top elseif top + 46 > cy + vh then cy = top + 46 - vh end
+        panel.CanvasPosition = Vector2.new(0, math.max(0, cy))
+    end
     local function runSearch()
         for _, c in ipairs(panel:GetChildren()) do if c:IsA("TextButton") or c:IsA("TextLabel") then c:Destroy() end end
         local q = searchBox.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
-        if #q == 0 then panel.Visible = false lastResults = {} return end
+        if #q == 0 then panel.Visible = false lastResults = {} lastRows = {} return end
         local tokens = {}
         for w in q:gmatch("%S+") do tokens[#tokens + 1] = w end
         local scored = {}
@@ -400,19 +480,25 @@ local function BuildUI()
                 if sc > 0 then scored[#scored + 1] = {e = e, s = sc} end
             end
         end
+        for _, a in ipairs(ACT) do
+            local sc = actScore(a, tokens)
+            if sc > 0 then scored[#scored + 1] = {e = a, s = sc} end
+        end
         table.sort(scored, function(a, b) return a.s > b.s end)
-        lastResults = {}
+        lastResults, lastRows, selIdx = {}, {}, 1
         local n = math.min(#scored, 14)
         for i = 1, n do
             local e = scored[i].e
             lastResults[i] = e
-            local info = resolve(e)
+            local isAct = e.kind == "Action"
+            local info = (not isAct) and resolve(e) or nil
             local row = Create("TextButton", {LayoutOrder = i, Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = Config.Colors.Card, Text = "", AutoButtonColor = true, ZIndex = 201, Parent = panel})
             Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = row})
-            local val = curVal(e)
+            lastRows[i] = row
+            local val = isAct and "RUN" or curVal(e)
             if val then Create("TextLabel", {Size = UDim2.new(0, 96, 0, 18), Position = UDim2.new(1, -104, 0, 2), BackgroundTransparency = 1, Text = val, TextColor3 = Config.Colors.Accent, TextSize = 12, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row}) end
-            Create("TextLabel", {Size = UDim2.new(1, val and -112 or -10, 0, 18), Position = UDim2.new(0, 8, 0, 2), BackgroundTransparency = 1, Text = e.label, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row})
-            Create("TextLabel", {Size = UDim2.new(1, -10, 0, 14), Position = UDim2.new(0, 8, 0, 20), BackgroundTransparency = 1, Text = (info.cat or "") .. "  >  " .. (info.pageLabel or "") .. ((info.section ~= "" and info.section ~= e.label) and ("  >  " .. info.section) or ""), TextColor3 = Config.Colors.TextDark, TextSize = 11, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row})
+            Create("TextLabel", {Size = UDim2.new(1, val and -112 or -10, 0, 18), Position = UDim2.new(0, 8, 0, 2), BackgroundTransparency = 1, Text = hl(e.label, tokens), RichText = true, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row})
+            Create("TextLabel", {Size = UDim2.new(1, -10, 0, 14), Position = UDim2.new(0, 8, 0, 20), BackgroundTransparency = 1, Text = isAct and (e.noEnter and "Action  >  click to run" or "Action  >  Enter or click to run") or ((info.cat or "") .. "  >  " .. (info.pageLabel or "") .. ((info.section ~= "" and info.section ~= e.label) and ("  >  " .. info.section) or "")), TextColor3 = Config.Colors.TextDark, TextSize = 11, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 202, Parent = row})
             row.MouseButton1Click:Connect(function() goTo(e) end)
         end
         if n == 0 then
@@ -420,7 +506,9 @@ local function BuildUI()
             n = 1
         end
         panel.Size = UDim2.new(0, 340, 0, math.min(n, 8) * 38 + 8)
+        panel.CanvasPosition = Vector2.new(0, 0)
         panel.Visible = true
+        if #lastRows > 0 then paintSel() end
     end
     table.insert(State.Connections, searchBox:GetPropertyChangedSignal("Text"):Connect(function()
         searchToken += 1
@@ -428,7 +516,18 @@ local function BuildUI()
         task.delay(0.1, function() if my == searchToken then runSearch() end end)
     end))
     table.insert(State.Connections, searchBox.FocusLost:Connect(function(enter)
-        if enter and lastResults[1] then goTo(lastResults[1]) end
+        if enter then
+            local pick = lastResults[selIdx] or lastResults[1]
+            if pick and not pick.noEnter then goTo(pick) end
+        end
+    end))
+    -- Up / Down choose a result while the search box has focus, Esc clears and leaves it
+    table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input)
+        if not State.Active or #lastResults == 0 or not panel.Visible or not searchBox:IsFocused() then return end
+        local kc = input.KeyCode
+        if kc == Enum.KeyCode.Down then selIdx = selIdx % #lastResults + 1 paintSel()
+        elseif kc == Enum.KeyCode.Up then selIdx = (selIdx - 2) % #lastResults + 1 paintSel()
+        elseif kc == Enum.KeyCode.Escape then searchBox.Text = "" searchBox:ReleaseFocus() end
     end))
     State.SearchBox = searchBox
     end) -- search scope
@@ -1176,7 +1275,7 @@ local function BuildUI()
     -- ============ ADVANCED CORE: shared by the dedicated round-2 controls and the Settings > Advanced page ============
     -- Every value changed through this core is remembered in State.Store.adv[feature][field] (memory first, file as a bonus).
     safe("Advanced core", function()
-        local FEATS = {{"LockOn", "Aim lock"}, {"Esp", "ESP"}, {"FovDraw", "FOV circle"}, {"Trigger", "Trigger bot"}, {"Dodge", "Dodge"}, {"Invis", "Invisibility"}, {"Stabilizer", "Stabilizer"}, {"Spin", "Tornado spin"}, {"BlackHole", "Black hole"}, {"Synth", "SynthBlox"}, {"Fly", "Fly extras"}, {"Telekinesis", "Telekinesis"}, {"Troll", "Limb rain"}, {"Pogo", "Pogo"}, {"Stilts", "Stilts"}, {"Moonwalk", "Moonwalk"}, {"Copycat", "Copycat"}, {"Follow", "Follow / Orbit"}}
+        local FEATS = {{"LockOn", "Aim lock"}, {"Esp", "ESP"}, {"FovDraw", "FOV circle"}, {"Trigger", "Trigger bot"}, {"Dodge", "Dodge"}, {"Invis", "Invisibility"}, {"Stabilizer", "Stabilizer"}, {"Spin", "Tornado spin"}, {"BlackHole", "Black hole"}, {"Synth", "SynthBlox"}, {"Fly", "Fly extras"}, {"Telekinesis", "Telekinesis"}, {"Troll", "Limb rain"}, {"Pogo", "Pogo"}, {"Stilts", "Stilts"}, {"Moonwalk", "Moonwalk"}, {"Copycat", "Copycat"}, {"Follow", "Follow / Orbit"}, {"Npc", "NPC targets"}, {"Crosshair", "Crosshair"}, {"Dummy", "Practice dummies"}, {"DodgeTrainer", "Dodge trainer"}, {"SafeNet", "Safe net"}}
         local SKIP = {Orig = 1, Hum = 1, HudOn = 1, MarkersOn = 1, SpectateOn = 1, Misses = 1, AdaptH = 1, Testing = 1, JumpPending = 1, JumpBound = 1, On = 1, Gen = 1, Target = 1, Status = 1, Count = 1, Cleanup = 1, Info = 1, Holding = 1, Scanning = 1, ScanCleanup = 1, Ping = 1, Vel = 1, Pinned = 1, AimPart = 1, Real = 1, Ghost = 1, EspOn = 1, EspGen = 1, EspCleanup = 1, Hurt = 1, Near = 1, Banned = 1, Saves = 1, Flings = 1, Rescues = 1, Safe = 1, Enabled = 1, Busy = 1, Running = 1, Selected = 1, AutoOn = 1, Level = 1, ForceEval = 1, LastSafe = 1, Saved = 1, FlingAllOn = 1}
         local ENUMS = {
             LockOn = {HudSide = {"Right", "Left"}, Mode = {"Smart", "Crosshair", "Distance", "Health"}, Part = {"Auto", "Head", "Torso"}, UnknownTeam = {"enemy", "team"}},
@@ -1184,17 +1283,39 @@ local function BuildUI()
             Esp = {Perf = {"High", "Balanced", "Low"}, ColorMode = {"Team", "Health", "Distance"}},
             BlackHole = {Mode = {"Orbit", "Vortex", "Ring", "Pulse"}},
             Follow = {Mode = {"Follow", "Orbit"}},
+            Crosshair = {Style = {"Cross", "X", "Dot", "Circle"}},
+            Dummy = {Behave = {"Mixed", "Wander", "Strafe", "Stand"}},
         }
+        ENUMS.LockOn.LockSoundKind = {"Ping", "Click", "Snap"}
         -- features where only a few named fields are shown / saved (the rest are the feature's own runtime state)
         local ONLY = {
             Fly = {SprintMult = 1}, Telekinesis = {ThrowOnClick = 1, ThrowSpeed = 1, ThrowCount = 1}, Troll = {RainSafe = 1, RainHold = 1},
             Follow = {Mode = 1, Dist = 1, Radius = 1, Speed = 1, Height = 1},
+            Npc = {Include = 1, Aim = 1, Esp = 1, Trigger = 1, Hud = 1, Filter = 1},
+            Crosshair = {AutoOn = 1, Style = 1, Size = 1, Gap = 1, Thickness = 1, ColorIdx = 1, Alpha = 1, Outline = 1, CenterDot = 1, TargetColor = 1},
+            Dummy = {Count = 1, Radius = 1, Speed = 1, Behave = 1, FaceMe = 1, Shoot = 1, ShotSpeed = 1, ShotEvery = 1, Tools = 1, Respawn = 1, RespawnSecs = 1, AloneOnly = 1},
+            DodgeTrainer = {Speed = 1, Interval = 1, Count = 1, Spread = 1, Dist = 1, HitRadius = 1, Rounds = 1, Hud = 1},
+            SafeNet = {Enabled = 1, Auto = 1, StopMoves = 1},
+        }
+        -- settings whose names the generic filter would hide (Count / Enabled / AutoOn / ...Idx): allowed per feature
+        local OKF = {Dummy = {Count = 1}, DodgeTrainer = {Count = 1}, SafeNet = {Enabled = 1}, Crosshair = {AutoOn = 1, ColorIdx = 1}, LockOn = {RingColorIdx = 1}}
+        -- slider ranges for settings with fixed limits: {lo, hi, step}
+        local NC = #FOV_COLORS
+        local RANGES = {
+            ["Dodge.MaxParts"] = {150, 1500, 10},
+            ["DodgeTrainer.Speed"] = {40, 200, 5}, ["DodgeTrainer.Interval"] = {1, 10, 1}, ["DodgeTrainer.Count"] = {1, 5, 1}, ["DodgeTrainer.Spread"] = {0, 40, 1},
+            ["DodgeTrainer.Dist"] = {25, 95, 1}, ["DodgeTrainer.HitRadius"] = {1.5, 5, 0.1}, ["DodgeTrainer.Rounds"] = {0, 200, 1},
+            ["Crosshair.Size"] = {2, 40, 1}, ["Crosshair.Gap"] = {0, 20, 1}, ["Crosshair.Thickness"] = {1, 4, 1}, ["Crosshair.ColorIdx"] = {1, NC, 1}, ["Crosshair.Alpha"] = {10, 100, 5},
+            ["Dummy.Count"] = {1, 6, 1}, ["Dummy.Radius"] = {15, 120, 1}, ["Dummy.Speed"] = {0, 30, 1}, ["Dummy.ShotSpeed"] = {20, 150, 5}, ["Dummy.ShotEvery"] = {1, 10, 1}, ["Dummy.RespawnSecs"] = {8, 120, 1},
+            ["LockOn.RingSize"] = {8, 60, 1}, ["LockOn.RingThick"] = {1, 5, 1}, ["LockOn.RingColorIdx"] = {1, NC, 1}, ["LockOn.LabelSize"] = {10, 20, 1}, ["LockOn.LockSoundVol"] = {0, 1, 0.05},
+            ["Esp.TeamColor"] = {1, NC, 1}, ["Esp.EnemyColor"] = {1, NC, 1}, ["Esp.LockedColor"] = {1, NC, 1}, ["Esp.NpcColor"] = {1, NC, 1},
+            ["Esp.TextSize"] = {10, 20, 1}, ["Esp.Thickness"] = {1, 4, 0.5}, ["Esp.ChamFill"] = {0, 1, 0.05},
         }
         local SKIPF = {Synth = {Pattern = 1}} -- per-feature exclusions (the pattern has its own validated box)
         -- Settings some features only create when they first run: create them now (same defaults as part 3) so they can be shown and saved.
         local SEEDS = {
-            Dodge = {WorldSounds = true, Hitscan = true, Adaptive = true, AvoidHazards = true, PingComp = true, Learning = true, DrawDebug = false, SoundRange = 180, ReplayMax = 40},
-            Invis = {UnequipTools = true, FollowTeleport = true, KeepOnRespawn = false},
+            Dodge = {WorldSounds = true, Hitscan = true, Adaptive = true, AvoidHazards = true, PingComp = true, Learning = true, DrawDebug = false, SoundRange = 180, ReplayMax = 40, MaxParts = 500, IgnoreFalling = true, PauseOnChaos = true},
+            Invis = {UnequipTools = true, FollowTeleport = true, KeepOnRespawn = false, ResetOnGhostDeath = true},
             Spin = {Wave = false, Bob = false, BobHeight = 2.5},
             BlackHole = {Mode = "Orbit", Radius = 6, Spin = 28, Toss = true},
             Synth = {Swing = 0},
@@ -1206,6 +1327,10 @@ local function BuildUI()
         local function feat(n)
             local t = State.Features[n]
             if type(t) == "table" then return t end
+            if n == "DodgeTrainer" or n == "SafeNet" then
+                local z = State[n]
+                if type(z) == "table" then return z end
+            end
             if n == "Follow" then
                 local okF, z = pcall(function() return State.FollowAPI.State end)
                 if okF and type(z) == "table" then return z end
@@ -1219,6 +1344,7 @@ local function BuildUI()
         local function isField(name, v, fname)
             local tv = type(v)
             if tv ~= "number" and tv ~= "boolean" and tv ~= "string" then return false end
+            if fname and OKF[fname] and OKF[fname][name] and type(name) == "string" and (tv == "boolean" or (tv == "number" and v == v and math.abs(v) ~= math.huge)) then return true end
             if type(name) ~= "string" or SKIP[name] then return false end
             if fname and SKIPF[fname] and SKIPF[fname][name] then return false end
             if fname and ONLY[fname] and not ONLY[fname][name] then return false end
@@ -1282,6 +1408,10 @@ local function BuildUI()
             local t = feat(fname)
             if not t or type(t[field]) ~= "number" then return nil end
             local orig = origOf(fname, field, t[field])
+            if not lo and RANGES[fname .. "." .. field] then
+                local rg = RANGES[fname .. "." .. field]
+                lo, hi, step = rg[1], rg[2], rg[3]
+            end
             if not lo then
                 if orig == 0 then
                     lo, hi = 0, 100
@@ -1309,9 +1439,13 @@ local function BuildUI()
             local dec = (step >= 1 and 0) or (step >= 0.1 and 1) or (step >= 0.01 and 2) or 3
             local fmtStr = "%." .. dec .. "f"
             unit = unit or ""
+            local isCol = (hi == NC and lo == 1 and field:find("Color") ~= nil)
             local sl = UI:CreateSlider(sec, label, smin, smax, d0, function(v)
                 setField(fname, field, (step >= 1) and (v * step) or r6(v * step))
-            end, function(v) return string.format(fmtStr, v * step) .. unit end, true)
+            end, function(v)
+                if isCol then local cc = FOV_COLORS[math.floor(v * step + 0.5)] if cc then return cc[1] end end
+                return string.format(fmtStr, v * step) .. unit
+            end, true)
             if cur ~= d0 then sl.Set(cur) end
             return hook(fname, field, function()
                 local v = t[field]
@@ -1486,7 +1620,7 @@ local function BuildUI()
 
     -- SYNTHBLOX: beat sequencer. Friends' own games play your jump/landing sounds from your body.
     local secSynth = UI:CreateSection(bodyPage, "SynthBlox  -  beat sequencer (drums)", false)
-    UI:CreateInfo(secSynth, "Your friends' games play your character's sounds when your state changes, so jump and landing hits on a beat are heard by everyone nearby. Rhythm and loudness are yours; pitch is not (their game sets it). Test with ONE friend first.\nPattern: J = jump hit, L = landing hit, T = twirl (instant half turn everyone sees), R = random pick, . = rest. Two steps per beat.")
+    UI:CreateInfo(secSynth, "Your friends' games play your character's sounds when your state changes, so jump and landing hits on a beat are heard by everyone nearby. Rhythm and loudness are yours; pitch is not (their game sets it). Test with ONE friend first.\nPattern: J = jump hit, L = landing hit, T = twirl (instant half turn everyone sees), R = random pick, W = wave, S = sit-pop, Q = squat bounce, . = rest. The step-grid board below edits the same pattern. Two steps per beat.")
     UI:CreateInfo(secSynth, "STEP 1 - can your alt hear you at all? Stand ~10 studs from your alt, press the button, and have them say what they hear and when. You'll see each hit announced on the right (3 real-jump hits, 3 forced-state jump hits, 4 quiet landings, 4 loud landings).")
     local testBtn = UI:CreateButton(secSynth, "Run hear test (for your alt)", Color3.fromRGB(40, 140, 110))
     table.insert(State.Connections, testBtn.MouseButton1Click:Connect(function()
@@ -1505,11 +1639,22 @@ local function BuildUI()
     local synthBox = UI:CreateTextBox(secSynth, "pattern, e.g.  J.L.J.LL")
     synthBox.Text = State.Features.Synth.Pattern
     table.insert(State.Connections, synthBox.FocusLost:Connect(function()
-        local p = synthBox.Text:upper():gsub("[^JLTR%.]", "")
-        if #p == 0 then p = "J.L." end
-        State.Features.Synth.Pattern = p
+        local api = State.SynthAPI
+        local p
+        if type(api) == "table" and type(api.SetPattern) == "function" and type(api.Get) == "function" then
+            pcall(api.SetPattern, synthBox.Text)
+            local okG, g = pcall(api.Get)
+            p = okG and type(g) == "table" and g.pattern or nil
+        end
+        if not p then
+            p = synthBox.Text:upper():gsub("[^JLTRWSQ%.]", "")
+            if #p == 0 then p = "J.L." end
+            State.Features.Synth.Pattern = p
+        end
         synthBox.Text = p
+        if State.SynthBoardRefresh then pcall(State.SynthBoardRefresh) end
     end))
+    State.SynthTextBox = synthBox
     State.Features.Synth.StepLabel = UI:CreateInfo(secSynth, "stopped")
     local synthBtn = UI:CreateButton(secSynth, "SynthBlox: OFF", Color3.fromRGB(180, 80, 150))
     table.insert(State.Connections, synthBtn.MouseButton1Click:Connect(function()
@@ -1850,6 +1995,451 @@ local function BuildUI()
                 end)
             end
         end
+    end)
+
+    -- ============ ROUND-6 CONTROLS: round-5 additions (each part only builds if its feature exists) ============
+    safe("Round-6 controls", function()
+        local C = State.AdvCore
+        if not C then return end
+        local F = State.Features
+        local function tg(n) return "R6_" .. n end
+        local function isFn(x) return type(x) == "function" end
+        local function poll(page, dt, fn)
+            task.spawn(function()
+                while State.Active do
+                    if page.Visible then pcall(fn) end
+                    task.wait(dt)
+                end
+            end)
+        end
+        -- a toggle that follows a feature's own On flag (the feature may refuse to start)
+        local function flagTgl(sec, key, label, tbl, flag, fnCall, page)
+            local obj
+            obj = UI:CreateToggle(sec, key, label, tbl[flag] == true, function(on)
+                if (tbl[flag] == true) ~= on then pcall(fnCall) end
+                obj:Set(tbl[flag] == true)
+            end)
+            poll(page, 1, function() if obj.Active ~= (tbl[flag] == true) then obj:Set(tbl[flag] == true) end end)
+            return obj
+        end
+
+        safe("R6 NPC targets", function()
+            local N = F.Npc
+            if type(N) ~= "table" or N.Include == nil then return end
+            local sec = UI:CreateSection(aimPage, "NPC targets  -  only you see this", false)
+            UI:CreateInfo(sec, "Treat non-player characters (monsters, training dummies placed in the map) as extra targets. Only your own aim, ESP and trigger read them; nothing is sent to anyone and the NPCs are never touched.")
+            C.bool(sec, "Npc", "Include", "Include NPCs as targets (master switch)", tg("NpcInclude"))
+            C.bool(sec, "Npc", "Aim", "Aim lock may pick NPCs", tg("NpcAim"))
+            C.bool(sec, "Npc", "Esp", "ESP draws NPCs", tg("NpcEsp"))
+            C.bool(sec, "Npc", "Trigger", "Trigger bot fires at NPCs", tg("NpcTrigger"))
+            C.bool(sec, "Npc", "Hud", "Target list and markers include NPCs", tg("NpcHud"))
+            C.text(sec, "Npc", "Filter", "Only NPCs whose name contains (blank = all)")
+            C.number(sec, "Esp", "NpcColor", "NPC colour in ESP")
+            local cnt = UI:CreateInfo(sec, "NPCs tracked right now: 0")
+            poll(aimPage, 1, function() cnt.Text = "NPCs tracked right now: " .. tostring(N.Count or 0) end)
+        end)
+
+        safe("R6 aim ring", function()
+            local L = F.LockOn
+            if type(L) ~= "table" or L.RingOn == nil then return end
+            local sec = UI:CreateSection(aimPage, "Aim ring, label and lock sound  -  only you see/hear this", false)
+            UI:CreateInfo(sec, "The ring, dot and name label are drawn on your screen only. The lock sound plays on your machine only.")
+            C.bool(sec, "LockOn", "RingOn", "Aim ring around the target", tg("RingOn"))
+            C.number(sec, "LockOn", "RingSize", "Ring size", nil, nil, nil, " px")
+            C.number(sec, "LockOn", "RingThick", "Ring thickness")
+            C.number(sec, "LockOn", "RingColorIdx", "Ring and dot colour")
+            C.bool(sec, "LockOn", "DotOn", "Aim ring: centre dot", tg("DotOn"))
+            C.bool(sec, "LockOn", "LabelOn", "Aim ring: name / studs / HP label", tg("LabelOn"))
+            C.number(sec, "LockOn", "LabelSize", "Label text size")
+            C.bool(sec, "LockOn", "LockSound", "Lock sound when a new target is grabbed", tg("LockSound"))
+            C.enum(sec, "LockOn", "LockSoundKind", "Lock sound kind", C.ENUMS.LockOn.LockSoundKind)
+            C.number(sec, "LockOn", "LockSoundVol", "Lock sound volume")
+        end)
+
+        safe("R6 ESP look + trigger sound", function()
+            if type(F.Esp) == "table" and F.Esp.TeamColor ~= nil then
+                local sec = UI:CreateSection(visPage, "ESP colours and look  -  only you see this", false)
+                C.number(sec, "Esp", "TeamColor", "Teammate colour")
+                C.number(sec, "Esp", "EnemyColor", "Enemy colour")
+                C.number(sec, "Esp", "LockedColor", "Aim-locked target colour")
+                C.number(sec, "Esp", "NpcColor", "NPC colour")
+                C.number(sec, "Esp", "TextSize", "Name text size")
+                C.number(sec, "Esp", "Thickness", "Box / tracer line thickness")
+                C.number(sec, "Esp", "ChamFill", "Chams fill (1 = outline only)")
+            end
+            if type(F.Trigger) == "table" and F.Trigger.Sound ~= nil then
+                local sec = UI:CreateSection(trigPage, "Trigger sound  -  only you hear this", false)
+                C.bool(sec, "Trigger", "Sound", "Trigger sound: soft tick each time it fires", tg("TrigSound"))
+            end
+        end)
+
+        safe("R6 crosshair", function()
+            local X = F.Crosshair
+            if type(X) ~= "table" or not isFn(X.Toggle) then return end
+            local sec = UI:CreateSection(visPage, "Crosshair  -  only you see it", false)
+            UI:CreateInfo(sec, "A crosshair drawn on your own screen (needs the executor's Drawing library). Nobody else sees it.")
+            flagTgl(sec, tg("CrossOn"), "Crosshair: show it", X, "On", function() return X.Toggle() end, visPage)
+            C.bool(sec, "Crosshair", "AutoOn", "Crosshair: start with the hub", tg("CrossAuto"))
+            C.enum(sec, "Crosshair", "Style", "Crosshair style", C.ENUMS.Crosshair.Style)
+            C.number(sec, "Crosshair", "Size", "Crosshair size", nil, nil, nil, " px")
+            C.number(sec, "Crosshair", "Gap", "Crosshair gap", nil, nil, nil, " px")
+            C.number(sec, "Crosshair", "Thickness", "Crosshair thickness")
+            C.number(sec, "Crosshair", "ColorIdx", "Crosshair colour")
+            C.number(sec, "Crosshair", "Alpha", "Crosshair opacity", nil, nil, nil, " %")
+            C.bool(sec, "Crosshair", "Outline", "Crosshair: black outline", tg("CrossOutline"))
+            C.bool(sec, "Crosshair", "CenterDot", "Crosshair: centre dot", tg("CrossDot"))
+            C.bool(sec, "Crosshair", "TargetColor", "Crosshair: turns red while Aim lock holds a target", tg("CrossTarget"))
+        end)
+
+        safe("R6 practice dummies", function()
+            local D = F.Dummy
+            if type(D) ~= "table" or not isFn(D.Toggle) then return end
+            local sec = UI:CreateSection(testPage, "Practice dummies  -  only you see them", false)
+            UI:CreateInfo(sec, "Fake targets made on YOUR screen only: nobody else sees them and the server never knows. Use them to try Aim lock, ESP, Trigger bot and Dodge with nobody else in the game.")
+            flagTgl(sec, tg("DummyOn"), "Practice dummies: spawn them", D, "On", function() return D.Toggle() end, testPage)
+            local st = UI:CreateInfo(sec, "status: " .. tostring(D.Status or "off"))
+            poll(testPage, 1, function() st.Text = "status: " .. tostring(D.Status or "off") end)
+            C.number(sec, "Dummy", "Count", "How many dummies")
+            C.number(sec, "Dummy", "Radius", "Roam radius", nil, nil, nil, " studs")
+            C.number(sec, "Dummy", "Speed", "Walk speed", nil, nil, nil, " st/s")
+            C.enum(sec, "Dummy", "Behave", "Behaviour", C.ENUMS.Dummy.Behave)
+            C.bool(sec, "Dummy", "FaceMe", "Dummies face me", tg("DummyFace"))
+            C.bool(sec, "Dummy", "Shoot", "Dummies throw harmless test orbs at me (to test Dodge)", tg("DummyShoot"))
+            C.number(sec, "Dummy", "ShotSpeed", "Orb speed", nil, nil, nil, " st/s")
+            C.number(sec, "Dummy", "ShotEvery", "Seconds between orbs", nil, nil, nil, " s")
+            C.bool(sec, "Dummy", "Tools", "Every second dummy holds a practice tool", tg("DummyTools"))
+            C.bool(sec, "Dummy", "Respawn", "Dummies die and respawn now and then", tg("DummyRespawn"))
+            C.number(sec, "Dummy", "RespawnSecs", "Average time between deaths", nil, nil, nil, " s")
+            C.bool(sec, "Dummy", "AloneOnly", "Only run while I am alone in the server", tg("DummyAlone"))
+            local kb = UI:CreateButton(sec, "Kill the nearest dummy (test death handling)", Config.Colors.Header)
+            table.insert(State.Connections, kb.MouseButton1Click:Connect(function() if isFn(D.Kill) then pcall(D.Kill) end end))
+            local sb = UI:CreateButton(sec, "Remove all dummies", Config.Colors.Danger)
+            table.insert(State.Connections, sb.MouseButton1Click:Connect(function() if isFn(D.Stop) then pcall(D.Stop) end end))
+        end)
+
+        safe("R6 dodge limits + trainer", function()
+            if type(F.Dodge) == "table" and F.Dodge.MaxParts ~= nil then
+                local sec = UI:CreateSection(dodgePage, "Dodge limits and filters  -  detector settings, only you", false)
+                C.number(sec, "Dodge", "MaxParts", "Parts looked at per scan")
+                C.bool(sec, "Dodge", "IgnoreFalling", "Ignore falling debris (rain, leaves)", tg("IgnoreFalling"))
+                C.bool(sec, "Dodge", "PauseOnChaos", "Pause projectile dodge while my black hole / telekinesis / limb rain runs", tg("PauseChaos"))
+            end
+            if type(F.Invis) == "table" and F.Invis.ResetOnGhostDeath ~= nil then
+                local sec = UI:CreateSection(bodyPage, "Invisibility  -  respawn handling", false)
+                C.bool(sec, "Invis", "ResetOnGhostDeath", "Reset my real body too when my see-through copy dies (so I respawn)", tg("GhostReset"))
+            end
+            local T = State.DodgeTrainer
+            if type(T) ~= "table" then return end
+            local sec = UI:CreateSection(dodgePage, "Dodge trainer  -  fake test shots (shots: only you; Dodge moves: everyone)", false)
+            UI:CreateInfo(sec, "Slow orange test shots fly at you on YOUR screen only; each is graded PASS if it missed you. Dodge itself moves your real body, so others see the dodges. Try it with Dodge OFF first for a baseline.")
+            local function trainerFlip()
+                local g = getgenv and getgenv() or _G
+                local list = type(g) == "table" and g.JudoTests
+                if type(list) == "table" then
+                    for _, e in ipairs(list) do
+                        if type(e) == "table" and e[1] == "DodgeTrainer" and isFn(e[2]) then return pcall(e[2]) end
+                    end
+                end
+                Notify("Dodge trainer can't be started from here in this build")
+                return false
+            end
+            local tb = UI:CreateButton(sec, "Dodge trainer: OFF", Color3.fromRGB(200, 120, 50))
+            table.insert(State.Connections, tb.MouseButton1Click:Connect(function()
+                if T.On and isFn(State.DodgeTrainerStop) then pcall(State.DodgeTrainerStop) else trainerFlip() end
+            end))
+            poll(dodgePage, 0.5, function() tb.Text = T.On and "Dodge trainer: ON (click to stop)" or "Dodge trainer: OFF" end)
+            T.StatusLabel = UI:CreateInfo(sec, tostring(T.Status or "off"))
+            C.number(sec, "DodgeTrainer", "Speed", "Shot speed", nil, nil, nil, " st/s")
+            C.number(sec, "DodgeTrainer", "Interval", "Seconds between waves", nil, nil, nil, " s")
+            C.number(sec, "DodgeTrainer", "Count", "Shots per wave")
+            C.number(sec, "DodgeTrainer", "Spread", "Fan spread", nil, nil, nil, " deg")
+            C.number(sec, "DodgeTrainer", "Dist", "Start distance", nil, nil, nil, " studs")
+            C.number(sec, "DodgeTrainer", "HitRadius", "Hit radius", nil, nil, nil, " studs")
+            C.number(sec, "DodgeTrainer", "Rounds", "Waves then stop (0 = until I stop it)")
+            C.bool(sec, "DodgeTrainer", "Hud", "Show the score panel", tg("TrainerHud"))
+        end)
+
+        safe("R6 safe net", function()
+            local SA = State.SafeAPI
+            if type(SA) ~= "table" or type(State.SafeNet) ~= "table" then return end
+            local sec = UI:CreateSection(movePage, "Safe net  -  put me back on a safe spot (everyone sees me move)", false)
+            UI:CreateInfo(sec, "The hub remembers recent safe spots. Return moves your real body back to the newest one; press it again within 12 s to go to an older one. Auto mode only acts when something is clearly wrong (void fall, absurd speed, stuck in a wall).")
+            local rb = UI:CreateButton(sec, "Return to my last safe spot", Config.Colors.Accent)
+            table.insert(State.Connections, rb.MouseButton1Click:Connect(function()
+                if not isFn(SA.Return) then return end
+                local ok, a, b = pcall(SA.Return)
+                Notify(ok and tostring(b or (a and "Returned" or "Nothing to return to")) or "Return failed")
+            end))
+            local cb = UI:CreateButton(sec, "Check now (fix void / wall / stuck)", Config.Colors.Header)
+            table.insert(State.Connections, cb.MouseButton1Click:Connect(function() if isFn(SA.Check) then pcall(SA.Check, true) end end))
+            local st = UI:CreateInfo(sec, "status: -")
+            poll(movePage, 1, function() if isFn(SA.Status) then st.Text = "status: " .. tostring(SA.Status()) end end)
+            C.bool(sec, "SafeNet", "Enabled", "Safe net on", tg("SafeEnabled"))
+            C.bool(sec, "SafeNet", "Auto", "Safe net acts by itself when something is clearly wrong", tg("SafeAuto"))
+            C.bool(sec, "SafeNet", "StopMoves", "Safe net also stops Fly / Spin / SynthBlox when it acts", tg("SafeStop"))
+        end)
+
+        safe("R6 synth board", function()
+            local api = State.SynthAPI
+            if type(api) ~= "table" or not isFn(api.Get) or not isFn(api.SetStep) or not isFn(api.Rows) then return end
+            local A = type(api.Audio) == "table" and api.Audio or nil
+            local function call(name, ...)
+                local f = api[name]
+                if not isFn(f) then return nil end
+                local ok, a, b = pcall(f, ...)
+                if ok then return a, b end
+                return nil
+            end
+            local function acall(name, ...)
+                local f = A and A[name]
+                if not isFn(f) then return nil end
+                local ok, a, b = pcall(f, ...)
+                if ok then return a, b end
+                return nil
+            end
+            local rows = call("Rows")
+            if type(rows) ~= "table" or #rows == 0 then return end
+            local store = State.Store.synthBoard
+            if type(store) ~= "table" then store = {} State.Store.synthBoard = store end
+            if type(store.muted) ~= "table" then store.muted = {} end
+            -- re-apply what was saved last time (audio settings are not saved by the sequencer itself)
+            if type(store.pattern) == "string" and store.pattern ~= "" then call("SetPattern", store.pattern) end
+            if type(store.bpm) == "number" then call("SetBpm", store.bpm) end
+            if type(store.swing) == "number" then call("SetSwing", store.swing) end
+            if A then
+                if type(store.audioOn) == "boolean" then acall("Set", "Enabled", store.audioOn) end
+                if type(store.volume) == "number" then acall("Set", "Volume", math.clamp(store.volume, 0, 1)) end
+                if type(store.kit) == "string" then acall("Set", "Kit", store.kit) end
+                for _, r in ipairs(rows) do if store.muted[r.name] == true then acall("Mute", r.name, true) end end
+            end
+
+            local sec = UI:CreateSection(bodyPage, "SynthBlox board  -  step grid (moves: everyone / audio: only you)", true)
+            if A then
+                local tb = UI:CreateButton(sec, "TEST BEEP  -  press this first: do you hear three notes?", Color3.fromRGB(40, 150, 110))
+                table.insert(State.Connections, tb.MouseButton1Click:Connect(function()
+                    acall("TestBeep", function(loaded, total) Notify("Synth audio: " .. tostring(loaded) .. "/" .. tostring(total) .. " sounds loaded") end)
+                end))
+            end
+            UI:CreateInfo(sec, "audio: only you hear this; the moves are what everyone sees.\nClick a cell to put that move on that step (one move per step; click a lit cell to clear it). Click a row name to mute its audio. The bright column is the step playing now. The pattern is the same text as the box further down.")
+
+            local LW, HEAD, GAP = 78, 14, 3
+            local grid = Create("Frame", {Name = "SynthGrid", Parent = sec, Size = UDim2.new(1, -10, 0, 60), BackgroundColor3 = Config.Colors.Card, BorderSizePixel = 0})
+            Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = grid})
+            local labelHost = Create("Frame", {Parent = grid, Size = UDim2.new(0, LW, 1, 0), BackgroundTransparency = 1})
+            local scroller = Create("ScrollingFrame", {Parent = grid, Position = UDim2.new(0, LW, 0, 0), Size = UDim2.new(1, -LW, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollingDirection = Enum.ScrollingDirection.X, CanvasSize = UDim2.fromOffset(0, 0)})
+            local host = Create("Frame", {Parent = scroller, Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1})
+            local playhead = Create("Frame", {Parent = scroller, BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.78, BorderSizePixel = 0, Visible = false, ZIndex = 3, Active = false})
+            Create("UICorner", {CornerRadius = UDim.new(0, 4), Parent = playhead})
+
+            local cells, builtLen, builtCell, lastKey, lastSave = {}, 0, 0, "", ""
+            local rowCol, labelBtns = {}, {}
+            for r = 1, #rows do rowCol[r] = Color3.fromHSV(((r - 1) / math.max(#rows, 1)) * 0.85, 0.55, 0.95) end
+            local bpmSl, swSl, lenSl, kitDd, volSl, audTg, presetDd
+            local refresh, syncControls
+
+            local function cellSize()
+                local w = grid.AbsoluteSize.X
+                if w < 100 then w = 500 end
+                return math.clamp(math.floor((w - LW - 12 - 15 * GAP) / 16), 14, 34)
+            end
+            local function xOf(i, cs) return (i - 1) * (cs + GAP) + math.floor((i - 1) / 4) * 4 + 2 end
+            local function paintLabel(r)
+                local b = labelBtns[r]
+                if not b then return end
+                local muted = A and acall("IsMuted", rows[r].name) == true
+                b.Text = (muted and "x " or "") .. rows[r].name
+                b.TextColor3 = muted and Config.Colors.TextDark or Config.Colors.Text
+            end
+            local function rebuild(len, cs)
+                for _, c in ipairs(host:GetChildren()) do c:Destroy() end
+                for _, c in ipairs(labelHost:GetChildren()) do c:Destroy() end
+                cells, labelBtns = {}, {}
+                local totalW = xOf(len, cs) + cs + 6
+                local H = HEAD + #rows * (cs + GAP) + 8
+                grid.Size = UDim2.new(1, -10, 0, H + 6)
+                host.Size = UDim2.fromOffset(totalW, H)
+                scroller.CanvasSize = UDim2.fromOffset(totalW, 0)
+                for i = 1, len, 4 do
+                    Create("TextLabel", {Parent = host, Position = UDim2.fromOffset(xOf(i, cs), 0), Size = UDim2.fromOffset(cs, HEAD), BackgroundTransparency = 1, Text = tostring(i), TextColor3 = Config.Colors.TextDark, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left})
+                end
+                for r, row in ipairs(rows) do
+                    local y = HEAD + (r - 1) * (cs + GAP)
+                    local lb = Create("TextButton", {Parent = labelHost, Position = UDim2.fromOffset(4, y), Size = UDim2.fromOffset(LW - 6, cs), BackgroundTransparency = 1, Text = row.name, TextColor3 = Config.Colors.Text, TextSize = 10, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, AutoButtonColor = false})
+                    labelBtns[r] = lb
+                    pcall(UI.Tip, UI, lb, tostring(row.desc or ""))
+                    lb.MouseButton1Click:Connect(function()
+                        if not A then return end
+                        local now = acall("Mute", row.name)
+                        if type(now) == "boolean" then store.muted[row.name] = now or nil end
+                        paintLabel(r)
+                    end)
+                    cells[r] = {}
+                    for i = 1, len do
+                        local b = Create("TextButton", {Parent = host, Position = UDim2.fromOffset(xOf(i, cs), y), Size = UDim2.fromOffset(cs, cs), Text = "", AutoButtonColor = false, BackgroundColor3 = Config.Colors.Header, BorderSizePixel = 0})
+                        Create("UICorner", {CornerRadius = UDim.new(0, 3), Parent = b})
+                        cells[r][i] = b
+                        b.MouseButton1Click:Connect(function()
+                            local g = call("Get")
+                            local arr = type(g) == "table" and type(g.steps) == "table" and g.steps[row.name]
+                            local cur = type(arr) == "table" and arr[i] == true
+                            call("SetStep", row.name, i, not cur)
+                            if refresh then refresh() end
+                        end)
+                    end
+                    paintLabel(r)
+                end
+                playhead.Size = UDim2.fromOffset(cs + 2, #rows * (cs + GAP) + 2)
+                builtLen, builtCell = len, cs
+            end
+            local offCol = Config.Colors.Header
+            local beatCol = offCol:Lerp(Config.Colors.Text, 0.12)
+            refresh = function()
+                local g = call("Get")
+                if type(g) ~= "table" or type(g.steps) ~= "table" then return nil end
+                local len = tonumber(g.length) or #tostring(g.pattern or "")
+                if len < 1 then return nil end
+                local cs = cellSize()
+                if len ~= builtLen or cs ~= builtCell then rebuild(len, cs) end
+                for r, row in ipairs(rows) do
+                    local arr = g.steps[row.name]
+                    for i = 1, len do
+                        local c = cells[r] and cells[r][i]
+                        if c then c.BackgroundColor3 = (type(arr) == "table" and arr[i] == true) and rowCol[r] or (((i - 1) % 4 == 0) and beatCol or offCol) end
+                    end
+                end
+                local tbx = State.SynthTextBox
+                if tbx and not tbx:IsFocused() and tostring(g.pattern or "") ~= "" then tbx.Text = tostring(g.pattern) end
+                return g
+            end
+            State.SynthBoardRefresh = function() local g = refresh() if g and syncControls then syncControls(g) end end
+
+            -- transport + tempo / swing / length
+            local playBtn = UI:CreateButton(sec, "Play  (your real character moves: everyone sees it)", Color3.fromRGB(180, 80, 150))
+            table.insert(State.Connections, playBtn.MouseButton1Click:Connect(function()
+                if call("IsPlaying") == true then call("Stop") else call("Play") end
+            end))
+            local g0 = call("Get") or {}
+            bpmSl = UI:CreateSlider(sec, "Board tempo (BPM)", 20, 300, math.floor(tonumber(g0.bpm) or 120), function(v) call("SetBpm", v) end, nil, true)
+            swSl = UI:CreateSlider(sec, "Board swing", 0, 50, math.floor((tonumber(g0.swing) or 0) * 100 + 0.5), function(v) call("SetSwing", v / 100) end, function(v) return v .. "%" end, true)
+            lenSl = UI:CreateSlider(sec, "Pattern length (steps)", 4, 32, math.clamp(tonumber(g0.length) or 16, 4, 32), function(v) call("SetLength", v) refresh() end, nil, true)
+            presetDd = UI:CreateDropdown(sec, "Load a preset...", function(name)
+                call("LoadPreset", name)
+                local g = refresh()
+                if g then syncControls(g) end
+            end)
+            local names = {}
+            local pl = call("Presets")
+            if type(pl) == "table" then for _, p in ipairs(pl) do names[#names + 1] = tostring(type(p) == "table" and p.name or p) end end
+            presetDd:SetItems(names)
+            local rnd = UI:CreateButton(sec, "Randomize the pattern", Config.Colors.Header)
+            table.insert(State.Connections, rnd.MouseButton1Click:Connect(function() call("Randomize") State.SynthBoardRefresh() end))
+            local clr = UI:CreateButton(sec, "Clear the pattern", Config.Colors.Danger)
+            table.insert(State.Connections, clr.MouseButton1Click:Connect(function() call("Clear") State.SynthBoardRefresh() end))
+
+            -- copy / paste
+            local pbox = UI:CreateTextBox(sec, "pattern text: Copy fills this; paste one here and press Apply")
+            local cpy = UI:CreateButton(sec, "Copy pattern (tempo, swing, notes, sound kit)", Config.Colors.Header)
+            table.insert(State.Connections, cpy.MouseButton1Click:Connect(function()
+                local s = call("Export")
+                if type(s) ~= "string" then Notify("Export not available") return end
+                pbox.Text = s
+                if type(setclipboard) == "function" then Notify(pcall(setclipboard, s) and "Pattern copied" or "Clipboard failed - copy it from the box") else Notify("No clipboard here - copy it from the box") end
+            end))
+            local pst = UI:CreateButton(sec, "Paste / apply the text in the box", Config.Colors.Header)
+            table.insert(State.Connections, pst.MouseButton1Click:Connect(function()
+                local ok = call("Import", pbox.Text)
+                Notify(ok and "Pattern applied" or "Could not read that pattern")
+                State.SynthBoardRefresh()
+            end))
+
+            -- audio (only you hear it)
+            local audStatus
+            if A then
+                UI:CreateInfo(sec, "AUDIO  -  audio: only you hear this; the moves are what everyone sees.")
+                audTg = UI:CreateToggle(sec, tg("SynthAudio"), "Audio on (only you hear it)", acall("Enabled") == true, function(on)
+                    acall("Set", "Enabled", on)
+                    audTg:Set(acall("Enabled") == true)
+                end)
+                volSl = UI:CreateSlider(sec, "Audio volume", 0, 100, math.floor((tonumber(acall("Volume")) or 0.6) * 100 + 0.5), function(v) acall("Set", "Volume", v / 100) end, function(v) return v .. "%" end, true)
+                kitDd = UI:CreateDropdown(sec, "Sound kit...", function(name) acall("Set", "Kit", name) end)
+                local kn = {}
+                local kl = acall("Kits")
+                if type(kl) == "table" then for _, k in ipairs(kl) do kn[#kn + 1] = tostring(type(k) == "table" and k.name or k) end end
+                kitDd:SetItems(kn)
+                local curKit = acall("Kit")
+                if curKit then kitDd:Set(tostring(curKit)) end
+                local pv = UI:CreateButton(sec, "Preview (audio only - you hear it, nothing moves)", Color3.fromRGB(60, 130, 190))
+                table.insert(State.Connections, pv.MouseButton1Click:Connect(function()
+                    local r = acall("Preview")
+                    if r == false then Notify("Preview did not start (SynthBlox running, audio off, or already stopped)") end
+                end))
+                local sp = UI:CreateButton(sec, "Stop audio", Config.Colors.Header)
+                table.insert(State.Connections, sp.MouseButton1Click:Connect(function() acall("Stop") end))
+                audStatus = UI:CreateInfo(sec, "audio: -")
+            else
+                UI:CreateInfo(sec, "Audio is not available in this build. The moves still play for everyone.")
+            end
+
+            syncControls = function(g)
+                if type(g) ~= "table" then return end
+                if bpmSl and g.bpm then bpmSl.Set(g.bpm) end
+                if swSl and g.swing then swSl.Set((tonumber(g.swing) or 0) * 100) end
+                if lenSl and g.length then lenSl.Set(g.length) end
+                if A then
+                    if audTg then audTg:Set(acall("Enabled") == true) end
+                    if volSl then volSl.Set((tonumber(acall("Volume")) or 0.6) * 100) end
+                    local k = acall("Kit")
+                    if kitDd and k then kitDd:Set(tostring(k)) end
+                end
+            end
+            local function persist()
+                local g = call("Get")
+                if type(g) ~= "table" then return end
+                local parts = {tostring(g.pattern), tostring(g.bpm), tostring(g.swing)}
+                if A then
+                    parts[#parts + 1] = tostring(acall("Enabled")) .. tostring(acall("Volume")) .. tostring(acall("Kit"))
+                    for _, r in ipairs(rows) do parts[#parts + 1] = acall("IsMuted", r.name) == true and "1" or "0" end
+                end
+                local key = table.concat(parts, "|")
+                if key == lastSave then return end
+                lastSave = key
+                store.pattern, store.bpm, store.swing = tostring(g.pattern), tonumber(g.bpm), tonumber(g.swing)
+                if A then
+                    local en, vol, kit = acall("Enabled"), tonumber(acall("Volume")), acall("Kit")
+                    if type(en) == "boolean" then store.audioOn = en end
+                    if vol then store.volume = vol end
+                    if type(kit) == "string" then store.kit = kit end
+                    store.muted = {}
+                    for _, r in ipairs(rows) do if acall("IsMuted", r.name) == true then store.muted[r.name] = true end end
+                end
+                SaveStore()
+            end
+            local first = refresh()
+            if first then syncControls(first) end
+            poll(bodyPage, 0.1, function()
+                if not sec.Visible then return end
+                local g = call("Get")
+                if type(g) ~= "table" then return end
+                local key = tostring(g.pattern) .. "|" .. tostring(g.bpm) .. "|" .. tostring(g.swing) .. "|" .. tostring(cellSize()) .. "|" .. tostring(A and acall("Kit"))
+                if key ~= lastKey then
+                    lastKey = key
+                    local g2 = refresh()
+                    if g2 then syncControls(g2) end
+                    for r = 1, #rows do paintLabel(r) end
+                end
+                local cur = tonumber(call("CurrentStep")) or 0
+                local running = call("IsPlaying") == true or (A and acall("IsPreviewing") == true)
+                if running and cur >= 1 and cur <= builtLen then
+                    playhead.Position = UDim2.fromOffset(xOf(cur, builtCell) - 1, HEAD - 1)
+                    playhead.Visible = true
+                else
+                    playhead.Visible = false
+                end
+                playBtn.Text = (call("IsPlaying") == true) and "Stop SynthBlox  (moves are ON for everyone)" or "Play  (your real character moves: everyone sees it)"
+                if audStatus then audStatus.Text = "audio: " .. tostring(acall("Status") or "-") end
+                persist()
+            end)
+        end)
     end)
 
     -- TESTING PAGE: simple flow is Refresh -> Find levers -> set a number on each named lever.
@@ -2514,8 +3104,8 @@ local function BuildUI()
     local ScaleObj = Create("UIScale", {Parent = main, Scale = 1})
     local userScale = 1
     -- extra UI preferences (compact mode, text size, last page) live in their own settings slot
-    local U2_KEYS = {"Last", "Compact", "Text"}
-    local U2 = {Last = "Aim", Compact = false, Text = 100}
+    local U2_KEYS = {"Last", "Compact", "Text", "PX", "PY"}
+    local U2 = {Last = "Aim", Compact = false, Text = 100, PX = -1, PY = -1} -- PX/PY = remembered window position (-1 = centre)
     pcall(StoreLoad, "ui2", U2, U2_KEYS)
     local function C3(r, g, b) return Color3.fromRGB(r, g, b) end
     local THEMES = {
@@ -2616,6 +3206,7 @@ local function BuildUI()
             local h = math.clamp((rs.h + (i.Position.Y - rs.p.Y)) / sc, 360, 900)
             main.Size = UDim2.fromOffset(w, h)
             Config.WindowSize = Vector2.new(w, h)
+            State.WinMax = false
         end
     end))
     table.insert(State.Connections, UserInputService.InputEnded:Connect(function(i)
@@ -2629,7 +3220,14 @@ local function BuildUI()
     -- Saved window size, then shrink to fit the screen (a 600x500 window is taller than a small Roblox window).
     local function fitToScreen()
         local w, h = Config.WindowSize.X, Config.WindowSize.Y
-        if A.W >= 460 and A.H >= 360 then w, h = A.W, A.H end
+        if A.W >= 460 and A.H >= 360 then
+            w, h = A.W, A.H
+        else -- nothing saved yet: use a roomier default on a big screen (small screens keep 600x500, then shrink to fit below)
+            local okV, vp = pcall(function() return workspace.CurrentCamera.ViewportSize end)
+            if okV and vp and vp.X >= 1100 and vp.Y >= 700 then
+                w, h = math.clamp(math.floor(vp.X * 0.52), 640, 900), math.clamp(math.floor(vp.Y * 0.68), 520, 720)
+            end
+        end
         local sz = gui.AbsoluteSize
         if sz.X > 200 and sz.Y > 200 then
             w = math.clamp(w, 380, math.max(380, sz.X - 24))
@@ -2639,6 +3237,10 @@ local function BuildUI()
         Config.WindowSize = Vector2.new(w, h)
         if not State.Minimized then main.Size = UDim2.fromOffset(w, h) end
         if resized then main.Position = UDim2.new(0.5, -w / 2, 0.5, -h / 2) end
+        if U2.PX >= 0 and U2.PY >= 0 and sz.X > 200 and sz.Y > 200 then -- remembered position (kept on-screen)
+            main.Position = UDim2.fromOffset(math.clamp(U2.PX, 0, math.max(0, sz.X - w)), math.clamp(U2.PY, 0, math.max(0, sz.Y - h)))
+            return
+        end
         local ap = main.AbsolutePosition - gui.AbsolutePosition
         if sz.X > 200 and (ap.X > sz.X - 80 or ap.X < 80 - w or ap.Y > sz.Y - 40 or ap.Y < -4) then
             main.Position = UDim2.new(0.5, -w / 2, 0.5, -h / 2) -- window was off-screen: put it back in the middle
@@ -2666,7 +3268,9 @@ local function BuildUI()
     do
         local baseSwitch = SwitchTab
         SwitchTab = function(name)
+            local prevTab = State.CurrentTab
             baseSwitch(name)
+            if prevTab ~= name and State.Pages[name] then State.Pages[name].CanvasPosition = Vector2.new(0, 0) end -- a page you open always starts at the top
             if name == "Advanced" or name == "Aim" or name == "Visuals" or name == "Trigger" or name == "Dodge" or name == "Body" or name == "World" or name == "Movement" then
                 if State.AdvRefresh then pcall(State.AdvRefresh) end -- the page you open always shows the feature's real current values
             end
@@ -2720,15 +3324,19 @@ local function BuildUI()
         end, function(v) return v .. "%" end)
         UI:CreateSlider(secWin, "Window opacity", 35, 100, 100, function(v) if v < 100 or next(ORIG) then ApplyAlpha(v / 100) end end, function(v) return v .. "%" end)
         local rb = UI:CreateButton(secWin, "Reset window size and position", Config.Colors.Header)
-        table.insert(State.Connections, rb.MouseButton1Click:Connect(function()
+        State.ResetWin = function()
+            State.WinMax = false
             Config.WindowSize = Vector2.new(600, 500)
             main.Size = UDim2.fromOffset(600, 500)
             main.Position = UDim2.new(0.5, -300, 0.5, -250)
             A.W, A.H = 0, 0
+            U2.PX, U2.PY = -1, -1
             pcall(fitToScreen)
             main.Position = UDim2.new(0.5, -Config.WindowSize.X / 2, 0.5, -Config.WindowSize.Y / 2)
             StoreSave("appear", A, APPEAR_KEYS)
-        end))
+            StoreSave("ui2", U2, U2_KEYS)
+        end
+        table.insert(State.Connections, rb.MouseButton1Click:Connect(State.ResetWin))
         local secFx = UI:CreateSection(appearPage, "Effects and helpers", true)
         local function flag(text, key, after)
             local o
@@ -2787,7 +3395,7 @@ local function BuildUI()
             local my = tsToken
             task.delay(0.12, function() if my == tsToken and State.Active then pcall(State.ApplyTextSize, v) StoreSave("ui2", U2, U2_KEYS) end end)
         end, function(v) return v .. "%" end, true)
-        UI:CreateInfo(secAcc, "Text size changes everything already on screen; items created later (new players joining) use normal size until you move the slider again. Keys: Ctrl+F = search, [ and ] = previous/next tab, Ctrl+1..6 = categories, " .. tostring(State.UIKey.Name) .. " = hide window (also closes the Setup Assistant).")
+        UI:CreateInfo(secAcc, "Text size changes everything already on screen; items created later (new players joining) use normal size until you move the slider again. Keys: Ctrl+F = search, [ and ] (or Ctrl+Left/Right) = previous/next tab, Ctrl+Up/Down = previous/next category, Ctrl+1..6 = categories, Ctrl+M or double-click the title = maximise, " .. tostring(State.UIKey.Name) .. " = hide window (also closes the Setup Assistant).")
 
         -- Backup: copy every remembered setting as text, paste it back later (or on another account).
         local secBk = UI:CreateSection(appearPage, "Backup  -  export / import settings", false)
@@ -2931,17 +3539,28 @@ local function BuildUI()
             table.insert(State.Connections, b.MouseButton1Click:Connect(function()
                 local ok, on = pcall(it[3])
                 if ok and it[1] == "Dodge" then State.Features.Dodge.AutoOn = on and true or false StoreSave("dodge", State.Features.Dodge, DODGE_KEYS) end
+                task.delay(0.05, State.QuickRefresh)
             end))
         end
+        -- The pills READ the real feature state (never a copy), so Panic, hotkeys, search actions and the Test Lab all show up here.
+        -- Polled 3x a second; a pill is only touched when its state really changed (no per-tick allocations).
+        local shown = {}
+        local function refresh()
+            for i, it in ipairs(items) do
+                local okq, on = pcall(it[2])
+                on = okq and on and true or false
+                local pill = pills[i]
+                if pill.Parent and shown[i] ~= on then
+                    shown[i] = on
+                    pill.BackgroundColor3 = on and Config.Colors.Accent or Config.Colors.Card
+                    pill.TextColor3 = on and Color3.fromRGB(12, 14, 20) or Config.Colors.Text
+                end
+            end
+        end
+        State.QuickRefresh = refresh
         task.spawn(function()
             while State.Active do
-                for i, it in ipairs(items) do
-                    local okq, on = pcall(it[2])
-                    if okq and pills[i].Parent then
-                        pills[i].BackgroundColor3 = on and Config.Colors.Accent or Config.Colors.Card
-                        pills[i].TextColor3 = on and Color3.fromRGB(12, 14, 20) or Config.Colors.Text
-                    end
-                end
+                refresh()
                 task.wait(0.3)
             end
         end)
@@ -3282,6 +3901,7 @@ local function BuildUI()
         local function panic()
             State.SafeCall("panic", function() StopAll() end)
             if State.FunStopAll then pcall(State.FunStopAll) end
+            if State.QuickRefresh then task.delay(0.15, State.QuickRefresh) end -- pills catch up at once (the poll would too, within 0.3 s)
             pcall(function() local LX = State.Features.LockOn if type(LX.StopExtras) == "function" then LX.StopExtras() end end)
             for _, k in ipairs({"R3_Hud", "R3_Markers", "R3_Spectate", "Pogo", "Stilts", "Moonwalk", "Copycat"}) do
                 if State.Toggles[k] then pcall(function() State.Toggles[k]:Set(false) end) end
@@ -3309,8 +3929,9 @@ local function BuildUI()
         }
         -- first matching rule wins; every word is matched at the START of a word in the lowercase label
         local RULES = {
-            {"you", {"esp", "fov", "chams", "tracer", "freecam", "remote spy", "watch values", "spectate", "target list", "markers", "target hud", "dump remotes"}},
-            {"everyone", {"fling", "tornado", "spin", "black hole", "synthblox", "telekinesis", "juggle", "limb", "reanim", "vehicle", "fly", "noclip", "walkspeed", "jump power", "infinite jump", "dodge", "invisib", "teleport", "possess", "corpse", "swarm", "stabiliz", "anti-void", "anti-fling", "rescue", "hear test", "loop fire", "auto op", "pogo", "stilts", "moonwalk", "copycat", "follow", "orbit", "visual combo", "voice"}},
+            {"mixed", {"synthblox board", "dodge trainer"}},
+            {"you", {"crosshair", "npc", "practice dumm", "aim ring", "lock sound", "dodge limits", "esp colo", "trigger sound", "esp", "fov", "chams", "tracer", "freecam", "remote spy", "watch values", "spectate", "target list", "markers", "target hud", "dump remotes"}},
+            {"everyone", {"fling", "tornado", "spin", "black hole", "synthblox", "telekinesis", "juggle", "limb", "reanim", "vehicle", "fly", "noclip", "walkspeed", "jump power", "infinite jump", "dodge", "invisib", "teleport", "possess", "corpse", "swarm", "stabiliz", "anti-void", "anti-fling", "safe net", "rescue", "hear test", "loop fire", "auto op", "pogo", "stilts", "moonwalk", "copycat", "hover", "satellite", "conga", "follow", "orbit", "visual combo", "voice"}},
             {"mixed", {"aim", "lock", "trigger"}},
         }
         local PAGES = {Aim = 1, Teams = 1, Visuals = 1, Trigger = 1, Dodge = 1, Movement = 1, Players = 1, Target = 1, World = 1, Body = 1, Testing = 1, Advanced = 1}
@@ -3367,6 +3988,332 @@ local function BuildUI()
         end)
     end)
 
+    -- ---------- WINDOW UX: remembered position, double-click-to-maximise ----------
+    safe("Window UX", function()
+        State.SaveWin = function() -- called when a title-bar drag ends
+            if State.WinMax or State.Minimized then return end
+            local p = main.AbsolutePosition - gui.AbsolutePosition
+            U2.PX, U2.PY = math.max(0, math.floor(p.X)), math.max(0, math.floor(p.Y))
+            StoreSave("ui2", U2, U2_KEYS)
+        end
+        State.TitleCtl = function(pos) -- is this point on a title-bar button / the search box? (those don't count as "empty title bar")
+            for _, c in ipairs(titleBar:GetChildren()) do
+                if (c:IsA("TextButton") or c:IsA("TextBox")) and c.Visible then
+                    local ap, as = c.AbsolutePosition, c.AbsoluteSize
+                    if pos.X >= ap.X and pos.X <= ap.X + as.X and pos.Y >= ap.Y and pos.Y <= ap.Y + as.Y then return true end
+                end
+            end
+            return false
+        end
+        State.ToggleMax = function()
+            if State.Minimized then return end
+            if not State.WinMax then
+                local p = main.AbsolutePosition - gui.AbsolutePosition
+                State.PreMax = {w = Config.WindowSize.X, h = Config.WindowSize.Y, x = p.X, y = p.Y}
+                local sz, sc = gui.AbsoluteSize, math.max(ScaleObj.Scale, 0.1)
+                local w, h = math.clamp((sz.X - 24) / sc, 460, 1600), math.clamp((sz.Y - 24) / sc, 360, 1000)
+                Config.WindowSize = Vector2.new(w, h)
+                State.WinMax = true
+                Tween(main, 0.2, {Size = UDim2.fromOffset(w, h), Position = UDim2.fromOffset(12, 12)})
+            else
+                local pm = State.PreMax or {w = 600, h = 500, x = 100, y = 60}
+                State.WinMax = false
+                Config.WindowSize = Vector2.new(pm.w, pm.h)
+                Tween(main, 0.2, {Size = UDim2.fromOffset(pm.w, pm.h), Position = UDim2.fromOffset(pm.x, pm.y)})
+            end
+        end
+    end)
+
+    -- ---------- TEST LAB: run the self-test hook (getgenv().JudoTests = list of {name, on, off}) one feature at a time ----------
+    safe("Test Lab", function()
+        local pg = State.Pages.TestLab
+        if not pg then return end
+        local genv = (getgenv and getgenv()) or _G
+        UI:CreateInfo(pg, "TEST LAB  -  runs the hub's built-in self-tests ONE feature at a time: switch it ON, wait a moment, switch it OFF, then mark PASS (no errors) or FAIL (with the error). For your own game only. 'Run ALL' finishes with the same stop-everything as PANIC, so don't start it while something you care about is running. A single 'Run' only toggles that one feature on and off (if it was already ON it ends OFF).")
+        local sum = UI:CreateInfo(pg, "")
+        local bAll = UI:CreateButton(pg, "Run ALL tests, then stop everything", Config.Colors.Accent, "Runs every test below one after another, then does what PANIC does so nothing is left switched on.")
+        local bCancel = UI:CreateButton(pg, "Cancel the run (after the current test)", Config.Colors.Danger)
+        local bRefresh = UI:CreateButton(pg, "Reload the test list", Config.Colors.Header, "Re-reads the list of tests, in case the hub was updated while open.")
+        local rowsF = Create("Frame", {Name = "LabRows", Parent = pg, Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1})
+        Create("UIListLayout", {Parent = rowsF, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder})
+        local bCopy = UI:CreateButton(pg, "Copy the report", Config.Colors.Header)
+        local out = Create("TextBox", {Name = "LabReport", Parent = pg, Size = UDim2.new(1, -10, 0, 60), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = Config.Colors.Card, BorderSizePixel = 0, Text = "", PlaceholderText = "the report appears here - click it, Ctrl+A, Ctrl+C to copy (or use the button above)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.Code, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, MultiLine = true, ClearTextOnFocus = false, TextEditable = false})
+        Create("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), Parent = out})
+        Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = out})
+
+        local res, rows, busy, cancel = {}, {}, false, false
+        local runList
+        local function list() local t = genv.JudoTests return type(t) == "table" and t or {} end
+        local function nameOf(t) return type(t) == "table" and tostring(t[1]) or "?" end
+        local function colFor(st)
+            if st == "PASS" then return Config.Colors.Success elseif st == "FAIL" then return Config.Colors.Danger elseif st == "RUN" then return Config.Colors.Accent end
+            return Config.Colors.TextDark
+        end
+        local function setStat(name, st)
+            local r = rows[name]
+            if r and r.Parent then r.Text = st r.TextColor3 = colFor(st) end
+        end
+        local function report()
+            local lines, p, f, n = {}, 0, 0, 0
+            for _, t in ipairs(list()) do
+                n += 1
+                local name = nameOf(t)
+                local r = res[name]
+                if r then
+                    if r.ok then p += 1 else f += 1 end
+                    lines[#lines + 1] = (r.ok and "PASS  " or "FAIL  ") .. name .. (r.msg ~= "" and ("  - " .. r.msg) or "")
+                else
+                    lines[#lines + 1] = "----  " .. name .. "  (not run)"
+                end
+            end
+            local head = p .. " PASS, " .. f .. " FAIL, " .. (n - p - f) .. " not run (of " .. n .. ")"
+            sum.Text = (n == 0) and "No self-test hook found (getgenv().JudoTests is missing or empty)." or head
+            out.Text = "Judo Hub test report - " .. head .. "\n" .. table.concat(lines, "\n")
+            return head
+        end
+        local function restoreAll() -- the same "stop everything" the Info page and PANIC use
+            local api = State.LoopAPI
+            if type(api) == "table" and type(api.StopAll) == "function" then pcall(api.StopAll) else pcall(StopAll) end
+            if State.FunStopAll then pcall(State.FunStopAll) end
+            if State.QuickRefresh then pcall(State.QuickRefresh) end
+        end
+        local function runOne(t)
+            local name = nameOf(t)
+            setStat(name, "RUN")
+            if type(t) ~= "table" or type(t[2]) ~= "function" or type(t[3]) ~= "function" then
+                res[name] = {ok = false, msg = "bad test entry (needs name, on, off)"}
+            else
+                local t0, errs = os.clock(), {}
+                local ok1, e1 = pcall(t[2])
+                if not ok1 then errs[#errs + 1] = "on: " .. tostring(e1) end
+                task.wait(0.4)
+                local ok2, e2 = pcall(t[3]) -- always switch it off again, even if ON failed
+                if not ok2 then errs[#errs + 1] = "off: " .. tostring(e2) end
+                task.wait(0.2)
+                local good = ok1 and ok2
+                local msg = good and (string.format("%.1fs", os.clock() - t0)) or table.concat(errs, " | "):gsub("%s+", " "):sub(1, 110)
+                res[name] = {ok = good, msg = msg}
+            end
+            setStat(name, res[name].ok and "PASS" or "FAIL")
+        end
+        runList = function(only)
+            if busy then Notify("A test is already running") return end
+            busy, cancel = true, false
+            task.spawn(function()
+                local okRun, err = pcall(function()
+                    local items = {}
+                    if only then items[1] = only else for _, t in ipairs(list()) do items[#items + 1] = t end end
+                    for _, t in ipairs(items) do
+                        if cancel or not State.Active or not pg.Parent then break end
+                        runOne(t)
+                        report()
+                    end
+                end)
+                if not okRun then warn("[Judo Hub] Test Lab error: " .. tostring(err)) end
+                if not only then restoreAll() end
+                busy = false
+                if pg.Parent then Notify("Test Lab: " .. report()) end
+            end)
+        end
+        local function rebuild()
+            for _, c in ipairs(rowsF:GetChildren()) do if not c:IsA("UIListLayout") then c:Destroy() end end
+            rows = {}
+            for i, t in ipairs(list()) do
+                local name = nameOf(t)
+                local row = Create("Frame", {LayoutOrder = i, Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Config.Colors.Card, BorderSizePixel = 0, Parent = rowsF})
+                Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = row})
+                Create("TextLabel", {Size = UDim2.new(1, -170, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = name, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = row})
+                local st = Create("TextLabel", {Size = UDim2.new(0, 56, 1, 0), Position = UDim2.new(1, -140, 0, 0), BackgroundTransparency = 1, Text = "-", TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.GothamBold, Parent = row})
+                local rb = Create("TextButton", {Size = UDim2.new(0, 70, 0, 22), Position = UDim2.new(1, -78, 0.5, -11), BackgroundColor3 = Config.Colors.Header, Text = "Run", TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, AutoButtonColor = true, Parent = row})
+                Create("UICorner", {CornerRadius = UDim.new(0, 5), Parent = rb})
+                rows[name] = st
+                local r0 = res[name]
+                if r0 then st.Text = r0.ok and "PASS" or "FAIL" st.TextColor3 = colFor(st.Text) end
+                table.insert(State.Connections, rb.MouseButton1Click:Connect(function() runList(t) end))
+            end
+            report()
+        end
+        table.insert(State.Connections, bAll.MouseButton1Click:Connect(function() runList(nil) end))
+        table.insert(State.Connections, bCancel.MouseButton1Click:Connect(function() if busy then cancel = true Notify("Cancelling after the current test") end end))
+        table.insert(State.Connections, bRefresh.MouseButton1Click:Connect(function() if not busy then rebuild() end end))
+        table.insert(State.Connections, bCopy.MouseButton1Click:Connect(function()
+            if setclipboard then
+                Notify(pcall(setclipboard, out.Text) and "Report copied" or "Clipboard copy failed")
+            else
+                warn(out.Text)
+                Notify("No clipboard here - report printed to F9")
+            end
+        end))
+        rebuild()
+    end)
+
+    -- ---------- QUICK START GUIDE + plain-English glossary ----------
+    safe("Quick start", function()
+        local pg = State.Pages.Guide
+        if not pg then return end
+        local hide = tostring(State.UIKey and State.UIKey.Name or "RightControl")
+        UI:CreateInfo(pg, "QUICK START  -  the one-minute tour. Nothing runs until YOU switch it on, and PANIC (title bar and Quick bar) stops everything at once.")
+        local s1 = UI:CreateSection(pg, "1. Move around the window", true)
+        UI:CreateInfo(s1, "- Drag the title bar to move it; double-click the title bar (or Ctrl+M) to maximise / restore.\n- Drag the little corner at the bottom-right to resize. Size and position are remembered.\n- Left side = categories. The pills under the page title = the pages inside a category.\n- " .. hide .. " hides / shows the window. The '-' button shrinks it to just the title bar.")
+        local s2 = UI:CreateSection(pg, "2. Find anything fast", true)
+        UI:CreateInfo(s2, "- Click the search box (or Ctrl+F) and type a word: aimbot, esp, color, key, speed...\n- Up / Down picks a result, Enter opens it, Esc clears. The control you opened is outlined for a couple of seconds.\n- Typing an action runs it: panic, maximise, reload, quick bar, test lab.\n- Click the small star in the corner of any setting to pin it on the Favorites page.")
+        local s3 = UI:CreateSection(pg, "3. Turn something on", true)
+        UI:CreateInfo(s3, "- Combat > Aim lock: switch it on, then tune Targeting and Movement below it. ESP & FOV and Trigger bot are pages next to it.\n- The Quick bar at the top of the screen has one-click pills (Aim, ESP, FOV, Trigger, Dodge, Invis). A lit pill = on.\n- Settings > Setup Assistant walks you through the basics. Settings > Profiles saves 3 full setups.\n- The small coloured badges say who can see an effect: EVERYONE, ONLY YOU or MIXED. When unsure, test with ONE friend first.")
+        local s4 = UI:CreateSection(pg, "4. Keyboard", false)
+        UI:CreateInfo(s4, "Ctrl+F search   |   [ and ]  or  Ctrl+Left / Ctrl+Right  previous / next page   |   Ctrl+Up / Ctrl+Down  previous / next category   |   Ctrl+1..6  jump to a category   |   Ctrl+M  maximise   |   " .. hide .. "  hide / show the window")
+        local s5 = UI:CreateSection(pg, "5. If something goes wrong", false)
+        UI:CreateInfo(s5, "- PANIC stops every running feature.\n- Settings > Info lists UI blocks that failed to build (should say none) and what is running.\n- Tools > Test Lab runs every feature on and off and reports PASS / FAIL you can copy.\n- Settings > Appearance > Reset window size and position fixes a window that went off-screen.\n- Press F9 in Roblox for the full console log. 'Reload hub' restarts the hub.")
+        local s6 = UI:CreateSection(pg, "Plain-English glossary", false)
+        UI:CreateInfo(s6, "FOV circle: a circle on your screen; features that use it only look at players inside it. Smaller = more precise.\nESP: extra markers (boxes, names, health, lines) drawn on YOUR screen so you can see players through walls.\nChams: a coloured see-through glow on players.\nTracer: a line from the screen to a player.\nTrigger bot: clicks for you when your crosshair is on a valid target.\nSmoothing: how gradually your aim moves toward its target. Higher = slower and softer.\nPrediction / lead: aiming where a moving player is going to be, not where they are now.\nHumanize: tiny random wobble so movement looks less robotic.\nSticky lock: keep the current target until it is gone, instead of re-choosing constantly.\nWall check: only pick targets you could actually see.\nDodge: sidestep incoming projectiles automatically.\nStabilizer: keeps your character steady when the game shoves or spins it.\nNoclip: walk through walls and objects.\nProfile: one of 3 save slots holding a whole setup.")
+        local gT = UI:CreateButton(pg, "Open the Test Lab", Config.Colors.Header)
+        table.insert(State.Connections, gT.MouseButton1Click:Connect(function() SwitchTab("TestLab") end))
+        local gA = UI:CreateButton(pg, "Open Aim lock", Config.Colors.Header)
+        table.insert(State.Connections, gA.MouseButton1Click:Connect(function() SwitchTab("Aim") end))
+    end)
+
+    -- ---------- TOOLTIPS in plain English (hover a setting ~0.5 s). First matching rule wins; only controls that exist get one. ----------
+    safe("Tooltips", function()
+        local TIPS = {
+            {"%f[%a]fov%f[%A]", "FOV = a circle on your screen. Only players inside it are considered; a smaller circle is more precise."},
+            {"smooth", "Smoothing = how gradually the aim moves. Higher = slower, softer movement."},
+            {"predict", "Prediction = aim where a moving player is GOING to be, not where they are now."},
+            {"%f[%a]lead%f[%A]", "Lead = aim a little ahead of a moving player so shots land."},
+            {"humaniz", "Humanize = tiny random wobble and delays so the movement looks less robotic."},
+            {"sticky", "Sticky = keep the current target until it is gone, instead of re-choosing every moment."},
+            {"wall check", "Only pick targets you could actually see (not behind walls)."},
+            {"%f[%d]360", "Looks for players all around you, not only in front of the camera."},
+            {"chams", "Chams = a coloured see-through glow on players. Drawn on YOUR screen only."},
+            {"tracer", "Tracers = lines from the screen to each player. Only you see them."},
+            {"%f[%a]esp%f[%A]", "ESP = extra markers (boxes, names, health) so you can see players through walls. Only you see them."},
+            {"burst", "Burst = several quick shots in a row each time it fires."},
+            {"trigger", "Trigger bot = clicks for you when your crosshair is on a valid target."},
+            {"dodge", "Dodge = sidestep incoming projectiles automatically."},
+            {"stabiliz", "Stabilizer = keeps your character steady when the game pushes or spins it."},
+            {"invisib", "Invisibility changes how your character looks to everyone - test with ONE friend first."},
+            {"noclip", "Noclip = walk through walls and objects. Other players see you do it."},
+            {"anti%-void", "Brings you back up if you fall out of the map."},
+            {"%f[%a]bind%f[%A]", "Click, then press the key you want. Esc clears it."},
+            {"per%-weapon", "Remembers separate aim settings for each weapon you hold."},
+            {"profile", "A profile = one of 3 save slots that holds a whole setup."},
+        }
+        local function pick(label)
+            local low = label:lower()
+            for _, t in ipairs(TIPS) do
+                if low:find(t[1]) then return t[2] end
+            end
+            return nil
+        end
+        State.AddTips = function() -- safe to call again after new controls appear (already-tipped ones are skipped)
+            for _, e in ipairs(State.Registry or {}) do
+                if not e.tipped and e.kind ~= "CreateSection" and e.inst and e.inst.Parent then
+                    e.tipped = true
+                    local tip = pick(e.label)
+                    if tip then
+                        UI:Tip(e.inst, tip)
+                        for _, c in ipairs(e.inst:GetChildren()) do -- rows are covered by an invisible click button: tip that too
+                            if c:IsA("TextButton") and c.Text == "" then UI:Tip(c, tip) break end
+                        end
+                    end
+                end
+            end
+        end
+        State.AddTips()
+    end)
+
+    -- ---------- HOVER / SATELLITE / CONGA (round 5: your own body, so EVERYONE sees them; PANIC stops them) ----------
+    safe("Hover, Satellite, Conga", function()
+        local F = State.Features
+        if Features.ToggleHover and F.Hover then
+            UI:CreateToggle(movePage, "Hover", "Hover (float and bob)", F.Hover.On, function(v) Features:ToggleHover(v) end)
+            UI:CreateSlider(movePage, "Hover height", 1, 40, math.floor(tonumber(F.Hover.Height) or 8), function(v) F.Hover.Height = v end)
+            UI:CreateSlider(movePage, "Hover bob (x10)", 0, 50, math.floor((tonumber(F.Hover.Bob) or 1.2) * 10 + 0.5), function(v) F.Hover.Bob = v / 10 end)
+        end
+        local hasSat, hasCon = Features.ToggleSatellite and F.Satellite, Features.ToggleConga and F.Conga
+        if not (hasSat or hasCon) then return end
+        local sec = UI:CreateSection(targetPage, "Satellite and Conga  -  orbit / follow a player", true)
+        UI:CreateInfo(sec, "Both move YOUR OWN character, so EVERYONE sees them. Pick a player below (empty = nearest player), then switch on. Satellite circles them; Conga follows them in a line. PANIC stops both.")
+        local lbl = UI:CreateInfo(sec, "target: nearest player")
+        local picked
+        local drop = UI:CreateDropdown(sec, "pick target player", function(name)
+            for _, pl in ipairs(Players:GetPlayers()) do
+                if pl ~= Players.LocalPlayer and (pl.DisplayName .. " (@" .. pl.Name .. ")") == name then
+                    picked = pl
+                    lbl.Text = "target: " .. pl.Name
+                    if hasSat then F.Satellite.Target = pl end
+                    if hasCon then F.Conga.Target = pl end
+                    return
+                end
+            end
+        end)
+        local function refreshTargets()
+            local items = {}
+            for _, pl in ipairs(Players:GetPlayers()) do
+                if pl ~= Players.LocalPlayer then items[#items + 1] = pl.DisplayName .. " (@" .. pl.Name .. ")" end
+            end
+            drop:SetItems(items)
+            if picked and not picked.Parent then picked = nil lbl.Text = "target: nearest player" end
+        end
+        refreshTargets()
+        table.insert(State.Connections, Players.PlayerAdded:Connect(function() task.defer(refreshTargets) end))
+        table.insert(State.Connections, Players.PlayerRemoving:Connect(function() task.defer(refreshTargets) end))
+        local function tgt() return (picked and picked.Parent) and picked or nil end
+        if hasSat then
+            UI:CreateToggle(sec, "Satellite", "Satellite (orbit the player)", F.Satellite.On, function(v) Features:ToggleSatellite(v, tgt()) end)
+            UI:CreateSlider(sec, "Orbit radius", 6, 40, math.floor(tonumber(F.Satellite.Radius) or 10), function(v) F.Satellite.Radius = v end)
+            UI:CreateSlider(sec, "Orbit speed (x10)", 2, 60, math.floor((tonumber(F.Satellite.Speed) or 1.2) * 10 + 0.5), function(v) F.Satellite.Speed = v / 10 end)
+            UI:CreateSlider(sec, "Orbit height", 0, 20, math.floor(tonumber(F.Satellite.Height) or 3), function(v) F.Satellite.Height = v end)
+            local rh
+            rh = UI:CreateOption(sec, "Return to my start spot when off: " .. (F.Satellite.ReturnHome ~= false and "ON" or "OFF"), function()
+                F.Satellite.ReturnHome = not (F.Satellite.ReturnHome ~= false)
+                rh.Text = "Return to my start spot when off: " .. (F.Satellite.ReturnHome and "ON" or "OFF")
+            end)
+        end
+        if hasCon then
+            UI:CreateToggle(sec, "Conga", "Conga (follow the player)", F.Conga.On, function(v) Features:ToggleConga(v, tgt()) end)
+            UI:CreateSlider(sec, "Conga gap (studs)", 2, 30, math.floor(tonumber(F.Conga.Gap) or 5), function(v) F.Conga.Gap = v end)
+            UI:CreateSlider(sec, "Conga range (studs)", 50, 1000, math.floor(tonumber(F.Conga.Range) or 300), function(v) F.Conga.Range = v end)
+        end
+    end)
+
+    -- ---------- TEST LAB: multiplayer test (needs a friend in the server) ----------
+    safe("Multiplayer test", function()
+        local pg = State.Pages.TestLab
+        if not pg or not State.RunMultiTest then return end
+        local sec = UI:CreateSection(pg, "Multiplayer test  -  needs a friend in the server", true)
+        UI:CreateInfo(sec, "Runs a labelled sequence of features on the nearest non-whitelisted player. YOUR screen can only measure some things (distance, speed, objects you own); only your friend can confirm what really replicates, so the report ends with questions to ask them. Press the button again (or PANIC) to stop; everything is switched off and you are put back at your start spot.")
+        local full = false
+        local fullOpt
+        fullOpt = UI:CreateOption(sec, "Full test (longer, more features): OFF", function()
+            full = not full
+            fullOpt.Text = "Full test (longer, more features): " .. (full and "ON" or "OFF")
+        end)
+        local status = UI:CreateInfo(sec, "idle")
+        if State.Features.MultiTest then State.Features.MultiTest.StatusLabel = status end
+        local run = UI:CreateButton(sec, "Run multiplayer test (nearest non-whitelisted player)", Config.Colors.Accent)
+        table.insert(State.Connections, run.MouseButton1Click:Connect(function()
+            local okC, ok, msg = pcall(State.RunMultiTest, {Full = full})
+            if not okC then status.Text = "error: " .. tostring(ok):sub(1, 120) elseif ok == false and msg then status.Text = tostring(msg) end
+        end))
+        local stop = UI:CreateButton(sec, "Stop the multiplayer test", Config.Colors.Danger)
+        table.insert(State.Connections, stop.MouseButton1Click:Connect(function() if State.StopMultiTest then pcall(State.StopMultiTest) end end))
+        local copy = UI:CreateButton(sec, "Copy the multiplayer report", Config.Colors.Header)
+        table.insert(State.Connections, copy.MouseButton1Click:Connect(function()
+            local txt = State.MultiTestText and State.MultiTestText() or ""
+            if txt == "" then Notify("No multiplayer report yet - run the test first") return end
+            if setclipboard then
+                Notify(pcall(setclipboard, txt) and "Report copied" or "Clipboard copy failed")
+            else
+                warn(txt)
+                Notify("No clipboard here - report printed to F9")
+            end
+        end))
+    end)
+
+    safe("late registry pass", function() -- controls added by the blocks above: badges + tooltips too
+        if State.AddBadges then State.AddBadges() end
+        if State.AddTips then State.AddTips() end
+    end)
+
     -- Final safety net: if some block failed, say so; make sure a real page and the window are showing.
     State.Visible, State.Minimized = true, false
     main.Visible = true
@@ -3396,6 +4343,16 @@ table.insert(State.Connections, UserInputService.InputBegan:Connect(function(inp
             return
         elseif catKeys[kc] and State.GoCat then
             pcall(State.GoCat, catKeys[kc])
+            return
+        elseif (kc == Enum.KeyCode.Up or kc == Enum.KeyCode.Down) and State.GoCat and State.Cats then
+            -- Ctrl+Up / Ctrl+Down: previous / next sidebar category
+            pcall(State.GoCat, ((State.CurrentCat or 1) - 1 + (kc == Enum.KeyCode.Down and 1 or -1)) % #State.Cats + 1)
+            return
+        elseif (kc == Enum.KeyCode.Left or kc == Enum.KeyCode.Right) and State.StepTab then
+            pcall(State.StepTab, kc == Enum.KeyCode.Right and 1 or -1) -- Ctrl+Left / Ctrl+Right: previous / next page tab
+            return
+        elseif kc == Enum.KeyCode.M and State.ToggleMax then
+            pcall(State.ToggleMax) -- Ctrl+M: maximise / restore
             return
         end
     end
@@ -3454,6 +4411,7 @@ State.NoclipCache = noclipCache
 
 -- MAIN LOOP
 table.insert(State.Connections, RunService.Stepped:Connect(function()
+    if not (State.Features.Noclip.Enabled or State.Features.Fly.Enabled) then return end -- nothing to do: skip the character lookups
     local char, hrp, hum = GetChar()
     if not char then return end
     if State.Features.Noclip.Enabled then

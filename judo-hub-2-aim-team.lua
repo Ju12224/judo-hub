@@ -42,6 +42,66 @@ do
     def(T, "HoldBurst", 0)         -- 0..3000 ms: in Hold mode release after this long (0 = continuous)
     def(T, "MinConf", 0.4)         -- 0..0.9: skip targets whose team verdict is a weaker guess than this
     def(T, "HeadOnly", false)      -- bool: only fire when the crosshair is on the head
+    def(T, "Sound", false)         -- bool: soft tick sound each time the trigger bot fires (client-only)
+    -- Round-5 polish: aim ring / target label options (index = position in FOV_COLORS, 1..#FOV_COLORS)
+    def(L, "RingOn", true)         -- bool: ring around the aim point
+    def(L, "RingSize", 22)         -- 8..60 px: ring radius
+    def(L, "RingThick", 2)         -- 1..5: ring line thickness
+    def(L, "RingColorIdx", 2)      -- 1..#FOV_COLORS: ring / dot colour (2 = Red)
+    def(L, "DotOn", true)          -- bool: dot at the aim point
+    def(L, "LabelOn", true)        -- bool: "name / studs / HP" label under the ring
+    def(L, "LabelSize", 14)        -- 10..20: label text size
+    def(L, "LockSound", false)     -- bool: play a short sound when the lock grabs a new target (client-only)
+    def(L, "LockSoundKind", "Ping") -- "Ping" | "Click" | "Snap"
+    def(L, "LockSoundVol", 0.5)    -- 0..1
+    -- ESP colours (index into FOV_COLORS) and look
+    def(E, "TeamColor", 3)         -- 1..#FOV_COLORS: teammates (3 = Green)
+    def(E, "EnemyColor", 2)        -- 1..#FOV_COLORS: enemies (2 = Red)
+    def(E, "LockedColor", 6)       -- 1..#FOV_COLORS: the aim-locked target (6 = Yellow)
+    def(E, "TextSize", 13)         -- 10..20: name text size
+    def(E, "Thickness", 1.5)       -- 1..4: box / tracer line thickness
+    def(E, "ChamFill", 0.65)       -- 0..1: chams fill transparency (1 = outline only)
+    -- Crosshair overlay (its own feature: State.Features.Crosshair.Toggle())
+    local X = State.Features.Crosshair
+    if not X then X = {} State.Features.Crosshair = X end
+    def(X, "On", false) def(X, "Gen", 0) def(X, "Cleanup", nil)
+    def(X, "AutoOn", false)        -- bool: start with the hub
+    def(X, "Style", "Cross")       -- "Cross" | "X" | "Dot" | "Circle"
+    def(X, "Size", 8)              -- 2..40 px: arm length / circle radius
+    def(X, "Gap", 4)               -- 0..20 px: empty space in the middle (Cross / X)
+    def(X, "Thickness", 1)         -- 1..4
+    def(X, "ColorIdx", 3)          -- 1..#FOV_COLORS (3 = Green)
+    def(X, "Alpha", 100)           -- 10..100 %
+    def(X, "Outline", true)        -- bool: black outline so it shows on any background
+    def(X, "CenterDot", false)     -- bool: extra dot in the middle
+    def(X, "TargetColor", true)    -- bool: turns red while the aim lock holds a target
+    -- Offline practice dummies (client-only rigs; State.Features.Dummy.Toggle() / .Stop() / .Kill())
+    local D = State.Features.Dummy
+    if not D then D = {} State.Features.Dummy = D end
+    def(D, "On", false) def(D, "Gen", 0) def(D, "Status", "off")
+    def(D, "Count", 3)             -- 1..6 dummies
+    def(D, "Radius", 45)           -- 15..120 studs: how far from you they roam
+    def(D, "Speed", 12)            -- 0..30 studs/s walking speed
+    def(D, "Behave", "Mixed")      -- "Mixed" | "Wander" | "Strafe" | "Stand"
+    def(D, "FaceMe", true)         -- bool: dummies turn to face you when standing / strafing
+    def(D, "Shoot", false)         -- bool: they throw harmless client-only orbs at you (to test Dodge)
+    def(D, "ShotSpeed", 70)        -- 20..150 studs/s orb speed
+    def(D, "ShotEvery", 3)         -- 1..10 s between orbs per dummy
+    def(D, "Tools", true)          -- bool: every second dummy holds a "Practice Blaster" tool (ESP tool label)
+    def(D, "Respawn", true)        -- bool: dummies die and respawn now and then (tests death / respawn handling)
+    def(D, "RespawnSecs", 25)      -- 8..120 s: average time between deaths
+    def(D, "AloneOnly", true)      -- bool: only run while you are the only player in the server
+    -- NPC targets: real Humanoid models in the world that are not players (e.g. Workspace.Dummy, a monster).
+    local N = State.Features.Npc
+    if not N then N = {} State.Features.Npc = N end
+    def(N, "Include", false)       -- bool: master switch "Include NPCs" (default OFF)
+    def(N, "Aim", true)            -- bool: aim lock may pick NPCs (when Include is on)
+    def(N, "Esp", true)            -- bool: ESP / team tags draw NPCs
+    def(N, "Trigger", true)        -- bool: trigger bot fires at NPCs
+    def(N, "Hud", true)            -- bool: target list HUD / markers / spectate include NPCs
+    def(N, "Filter", "")           -- string: only NPCs whose model name contains this (case-insensitive; "" = all)
+    def(N, "Count", 0)             -- (read-only) NPCs currently tracked
+    def(E, "NpcColor", 7)          -- 1..#FOV_COLORS: NPC colour in ESP (7 = Cyan)
     -- Per-weapon tuning: hold a tool, tune BulletSpeed / Predict / Smooth / ProjGravity, then call L.SaveProfile().
     -- From then on, whenever that tool is held those values override the global ones. L.ClearProfile() removes it.
     L.SaveProfile = function()
@@ -66,6 +126,97 @@ do
     end
 end
 
+-- Colour list shared by FOV circle, aim ring, crosshair and ESP colour options (index = setting value). Only ever append.
+local FOV_COLORS = {
+    {"White", Color3.fromRGB(255, 255, 255)}, {"Red", Color3.fromRGB(255, 70, 70)}, {"Green", Color3.fromRGB(80, 255, 120)},
+    {"Blue", Color3.fromRGB(80, 160, 255)}, {"Purple", Color3.fromRGB(190, 120, 255)}, {"Yellow", Color3.fromRGB(255, 220, 60)},
+    {"Cyan", Color3.fromRGB(70, 235, 235)}, {"Orange", Color3.fromRGB(255, 150, 60)}, {"Pink", Color3.fromRGB(255, 130, 200)},
+}
+
+-- ===== TARGET ROSTER (State.AimX) =====
+-- Everything that scans "who can I target" goes through AimX.All(kind): real players, plus (client-side only) practice dummies
+-- and optional NPCs. Dummies/NPCs are plain tables shaped like a Player (Character, DisplayName, UserId (negative), Parent) and are
+-- tracked in AimX.IsD (dummy) / AimX.IsN (npc) sets. NEVER read a custom field off a real Player instance (it throws): use the sets.
+do
+    local AX = State.AimX
+    if not AX then AX = {} State.AimX = AX end
+    AX.Dummies = {}                                   -- active practice dummy objects
+    AX.Npcs = {}                                      -- tracked NPC objects
+    AX.IsD = setmetatable({}, {__mode = "k"})
+    AX.IsN = setmetatable({}, {__mode = "k"})
+    AX.ByModel = setmetatable({}, {__mode = "k"})    -- character model -> dummy/npc object
+    AX.NpcOf = setmetatable({}, {__mode = "k"})
+    AX.DC = setmetatable({}, {__mode = "k"})         -- Drawing property cache for AX.Put
+    local real = Players:GetPlayers()
+    local ver, lastSync = 0, 0
+    local mc = {}
+    AX.Bump = function() ver += 1 end
+    table.insert(State.Connections, Players.PlayerAdded:Connect(function(pl)
+        if not table.find(real, pl) then real[#real + 1] = pl end
+        ver += 1
+    end))
+    table.insert(State.Connections, Players.PlayerRemoving:Connect(function(pl)
+        local i = table.find(real, pl)
+        if i then table.remove(real, i) end
+        ver += 1
+    end))
+    -- Is the NPC feature allowed for this kind ("aim" | "esp" | "trigger" | "hud")?
+    AX.NpcOn = function(kind)
+        local N = State.Features.Npc
+        if not N.Include then return false end
+        if kind == "aim" then return N.Aim elseif kind == "esp" then return N.Esp elseif kind == "trigger" then return N.Trigger end
+        return N.Hud
+    end
+    -- Array of targetable "players". Shared/cached: callers must only read it.
+    AX.All = function(kind)
+        local t = os.clock()
+        if t - lastSync > 3 then
+            lastSync = t
+            local g = Players:GetPlayers()
+            if #g ~= #real then real = g ver += 1 end
+        end
+        local nd = #AX.Dummies
+        local nn = (#AX.Npcs > 0 and AX.NpcOn(kind)) and #AX.Npcs or 0
+        if nd + nn == 0 then return real end
+        local key = kind or "x"
+        local c = mc[key]
+        if not c then c = {v = -1, f = false, a = {}} mc[key] = c end
+        if c.v ~= ver or c.f ~= (nn > 0) then
+            c.v, c.f = ver, (nn > 0)
+            local a = {}
+            for i = 1, #real do a[#a + 1] = real[i] end
+            for i = 1, nd do a[#a + 1] = AX.Dummies[i] end
+            if nn > 0 then for i = 1, #AX.Npcs do a[#a + 1] = AX.Npcs[i] end end
+            c.a = a
+        end
+        return c.a
+    end
+    -- Player (or dummy/NPC object) that owns a character model, or nil. NPC use depends on the kind flag.
+    AX.PlayerOf = function(model, kind)
+        local o = AX.ByModel[model]
+        if o then
+            if AX.IsN[o] and not AX.NpcOn(kind) then return nil end
+            return o
+        end
+        return Players:GetPlayerFromCharacter(model)
+    end
+    -- Velocity of a target's root: real physics velocity for players/NPCs, tracked velocity for anchored dummies.
+    AX.Vel = function(pl, hrp)
+        if AX.IsD[pl] then return pl.Vel or Vector3.zero end
+        return hrp.AssemblyLinearVelocity
+    end
+    -- Write a Drawing property only when it changed (each write crosses into the executor).
+    AX.Put = function(d, k, v)
+        local c = AX.DC[d]
+        if not c then c = {} AX.DC[d] = c end
+        if c[k] ~= v then c[k] = v d[k] = v end
+    end
+    AX.Col = function(idx, fallback)
+        local e = FOV_COLORS[idx]
+        return e and e[2] or fallback
+    end
+end
+
 -- Position of a moving target `t` seconds from now (constant acceleration, plus fall if airborne).
 local function LockLead(pos, vel, acc, airborne, g, t)
     local p = pos + vel * t + acc * (0.5 * t * t)
@@ -87,6 +238,7 @@ end
 -- Your character turning to face the target replicates (everyone sees it); camera/ring/FOV circle are local.
 local LockFriendCache = setmetatable({}, {__mode = "k"}) -- weak keys: players who left don't pile up
 local function LockIsFriend(pl)
+    if State.AimX.IsD[pl] or State.AimX.IsN[pl] then return false end -- practice dummies / NPCs have no friends
     local c = LockFriendCache[pl]
     if c == nil then
         LockFriendCache[pl] = false -- answer arrives async; treated as "not a friend" until then
@@ -397,11 +549,21 @@ local function LockTeamInfo(pl)
     if pl == Players.LocalPlayer then return true, "you", 1 end
     if L.EnemyMarks[pl.UserId] then return false, "marked enemy by you", 1 end
     if L.TeamMarks[pl.UserId] then return true, "marked teammate by you", 1 end
+    -- Practice dummies and NPCs are never part of the team engine: always a (test) enemy.
+    local AX = State.AimX
+    if AX.IsD[pl] then return false, "practice dummy", 1 end
+    if AX.IsN[pl] then return false, "NPC", 1 end
     -- Learned in-game: whoever just damaged you is an enemy (for 60s), whatever the signals say.
     local hurt = L.Hurt[pl.UserId]
     if L.Learn and hurt and hurt > tick() then return false, "hurt you recently", 0.8 end
     LockTeamRefresh()
     local r = LockTeamCache.Res[pl]
+    if r == nil and pl.Parent then
+        -- joined since the last refresh: read them now instead of calling a brand-new teammate "no team info" for up to a second
+        LockTeamCache.At = 0
+        LockTeamRefresh()
+        r = LockTeamCache.Res[pl]
+    end
     if r and r.team ~= nil then return r.team, r.why, r.conf or 0.5 end
     -- Optional squad detection: someone who keeps staying close to you for a long time is probably on your side.
     if L.Squad and (L.Near[pl.UserId] or 0) >= 25 then return true, "squad: stays near you", 0.45 end
@@ -482,7 +644,7 @@ local function LockThreat(pl, myPos)
     if d < 1 then return 1 end
     local dir = to / d
     local facing = math.max(0, hrp.CFrame.LookVector:Dot(dir))
-    local closing = math.clamp(hrp.AssemblyLinearVelocity:Dot(dir) / 20, 0, 1)
+    local closing = math.clamp(State.AimX.Vel(pl, hrp):Dot(dir) / 20, 0, 1)
     return math.clamp(facing * 0.7 + closing * 0.3, 0, 1)
 end
 
@@ -496,9 +658,11 @@ local function LockPick(L, cam)
     local center = LockCenter(cam)
     local _, myHrp = GetChar()
     local myPos = myHrp and myHrp.Position or cam.CFrame.Position
-    local pool = (L.Pinned and L.Pinned.Parent) and {L.Pinned} or Players:GetPlayers()
+    local AX = State.AimX
+    local pool = (L.Pinned and L.Pinned.Parent) and {L.Pinned} or AX.All("aim")
     local best, bestPart, bestScore
     local nowT, hurtPick = tick(), L.AutoPickHurt
+    local coverBudget = 16 -- extra "is it behind cover" raycasts allowed per scan (keeps big servers cheap)
     for _, pl in ipairs(pool) do
         if L.Pinned == pl or LockAllowed(L, pl) then
             local tChar = pl.Character
@@ -528,10 +692,13 @@ local function LockPick(L, cam)
                                 -- lower = better: near the crosshair, close, low health, and dangerous to me
                                 score = L.WCenter * (sd / math.max(L.Fov, 1)) + L.WDist * (dist / 300)
                                     + L.WHealth * (tHum.Health / math.max(tHum.MaxHealth, 1)) - L.WThreat * LockThreat(pl, myPos)
-                                if (not L.Wall) and L.CoverPenalty > 0 and not LockVisible(cam, part, tChar) then score = score + L.CoverPenalty end -- behind cover = worse target
+                                if (not L.Wall) and L.CoverPenalty > 0 and coverBudget > 0 then
+                                    coverBudget -= 1
+                                    if not LockVisible(cam, part, tChar) then score = score + L.CoverPenalty end -- behind cover = worse target
+                                end
                                 if L.WEasy > 0 then
                                     local r = tChar:FindFirstChild("HumanoidRootPart")
-                                    if r then score = score + L.WEasy * math.clamp(r.AssemblyLinearVelocity.Magnitude / 40, 0, 1) end
+                                    if r then score = score + L.WEasy * math.clamp(AX.Vel(pl, r).Magnitude / 40, 0, 1) end
                                 end
                                 if L.HeadBias ~= 0 and part.Name == "Head" then score = score - L.HeadBias * 0.2 end
                                 if pl == L.Target then score = score - L.SwitchBias end -- hysteresis: don't flip-flop between two close targets
@@ -620,6 +787,26 @@ local function ToggleLockOn()
     local ring = mk("Circle", {Radius = 22, Thickness = 2, NumSides = 40, Filled = false, Color = RED, Transparency = 1, Visible = false})
     local dot = mk("Circle", {Radius = 3, Thickness = 1, NumSides = 16, Filled = true, Color = RED, Transparency = 1, Visible = false})
     local label = mk("Text", {Size = 14, Center = true, Outline = true, Color = Color3.fromRGB(255, 255, 255), Transparency = 1, Visible = false})
+    local AX = State.AimX
+    local put = AX.Put -- cached Drawing writes: nothing is written unless the value changed
+    -- Optional "lock grabbed a target" sound (client-only Sound in SoundService).
+    local lockSnd, lockSndAt = nil, 0
+    local SND = {Ping = "rbxasset://sounds/electronicpingshort.wav", Click = "rbxasset://sounds/switch.wav", Snap = "rbxasset://sounds/snap.mp3"}
+    local function playLockSound()
+        local t = tick()
+        if t - lockSndAt < 0.25 then return end
+        lockSndAt = t
+        pcall(function()
+            if not (lockSnd and lockSnd.Parent) then
+                lockSnd = Instance.new("Sound")
+                lockSnd.Name = "JudoLockSound"
+                lockSnd.Parent = game:GetService("SoundService")
+            end
+            lockSnd.SoundId = SND[L.LockSoundKind] or SND.Ping
+            lockSnd.Volume = math.clamp(L.LockSoundVol, 0, 1)
+            lockSnd:Play()
+        end)
+    end
 
     -- AutoRotate is remembered at the moment we START facing (not at toggle time), so a value left over from
     -- another feature (Tornado spin sets it false) can never be "restored" back as the permanent setting.
@@ -633,13 +820,15 @@ local function ToggleLockOn()
         end
     end
     local function hideAll()
-        if ring then ring.Visible = false end
-        if dot then dot.Visible = false end
-        if label then label.Visible = false end
+        if ring then put(ring, "Visible", false) end
+        if dot then put(dot, "Visible", false) end
+        if label then put(label, "Visible", false) end
+        L.LastAimPos = nil -- no target: the next target must not inherit a stale position (fake velocity)
     end
     L.Cleanup = function()
         for _, d in ipairs(drawings) do pcall(function() d:Remove() end) end
         drawings = {}
+        if lockSnd then pcall(function() lockSnd:Destroy() end) lockSnd = nil end
         releaseFacing()
     end
     Notify(L.Pinned and ("Aim lock ON - pinned on " .. L.Pinned.DisplayName) or "Aim lock ON - auto targeting (your team is ignored)")
@@ -660,15 +849,31 @@ local function ToggleLockOn()
         if L.Hold and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then active = false end
         if L.ZoomOnly and cam.FieldOfView > L.ZoomFov then active = false end
         if fovCircle then
-            fovCircle.Radius = L.Fov
-            fovCircle.Position = LockCenter(cam)
-            fovCircle.Visible = active and (L.Mode == "Crosshair" or L.Mode == "Smart") and not L.Pinned and not L.Scan360 and not State.Features.FovDraw.On
+            local showFov = active and (L.Mode == "Crosshair" or L.Mode == "Smart") and not L.Pinned and not L.Scan360 and not State.Features.FovDraw.On
+            if showFov then
+                put(fovCircle, "Radius", L.Fov)
+                put(fovCircle, "Position", LockCenter(cam))
+            end
+            put(fovCircle, "Visible", showFov)
         end
         if not active then
             L.Target, L.AimPart = nil, nil
             hideAll() releaseFacing()
             if L.Info and tick() - lastEval > 0.3 then lastEval = tick() L.Info.Text = "idle (waiting for " .. (L.ZoomOnly and "zoom" or "hold RMB") .. ")" end
             return
+        end
+        -- Your own character is dead / respawning: nothing to aim from, and the death camera is not ours to move.
+        if not hum or hum.Health <= 0 then
+            L.Target, L.AimPart = nil, nil
+            hideAll() releaseFacing()
+            return
+        end
+        -- Spectate and the hub's freecam own the camera: don't fight them (aiming data / ring still update).
+        local camFree = not L.SpectateOn and not (State.Features.Freecam and State.Features.Freecam.Enabled)
+        -- The pinned player left the server: drop the pin instead of keeping a dead reference around.
+        if L.Pinned and not L.Pinned.Parent then
+            L.Pinned = nil
+            Notify("Pinned player left - auto targeting")
         end
 
         -- Re-evaluate the target 10x a second (raycasts aren't free).
@@ -712,25 +917,29 @@ local function ToggleLockOn()
                 if pl ~= old then
                     L.AcquiredAt = now
                     if old and not pl then L.NextAcquire = now + L.ReacquireDelay end
+                    if pl and L.LockSound then playLockSound() end
                 end
                 L.Target, L.AimPart = pl, pt
             end
             if L.Info then
-                L.Info.Text = L.Target and ("target: " .. L.Target.DisplayName .. (L.Pinned and " (pinned)" or "")) or "no enemy in view"
+                local txt = L.Target and ("target: " .. L.Target.DisplayName .. (L.Pinned and " (pinned)" or "")) or "no enemy in view"
+                if L.Info.Text ~= txt then L.Info.Text = txt end
             end
         end
 
         local target, part = L.Target, L.AimPart
         if not (target and part and part.Parent) then
+            if target then L.ForceEval = true end -- the part vanished (respawn / destroyed): re-pick next frame, not in 0.1s
             L.Target, L.AimPart = nil, nil
             hideAll() releaseFacing()
             return
         end
         local tChar = target.Character
         local tHum = tChar and tChar:FindFirstChildOfClass("Humanoid")
-        if not (tHum and tHum.Health > 0) then
+        if not (tHum and tHum.Health > 0 and part:IsDescendantOf(tChar)) then
             L.Target, L.AimPart = nil, nil
             L.NextAcquire = tick() + L.ReacquireDelay
+            L.ForceEval = (tHum ~= nil and tHum.Health > 0) -- a respawned character with the old part: re-pick at once
             hideAll() releaseFacing() return
         end
 
@@ -766,7 +975,8 @@ local function ToggleLockOn()
         local camPos = cam.CFrame.Position
         local vel = L.Vel
         local acc = L.Accel and L.Acc or Vector3.zero
-        local airborne = tHum.FloorMaterial == Enum.Material.Air
+        local airborne
+        if AX.IsD[target] then airborne = target.Air == true else airborne = tHum.FloorMaterial == Enum.Material.Air end
         local maxT = L.MaxPredict
         -- Lead = fixed delay (your setting + half ping) + projectile flight time, solved by 3 refinements
         -- because the flight time itself depends on where the target will be.
@@ -794,7 +1004,7 @@ local function ToggleLockOn()
             aim = aim + rel.RightVector * (math.sin(frameNow * 2.3) * k) + rel.UpVector * (math.sin(frameNow * 3.1 + 1.7) * k)
         end
         local aimV = aim - camPos
-        if L.Cam and aimV.Magnitude > 0.05 and aimV.X == aimV.X and aimV.Y == aimV.Y and aimV.Z == aimV.Z and math.abs(aimV.Unit.Y) < 0.9995 then -- (skips NaN and straight up/down, where lookAt is degenerate)
+        if L.Cam and camFree and aimV.Magnitude > 0.05 and aimV.X == aimV.X and aimV.Y == aimV.Y and aimV.Z == aimV.Z and math.abs(aimV.Unit.Y) < 0.9995 then -- (skips NaN and straight up/down, where lookAt is degenerate)
             local want = CFrame.lookAt(camPos, aim)
             local s = L.Smooth
             if (P and P.Smooth) then s = P.Smooth end
@@ -827,14 +1037,31 @@ local function ToggleLockOn()
         local sp, onScreen = cam:WorldToViewportPoint(aim)
         local pos = Vector2.new(sp.X, sp.Y)
         local show = onScreen and sp.Z > 0
-        if ring then ring.Position = pos ring.Visible = show end
-        if dot then dot.Position = pos dot.Visible = show end
-        if label then
+        local rcol = AX.Col(L.RingColorIdx, RED)
+        if ring then
+            local rs = L.RingOn and show
+            if rs then
+                put(ring, "Radius", math.clamp(L.RingSize, 8, 60))
+                put(ring, "Thickness", math.clamp(L.RingThick, 1, 5))
+                put(ring, "Color", rcol)
+                ring.Position = pos -- (moves every frame: written directly)
+            end
+            put(ring, "Visible", rs)
+        end
+        if dot then
+            local ds = L.DotOn and show
+            if ds then put(dot, "Color", rcol) dot.Position = pos end
+            put(dot, "Visible", ds)
+        end
+        if label and not L.LabelOn then
+            put(label, "Visible", false)
+        elseif label then
             if frameNow - (L.LabelAt or 0) >= 0.1 or L.LabelFor ~= target then -- text only changes 10x/s: no string built every frame
                 L.LabelAt, L.LabelFor = frameNow, target
                 L.LabelTxt = ("%s  %d studs  HP %d"):format(target.DisplayName, hrp and math.floor((hrp.Position - part.Position).Magnitude) or 0, math.floor(tHum.Health))
             end
-            label.Text = L.LabelTxt
+            put(label, "Size", math.clamp(L.LabelSize, 10, 20))
+            put(label, "Text", show and L.LabelTxt or ("<< " .. L.LabelTxt))
             if show then
                 label.Position = pos + Vector2.new(0, 28)
             else
@@ -844,9 +1071,8 @@ local function ToggleLockOn()
                 if dir.Magnitude < 0.01 then dir = Vector2.new(0, 1) end
                 local vp = cam.ViewportSize
                 label.Position = LockCenter(cam) + dir.Unit * (math.min(vp.X, vp.Y) * 0.4)
-                label.Text = "<< " .. label.Text
             end
-            label.Visible = true
+            put(label, "Visible", true)
         end
     end
 
@@ -917,48 +1143,59 @@ local function ToggleLockEsp()
     local function cleanup() for pl in pairs(labels) do kill(pl) end end
     L.EspCleanup = cleanup
     local GREEN, RED = Color3.fromRGB(80, 255, 120), Color3.fromRGB(255, 70, 70)
+    local AX = State.AimX
+    local lastKey, txtAt = {}, {} -- per player: what the text was built from / when its text was last rebuilt
+    local function frame()
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local me, camPos, tnow = Players.LocalPlayer, cam.CFrame.Position, tick()
+        for _, pl in ipairs(AX.All("esp")) do
+            if pl ~= me then
+                local ch = pl.Character
+                local head = ch and ch:FindFirstChild("Head")
+                local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                if head and hum and hum.Health > 0 then
+                    local sp, on = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 2, 0))
+                    local d = labels[pl]
+                    if not d then
+                        d = Drawing.new("Text")
+                        d.Size = 13 d.Center = true d.Outline = true d.Transparency = 1 d.Visible = false
+                        labels[pl] = d
+                    end
+                    if on and sp.Z > 0 then
+                        -- text is rebuilt at most 4x a second (and only if something in it changed): no string work every frame
+                        if tnow - (txtAt[pl] or 0) >= 0.25 then
+                            txtAt[pl] = tnow
+                            local team, why, conf = LockTeamInfo(pl)
+                            local warn = (not team) and LockThreat(pl, camPos) > 0.85 and (head.Position - camPos).Magnitude < 250
+                            local locked = (L.Target == pl)
+                            local low = (conf ~= nil and conf < 0.4)
+                            local k = lastKey[pl]
+                            if not k then k = {} lastKey[pl] = k end
+                            if k.team ~= team or k.why ~= why or k.low ~= low or k.locked ~= locked or k.warn ~= warn or k.dn ~= pl.DisplayName then
+                                k.team, k.why, k.low, k.locked, k.warn, k.dn = team, why, low, locked, warn, pl.DisplayName
+                                local tag = AX.IsN[pl] and "NPC" or (team and "TEAM" or "ENEMY")
+                                d.Text = ("%s [%s%s - %s]%s%s"):format(pl.DisplayName, tag, low and "?" or "", why or "?", locked and "  <<< LOCKED" or "", warn and "  ! FACING YOU" or "")
+                                local colNow = AX.IsN[pl] and AX.Col(State.Features.Esp.NpcColor, RED) or (team and GREEN or RED)
+                                if lastCol[pl] ~= colNow then lastCol[pl] = colNow d.Color = colNow end
+                            end
+                        end
+                        d.Position = Vector2.new(sp.X, sp.Y)
+                        d.Visible = true
+                    else
+                        d.Visible = false
+                    end
+                else
+                    kill(pl) lastKey[pl] = nil txtAt[pl] = nil
+                end
+            end
+        end
+        for pl in pairs(labels) do if not pl.Parent then kill(pl) lastKey[pl] = nil txtAt[pl] = nil end end
+    end
     task.spawn(function()
         while State.Active and L.EspOn and L.EspGen == gen do
             RunService.RenderStepped:Wait()
-            local cam = workspace.CurrentCamera
-            if cam then
-              -- pcall: one bad frame (player leaving mid-loop, Drawing hiccup) must not kill the tags or skip cleanup
-              pcall(function()
-                for _, pl in ipairs(Players:GetPlayers()) do
-                    if pl ~= Players.LocalPlayer then
-                        local ch = pl.Character
-                        local head = ch and ch:FindFirstChild("Head")
-                        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-                        if head and hum and hum.Health > 0 then
-                            local sp, on = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 2, 0))
-                            local d = labels[pl]
-                            if not d then
-                                d = Drawing.new("Text")
-                                d.Size = 13 d.Center = true d.Outline = true d.Transparency = 1
-                                labels[pl] = d
-                            end
-                            if on and sp.Z > 0 then
-                                local team, why, conf = LockTeamInfo(pl)
-                                local colNow = team and GREEN or RED
-                                if lastCol[pl] ~= colNow then lastCol[pl] = colNow d.Color = colNow end
-                                local warnTxt = ""
-                                if not team and LockThreat(pl, cam.CFrame.Position) > 0.85 and (head.Position - cam.CFrame.Position).Magnitude < 250 then warnTxt = "  ! FACING YOU" end
-                                local guess = (conf and conf < 0.4) and "?" or "" -- low confidence: shown as a guess
-                                local txtNow = ("%s [%s%s - %s]%s%s"):format(pl.DisplayName, team and "TEAM" or "ENEMY", guess, why or "?", (L.Target == pl) and "  <<< LOCKED" or "", warnTxt)
-                                if lastTxt[pl] ~= txtNow then lastTxt[pl] = txtNow d.Text = txtNow end
-                                d.Position = Vector2.new(sp.X, sp.Y)
-                                d.Visible = true
-                            else
-                                d.Visible = false
-                            end
-                        else
-                            kill(pl)
-                        end
-                    end
-                end
-                for pl in pairs(labels) do if not pl.Parent then kill(pl) end end
-              end)
-            end
+            pcall(frame) -- one bad frame (player leaving mid-loop, Drawing hiccup) must not kill the tags or skip cleanup
         end
         cleanup()
     end)
@@ -1092,11 +1329,6 @@ end
 -- ===== VISUALS: ESP, FOV CIRCLE, TRIGGER BOT =====
 -- ESP and the FOV circle are drawn on YOUR screen only (Drawing library). The trigger bot clicks for you
 -- when your crosshair is on an enemy - for your own game / friends only.
-local FOV_COLORS = {
-    {"White", Color3.fromRGB(255, 255, 255)}, {"Red", Color3.fromRGB(255, 70, 70)}, {"Green", Color3.fromRGB(80, 255, 120)},
-    {"Blue", Color3.fromRGB(80, 160, 255)}, {"Purple", Color3.fromRGB(190, 120, 255)}, {"Yellow", Color3.fromRGB(255, 220, 60)},
-}
-
 local function StopVisEsp()
     local E = State.Features.Esp
     E.On = false
@@ -1121,6 +1353,8 @@ local function ToggleVisEsp()
     local chamsUsed = 0
     local errs = 0
     local order, orderAt = {}, 0
+    local AX = State.AimX
+    local cTeam, cEnemy, cLock, cNpc = GREEN, RED, YELLOW, YELLOW -- re-read from the colour settings every frame
 
     local function mk(kind, props)
         if not Drawing then return nil end
@@ -1164,7 +1398,7 @@ local function ToggleVisEsp()
     end
     local function seg(s, i, a, b, col, tr)
         local k = BK[i]
-        put(s, k, "From", a) put(s, k, "To", b) put(s, k, "Color", col) put(s, k, "Transparency", tr) put(s, k, "Visible", true)
+        put(s, k, "From", a) put(s, k, "To", b) put(s, k, "Color", col) put(s, k, "Transparency", tr) put(s, k, "Thickness", E.Thickness) put(s, k, "Visible", true)
     end
     local function setCham(pl, ch, col, vis)
         local h = chams[pl]
@@ -1175,7 +1409,7 @@ local function ToggleVisEsp()
                 local x = Instance.new("Highlight")
                 x.Name = "JudoCham"
                 x.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                x.FillTransparency = 0.65
+                x.FillTransparency = math.clamp(E.ChamFill, 0, 1)
                 x.OutlineTransparency = 0
                 x.Adornee = ch
                 x.Parent = holder or ch
@@ -1185,6 +1419,8 @@ local function ToggleVisEsp()
             chams[pl] = h
         end
         if h then
+            local ft = math.clamp(E.ChamFill, 0, 1)
+            if h.FillTransparency ~= ft then h.FillTransparency = ft end
             if h.FillColor ~= col then h.FillColor = col h.OutlineColor = col end
             if not h.Enabled then h.Enabled = true end
         end
@@ -1215,6 +1451,7 @@ local function ToggleVisEsp()
         local s = slots[pl]
         local dist = root and (root.Position - camCF.Position).Magnitude or math.huge
         local team, why, conf = LockTeamInfo(pl)
+        local isNpc = AX.IsN[pl] == true
         if not (hum and root and hum.Health > 0) or dist > E.MaxDist or (E.EnemiesOnly and team) then
             if s and s.mode then hideSlot(s) s.mode = nil end
             setCham(pl, ch, RED, false)
@@ -1222,7 +1459,7 @@ local function ToggleVisEsp()
         end
         s = s or getSlot(pl)
         local locked = (lockTarget == pl)
-        local teamCol = locked and YELLOW or (team and GREEN or RED)
+        local teamCol = locked and cLock or (isNpc and cNpc or (team and cTeam or cEnemy))
         -- Chams are counted every frame (players are visited nearest-first, so the cap keeps the closest ones).
         if E.Chams and chamsUsed < E.ChamsMax then
             chamsUsed += 1
@@ -1241,7 +1478,7 @@ local function ToggleVisEsp()
         local col = teamCol
         if not locked then
             if E.ColorMode == "Health" then col = RED:Lerp(GREEN, frac)
-            elseif E.ColorMode == "Distance" then col = RED:Lerp(BLUE, math.clamp(dist / math.max(E.MaxDist, 1), 0, 1)) end
+            elseif E.ColorMode == "Distance" then col = cEnemy:Lerp(BLUE, math.clamp(dist / math.max(E.MaxDist, 1), 0, 1)) end
         end
         local tr = E.FadeFar and math.clamp(1 - 0.55 * dist / math.max(E.MaxDist, 1), 0.4, 1) or 1
 
@@ -1317,6 +1554,7 @@ local function ToggleVisEsp()
             if E.Dist then txt = txt .. "  [" .. math.floor(dist) .. "]" end
             if E.HpText then txt = txt .. "  " .. math.floor(hum.Health) .. "hp" end
             if conf and conf < 0.4 and why ~= "no team info" then txt = txt .. " ?" end -- weak team guess
+            put(s, "name", "Size", math.clamp(E.TextSize, 10, 20))
             put(s, "name", "Text", txt)
             put(s, "name", "Color", teamCol) -- name colour always shows team side
             put(s, "name", "Position", Vector2.new(cx, minY - 16))
@@ -1345,6 +1583,7 @@ local function ToggleVisEsp()
         end
         if E.Tracers then
             put(s, "tracer", "From", Vector2.new(vp.X / 2, vp.Y)) put(s, "tracer", "To", Vector2.new(cx, maxY))
+            put(s, "tracer", "Thickness", E.Thickness)
             put(s, "tracer", "Color", boxCol) put(s, "tracer", "Transparency", tr) put(s, "tracer", "Visible", true)
         else
             put(s, "tracer", "Visible", false)
@@ -1360,7 +1599,9 @@ local function ToggleVisEsp()
                 local lockTarget = State.Features.LockOn.Target
                 chamsUsed = 0
                 local me = Players.LocalPlayer
-                local okL, list = pcall(Players.GetPlayers, Players)
+                cTeam, cEnemy = AX.Col(E.TeamColor, GREEN), AX.Col(E.EnemyColor, RED)
+                cLock, cNpc = AX.Col(E.LockedColor, YELLOW), AX.Col(E.NpcColor, YELLOW)
+                local okL, list = pcall(AX.All, "esp")
                 if okL then
                     -- nearest-first visiting order, rebuilt twice a second (not every frame) so the chams cap favours close players
                     local tnow = tick()
@@ -1488,83 +1729,107 @@ local function ToggleTrigger()
         local team, why, conf = LockTeamInfo(pl)
         if team then return false end
         if (conf or 0) < T.MinConf and why ~= "no team info" then return false end -- unsure: don't risk a teammate
+        if why == "no team info" then
+            -- a player who only just joined / respawned has no readable signals yet: don't shoot until they have had a few seconds to load
+            local j = LockTeamCache.Join[pl]
+            if j and j > 0 and tick() - j < 4 then return false end
+        end
         return true
     end
+    local AX = State.AimX
+    local filt, filtChar = {}, nil
+    local seenAt, seenPl, wait = nil, nil, 0
+    local lastShot, shots, pauseUntil, holdStart = 0, 0, 0, 0
+    local tickSnd
+    local function tickSound()
+        pcall(function()
+            if not (tickSnd and tickSnd.Parent) then
+                tickSnd = Instance.new("Sound")
+                tickSnd.Name = "JudoTriggerTick"
+                tickSnd.SoundId = "rbxasset://sounds/switch.wav"
+                tickSnd.Volume = 0.25
+                tickSnd.Parent = game:GetService("SoundService")
+            end
+            tickSnd:Play()
+        end)
+    end
+    local function reset() seenAt, seenPl = nil, nil shots = 0 release() end
+    local function frame()
+        -- never fire while the hub window is open (the click would hit your own menu) or while typing
+        if State.Visible or UserInputService:GetFocusedTextBox() then reset() return end
+        if T.NeedRMB and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then reset() return end
+        local cam = workspace.CurrentCamera
+        local char = Players.LocalPlayer.Character
+        if not (cam and char) then reset() return end
+        local myHum = char:FindFirstChildOfClass("Humanoid")
+        if not (myHum and myHum.Health > 0) then reset() return end -- dead: never click
+        if filtChar ~= char then filtChar = char filt[1] = char params.FilterDescendantsInstances = filt end -- (no new table every frame)
+        local pos
+        if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+            local vp = cam.ViewportSize
+            pos = Vector2.new(vp.X / 2, vp.Y / 2)
+        else
+            pos = UserInputService:GetMouseLocation()
+        end
+        local ray = cam:ViewportPointToRay(pos.X, pos.Y)
+        local res = workspace:Raycast(ray.Origin, ray.Direction * T.MaxDist, params)
+        local good, hitPl = false, nil
+        if res and res.Instance then
+            -- walk up through nested Models (armour, rigs) until one is a player character / practice dummy / NPC
+            local model = res.Instance:FindFirstAncestorOfClass("Model")
+            local pl = model and AX.PlayerOf(model, "trigger")
+            while model and not pl do
+                model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model") or nil
+                pl = model and AX.PlayerOf(model, "trigger")
+            end
+            if pl and pl ~= Players.LocalPlayer then
+                local hum = pl.Character and pl.Character:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 and isEnemy(pl) and ((not T.HeadOnly) or res.Instance.Name == "Head") then
+                    good, hitPl = true, pl
+                end
+            end
+        end
+        if not good then
+            seenAt, seenPl = nil, nil
+            release()
+            return
+        end
+        local now = tick()
+        if seenPl ~= hitPl or not seenAt then
+            -- new target under the crosshair: restart the reaction timer with a fresh random jitter
+            seenAt, seenPl = now, hitPl
+            wait = (T.Delay + math.random() * T.Jitter) / 1000
+            shots = 0
+            release() -- a held button must not carry over onto a different target
+        end
+        if now - seenAt < wait or now < pauseUntil then
+            if T.Holding and now < pauseUntil then release() end
+            return
+        end
+        if T.Hold and mouse1press then
+            if not T.Holding then T.Holding = true holdStart = now pcall(mouse1press) if T.Sound then tickSound() end end
+            if T.HoldBurst > 0 and now - holdStart >= T.HoldBurst / 1000 then
+                release()
+                pauseUntil = now + T.BurstPause / 1000 -- burst over: rest before the next one
+            end
+        elseif now - lastShot >= 1 / math.max(T.Rate, 1) then
+            lastShot = now
+            click()
+            if T.Sound then tickSound() end
+            shots += 1
+            if T.Burst > 0 and shots >= T.Burst then
+                shots = 0
+                pauseUntil = now + T.BurstPause / 1000
+            end
+        end
+    end
     task.spawn(function()
-        local seenAt, seenPl, wait = nil, nil, 0
-        local lastShot, shots, pauseUntil, holdStart = 0, 0, 0, 0
         while State.Active and T.On and T.Gen == gen do
             RunService.Heartbeat:Wait()
-            pcall(function()
-                local function reset() seenAt, seenPl = nil, nil shots = 0 release() end
-                -- never fire while the hub window is open (the click would hit your own menu) or while typing
-                if State.Visible or UserInputService:GetFocusedTextBox() then reset() return end
-                if T.NeedRMB and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then reset() return end
-                local cam = workspace.CurrentCamera
-                local char = Players.LocalPlayer.Character
-                if not (cam and char) then return end
-                local myHum = char:FindFirstChildOfClass("Humanoid")
-                if not (myHum and myHum.Health > 0) then reset() return end -- dead: never click
-                params.FilterDescendantsInstances = {char}
-                local pos
-                if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
-                    local vp = cam.ViewportSize
-                    pos = Vector2.new(vp.X / 2, vp.Y / 2)
-                else
-                    pos = UserInputService:GetMouseLocation()
-                end
-                local ray = cam:ViewportPointToRay(pos.X, pos.Y)
-                local res = workspace:Raycast(ray.Origin, ray.Direction * T.MaxDist, params)
-                local good, hitPl = false, nil
-                if res and res.Instance then
-                    -- walk up through nested Models (armour, rigs) until one is a player character
-                    local model = res.Instance:FindFirstAncestorOfClass("Model")
-                    local pl = model and Players:GetPlayerFromCharacter(model)
-                    while model and not pl do
-                        model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model") or nil
-                        pl = model and Players:GetPlayerFromCharacter(model)
-                    end
-                    if pl and pl ~= Players.LocalPlayer then
-                        local hum = pl.Character and pl.Character:FindFirstChildOfClass("Humanoid")
-                        if hum and hum.Health > 0 and isEnemy(pl) and ((not T.HeadOnly) or res.Instance.Name == "Head") then
-                            good, hitPl = true, pl
-                        end
-                    end
-                end
-                if not good then
-                    seenAt, seenPl = nil, nil
-                    release()
-                    return
-                end
-                local now = tick()
-                if seenPl ~= hitPl or not seenAt then
-                    -- new target under the crosshair: restart the reaction timer with a fresh random jitter
-                    seenAt, seenPl = now, hitPl
-                    wait = (T.Delay + math.random() * T.Jitter) / 1000
-                    shots = 0
-                end
-                if now - seenAt < wait or now < pauseUntil then
-                    if T.Holding and now < pauseUntil then release() end
-                    return
-                end
-                if T.Hold and mouse1press then
-                    if not T.Holding then T.Holding = true holdStart = now pcall(mouse1press) end
-                    if T.HoldBurst > 0 and now - holdStart >= T.HoldBurst / 1000 then
-                        release()
-                        pauseUntil = now + T.BurstPause / 1000 -- burst over: rest before the next one
-                    end
-                elseif now - lastShot >= 1 / math.max(T.Rate, 1) then
-                    lastShot = now
-                    click()
-                    shots += 1
-                    if T.Burst > 0 and shots >= T.Burst then
-                        shots = 0
-                        pauseUntil = now + T.BurstPause / 1000
-                    end
-                end
-            end)
+            pcall(frame)
         end
         release()
+        if tickSnd then pcall(function() tickSnd:Destroy() end) end
     end)
     return true
 end
@@ -1633,7 +1898,7 @@ do
                     end
                     local now = tick()
                     local list = {}
-                    for _, pl in ipairs(Players:GetPlayers()) do
+                    for _, pl in ipairs(State.AimX.All("hud")) do
                         if pl ~= me then
                             local hum, root = liveParts(pl)
                             if hum and isEnemy(pl) then
@@ -1709,11 +1974,8 @@ do
         end
         L.MarkCleanup = markClean
         Notify("Markers ON (client-only: only you see them)")
-        task.spawn(function()
-            local scanAt = 0
-            while State.Active and L.MarkersOn and mkGen == gen do
-                RunService.RenderStepped:Wait()
-                pcall(function()
+        local scanAt = 0
+        local function markFrame()
                     local cam = workspace.CurrentCamera
                     if not cam then return end
                     local now = tick()
@@ -1723,9 +1985,11 @@ do
                         scanAt = now
                         local camPos = cam.CFrame.Position
                         local casts = 0
-                        for _, pl in ipairs(Players:GetPlayers()) do
+                        local present = {}
+                        for _, pl in ipairs(State.AimX.All("hud")) do
                             if pl ~= Players.LocalPlayer then
                                 local uid = pl.UserId
+                                present[uid] = true
                                 local hum, root, ch = liveParts(pl)
                                 if hum then
                                     if isEnemy(pl) then
@@ -1757,6 +2021,8 @@ do
                                 end
                             end
                         end
+                        for uid in pairs(track) do if not present[uid] then track[uid] = nil end end -- left the server: forget them
+                        for uid in pairs(lastHurt) do if not present[uid] then lastHurt[uid] = nil end end
                     end
                     for key, m in pairs(marks) do
                         local age = now - m.t
@@ -1778,7 +2044,7 @@ do
                                     local secs = math.floor(age)
                                     if m.shown ~= secs then m.shown = secs d.Text = ("x %s %ds"):format(m.label, secs) end
                                     d.Color = m.col
-                                    d.Transparency = math.clamp(1 - age / life, 0.15, 1)
+                                    d.Transparency = math.floor(math.clamp(1 - age / life, 0.15, 1) * 20) / 20
                                     d.Position = Vector2.new(sp.X, sp.Y)
                                     d.Visible = true
                                 else
@@ -1787,7 +2053,11 @@ do
                             end
                         end
                     end
-                end)
+        end
+        task.spawn(function()
+            while State.Active and L.MarkersOn and mkGen == gen do
+                RunService.RenderStepped:Wait()
+                pcall(markFrame)
             end
             pcall(markClean)
         end)
@@ -1822,7 +2092,7 @@ do
                         -- nothing locked: watch the nearest living enemy
                         local _, myHrp = GetChar()
                         local bestD
-                        for _, pl in ipairs(Players:GetPlayers()) do
+                        for _, pl in ipairs(State.AimX.All("hud")) do
                             if pl ~= Players.LocalPlayer and myHrp then
                                 local h, r = liveParts(pl)
                                 if h and isEnemy(pl) then
@@ -1855,8 +2125,568 @@ do
     end
 end
 
+-- ===== NPC TARGETS (generic: any Humanoid model that is not a player and not you) =====
+-- Switch on State.Features.Npc.Include. NPCs become extra "players" for aim lock / ESP / trigger / HUD (each with its own
+-- sub-switch), always counted as enemies, labelled "[NPC] name" and coloured with Esp.NpcColor. Nothing is sent anywhere.
+do
+    local AX, N = State.AimX, State.Features.Npc
+    local pend, scanned, lastFilter, seq = {}, false, nil, 0
+    local function accept(model)
+        if AX.NpcOf[model] or AX.ByModel[model] then return false end
+        if not model:IsDescendantOf(workspace) then return false end
+        local lpc = Players.LocalPlayer.Character
+        if lpc and (model == lpc or model:IsDescendantOf(lpc)) then return false end
+        if Players:GetPlayerFromCharacter(model) then return false end
+        if model:FindFirstAncestorOfClass("Model") and AX.NpcOf[model:FindFirstAncestorOfClass("Model")] then return false end
+        local nm = model.Name
+        if nm:sub(1, 4) == "Judo" then return false end -- this hub's own clones / dummies
+        local inv = State.Features.Invis
+        if inv and (model == inv.Ghost or model == inv.Real) then return false end
+        local f = N.Filter
+        if type(f) == "string" and f ~= "" and not nm:lower():find(f:lower(), 1, true) then return false end
+        return model:FindFirstChild("HumanoidRootPart") ~= nil
+    end
+    local function remove(n)
+        local i = table.find(AX.Npcs, n)
+        if i then table.remove(AX.Npcs, i) end
+        local m = n.Character
+        if m then AX.NpcOf[m] = nil AX.ByModel[m] = nil end
+        n.Parent, n.Character = nil, nil
+        AX.Bump()
+        N.Count = #AX.Npcs
+    end
+    local function consider(hum)
+        local model = hum.Parent
+        if not (model and model:IsA("Model")) then return true end -- not a rig: forget it
+        if #AX.Npcs >= 40 then return true end
+        if not accept(model) then return AX.NpcOf[model] ~= nil or AX.ByModel[model] ~= nil or not model:IsDescendantOf(workspace) end
+        seq += 1
+        local n = {Name = model.Name, DisplayName = "[NPC] " .. model.Name, UserId = -1000 - seq, Character = model, Parent = true, Vel = Vector3.zero}
+        AX.IsN[n] = true
+        AX.NpcOf[model] = n
+        AX.ByModel[model] = n
+        AX.Npcs[#AX.Npcs + 1] = n
+        AX.Bump()
+        N.Count = #AX.Npcs
+        return true
+    end
+    AX.ClearNpcs = function()
+        for i = #AX.Npcs, 1, -1 do remove(AX.Npcs[i]) end
+        pend, scanned = {}, false
+    end
+    table.insert(State.Connections, workspace.DescendantAdded:Connect(function(d)
+        if N.Include and d.ClassName == "Humanoid" then pend[d] = tick() end
+    end))
+    local function sweep()
+        if not N.Include then
+            if #AX.Npcs > 0 or scanned then AX.ClearNpcs() end
+            return
+        end
+        local filt = type(N.Filter) == "string" and N.Filter:lower() or ""
+        if filt ~= lastFilter then lastFilter = filt scanned = false end
+        if not scanned then
+            scanned = true
+            local all = workspace:GetDescendants() -- one full scan when switched on; later changes arrive through DescendantAdded
+            for i = 1, #all do
+                local d = all[i]
+                if d.ClassName == "Humanoid" then pend[d] = tick() end
+                if i % 4000 == 0 then task.wait() end
+            end
+        end
+        local now = tick()
+        for hum, t0 in pairs(pend) do
+            local done = hum.Parent == nil or consider(hum)
+            -- a rig that is still being built (no root yet) is retried for 10 s
+            if done or now - t0 > 10 then pend[hum] = nil end
+        end
+        -- drop NPCs that were removed, became players, or no longer match the filter
+        for i = #AX.Npcs, 1, -1 do
+            local n = AX.Npcs[i]
+            local m = n.Character
+            local keep = m and m.Parent and m:IsDescendantOf(workspace) and m:FindFirstChildOfClass("Humanoid") and m:FindFirstChild("HumanoidRootPart")
+                and not Players:GetPlayerFromCharacter(m)
+            if keep and filt ~= "" and not m.Name:lower():find(filt, 1, true) then keep = false end
+            if not keep then remove(n) end
+        end
+    end
+    task.spawn(function()
+        while State.Active do
+            task.wait(1)
+            if State.Active then pcall(sweep) end
+        end
+    end)
+end
+
+-- ===== OFFLINE PRACTICE DUMMIES (client-only; only you see them) =====
+-- Toggle: State.Features.Dummy.Toggle()   Stop: .Stop()   Kill the nearest one (test death handling): .Kill()
+-- Rigs live in their own workspace folder "JudoPracticeDummies" that is created locally, so the server and other players never see
+-- it. They are anchored rigs moved by this script, labelled "PRACTICE DUMMY - only you see this", always test ENEMIES (never part of
+-- the team engine), and are removed by Stop / Panic / unload / another player joining (when AloneOnly). Optionally they throw
+-- harmless client-only orbs at you so Dodge can be tested.
+do
+    local AX, D = State.AimX, State.Features.Dummy
+    local FOLDER = "JudoPracticeDummies"
+    local folder
+    local orbs = {}
+    local rayP = RaycastParams.new()
+    rayP.FilterType = Enum.RaycastFilterType.Exclude
+    rayP.RespectCanCollide = true
+    local rayList = {}
+    local COLS = {Color3.fromRGB(235, 120, 90), Color3.fromRGB(110, 170, 235), Color3.fromRGB(150, 220, 130), Color3.fromRGB(230, 200, 100), Color3.fromRGB(190, 140, 230), Color3.fromRGB(240, 150, 200)}
+    local MIXED = {"Wander", "Strafe", "Stand", "Wander", "Strafe", "Stand"}
+
+    local function groundY(x, z, aroundY)
+        rayList[1] = folder
+        rayList[2] = Players.LocalPlayer.Character
+        rayP.FilterDescendantsInstances = rayList
+        local r = workspace:Raycast(Vector3.new(x, aroundY + 25, z), Vector3.new(0, -90, 0), rayP)
+        return r and r.Position.Y or nil
+    end
+    local function mkPart(model, name, size, off, col)
+        local p = Instance.new("Part")
+        p.Name, p.Size, p.Anchored, p.CanCollide, p.CanTouch = name, size, true, false, false
+        p.Material = Enum.Material.SmoothPlastic
+        p.Color = col
+        p.CFrame = CFrame.new(off)
+        p.Parent = model
+        return p
+    end
+    local function buildRig(d, cf)
+        local col = COLS[(d.Index - 1) % #COLS + 1]
+        local model = Instance.new("Model")
+        model.Name = "JudoDummy" .. d.Index
+        local root = mkPart(model, "HumanoidRootPart", Vector3.new(2, 2, 1), Vector3.zero, col)
+        root.Transparency = 1
+        mkPart(model, "UpperTorso", Vector3.new(2, 2.2, 1), Vector3.new(0, 1.1, 0), col)
+        local head = mkPart(model, "Head", Vector3.new(1.6, 1, 1), Vector3.new(0, 2.7, 0), Color3.fromRGB(240, 220, 190))
+        mkPart(model, "LeftArm", Vector3.new(0.8, 2.2, 0.8), Vector3.new(-1.4, 1.1, 0), col)
+        mkPart(model, "RightArm", Vector3.new(0.8, 2.2, 0.8), Vector3.new(1.4, 1.1, 0), col)
+        mkPart(model, "LeftLeg", Vector3.new(0.9, 3, 0.9), Vector3.new(-0.5, -1.5, 0), col)
+        mkPart(model, "RightLeg", Vector3.new(0.9, 3, 0.9), Vector3.new(0.5, -1.5, 0), col)
+        local hum = Instance.new("Humanoid")
+        hum.MaxHealth = 100
+        hum.Health = math.random(60, 100)
+        hum.WalkSpeed = 0
+        hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        pcall(function() hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff end)
+        hum.Parent = model
+        local bb = Instance.new("BillboardGui")
+        bb.Name = "JudoDummyTag"
+        bb.Size = UDim2.fromOffset(220, 22)
+        bb.StudsOffset = Vector3.new(0, 1.6, 0)
+        bb.AlwaysOnTop = true
+        bb.MaxDistance = 400
+        local tl = Instance.new("TextLabel")
+        tl.Size = UDim2.fromScale(1, 1)
+        tl.BackgroundTransparency = 1
+        tl.Text = "PRACTICE DUMMY - only you see this"
+        tl.TextColor3 = Color3.fromRGB(255, 255, 255)
+        tl.TextStrokeTransparency = 0
+        tl.TextSize = 12
+        tl.Font = Enum.Font.GothamBold
+        tl.Parent = bb
+        bb.Parent = head
+        if D.Tools and d.Index % 2 == 0 then
+            local tool = Instance.new("Tool")
+            tool.Name = "Practice Blaster"
+            tool.RequiresHandle = false
+            tool.CanBeDropped = false
+            tool.Parent = model
+        end
+        model.PrimaryPart = root
+        model:PivotTo(cf)
+        model.Parent = folder
+        d.Character, d.Root, d.Hum = model, root, hum
+        AX.ByModel[model] = d
+        return model
+    end
+    local function freeRig(d)
+        local m = d.Character
+        if m then
+            AX.ByModel[m] = nil
+            pcall(function() m:Destroy() end)
+        end
+        d.Character, d.Root, d.Hum = nil, nil, nil
+        d.Vel, d.Air = Vector3.zero, false
+    end
+    local function spawnRig(d, center)
+        local ang = math.random() * math.pi * 2
+        local r = math.max(15, D.Radius * (0.4 + 0.6 * math.random()))
+        local x, z = center.X + math.cos(ang) * r, center.Z + math.sin(ang) * r
+        local gy = groundY(x, z, center.Y)
+        local y = (gy or (center.Y - 3)) + 3
+        d.Pos, d.Y, d.GY, d.GAt = Vector3.new(x, y, z), y, gy, 0
+        d.Face = Vector3.new(center.X - x, 0, center.Z - z)
+        d.Mode = (D.Behave == "Mixed" or D.Behave == nil) and MIXED[(d.Index - 1) % #MIXED + 1] or D.Behave
+        d.Way, d.Wait, d.Dir, d.FlipAt = nil, math.random() * 1.5, (math.random() < 0.5) and 1 or -1, 0
+        d.Dist = math.clamp(D.Radius * (0.35 + 0.4 * math.random()), 15, D.Radius)
+        d.SpeedMul = 0.7 + 0.5 * math.random()
+        d.HopAt, d.HopT = tick() + 2 + math.random() * 3, nil
+        d.ShootAt = tick() + 1 + math.random() * (D.ShotEvery or 3)
+        d.DieAt = D.Respawn and (tick() + math.max(8, D.RespawnSecs) * (0.6 + 0.8 * math.random())) or math.huge
+        d.DeadUntil, d.RespawnAt, d.LastHop = nil, nil, nil
+        d.Vel, d.Air = Vector3.zero, false
+        buildRig(d, CFrame.lookAt(d.Pos, d.Pos + (d.Face.Magnitude > 0.1 and d.Face or Vector3.new(0, 0, -1))))
+    end
+
+    local function killRig(d, now)
+        local m, h = d.Character, d.Hum
+        if not (m and h) then return end
+        pcall(function() h.Health = 0 end)
+        for _, p in ipairs(m:GetChildren()) do if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then p.Transparency = 0.6 end end
+        d.DeadUntil = now + 1.5
+        d.Vel = Vector3.zero
+    end
+
+    local function removeDummy(d)
+        freeRig(d)
+        d.Parent = nil
+        AX.IsD[d] = nil
+        local i = table.find(AX.Dummies, d)
+        if i then table.remove(AX.Dummies, i) end
+        AX.Bump()
+    end
+    local function addDummy()
+        local idx = 1
+        local used = {}
+        for _, x in ipairs(AX.Dummies) do used[x.Index] = true end
+        while used[idx] do idx += 1 end
+        local d = {Index = idx, Name = "JudoDummy" .. idx, DisplayName = "Practice Dummy " .. idx .. " (only you)", UserId = -idx, Parent = folder, Vel = Vector3.zero, Air = false}
+        AX.IsD[d] = true
+        AX.Dummies[#AX.Dummies + 1] = d
+        d.RespawnAt = 0 -- spawned on the next step
+        AX.Bump()
+        return d
+    end
+
+    local function fireOrb(d, root, me, now)
+        if #orbs >= 12 then return end
+        local p = Instance.new("Part")
+        p.Name = "JudoDummyOrb"
+        p.Shape = Enum.PartType.Ball
+        p.Size = Vector3.new(1.2, 1.2, 1.2)
+        p.Material = Enum.Material.Neon
+        p.Color = Color3.fromRGB(255, 140, 40)
+        p.Anchored, p.CanCollide, p.CanTouch = true, false, false
+        local from = root.Position + Vector3.new(0, 1.5, 0)
+        local aimAt = me + Vector3.new((math.random() - 0.5) * 6, (math.random() - 0.5) * 2, (math.random() - 0.5) * 6)
+        local dir = aimAt - from
+        if dir.Magnitude < 1 then return end
+        p.CFrame = CFrame.new(from)
+        p.Parent = folder
+        orbs[#orbs + 1] = {p = p, v = dir.Unit * math.clamp(D.ShotSpeed, 20, 150), t = now}
+    end
+
+    local function step(dt, now)
+        local lp = Players.LocalPlayer
+        local myHrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        local me = myHrp and myHrp.Position
+        local R = math.clamp(D.Radius, 15, 120)
+        for _, d in ipairs(AX.Dummies) do
+            local m = d.Character
+            if not m then
+                -- (re)spawn once the respawn timer is up and we know where you are
+                if me and d.RespawnAt and now >= d.RespawnAt then spawnRig(d, me) end
+            elseif not (m.Parent and d.Root and d.Root.Parent) then
+                freeRig(d) d.RespawnAt = now + 1 -- something destroyed the rig: build a fresh one
+            elseif d.DeadUntil then
+                if now >= d.DeadUntil then freeRig(d) d.DeadUntil = nil d.RespawnAt = now + 2 end
+            elseif now >= d.DieAt then
+                killRig(d, now)
+            elseif me then
+                local pos = d.Pos
+                local flatToMe = Vector3.new(me.X - pos.X, 0, me.Z - pos.Z)
+                local distMe = flatToMe.Magnitude
+                local speed = D.Speed * d.SpeedMul
+                local mode = d.Mode
+                if D.Behave ~= "Mixed" and D.Behave ~= nil then mode = D.Behave end
+                local vel = Vector3.zero
+                local standing = true
+                if mode == "Wander" then
+                    if d.Wait > 0 then
+                        d.Wait -= dt
+                    else
+                        if not d.Way or (Vector3.new(d.Way.X - pos.X, 0, d.Way.Z - pos.Z)).Magnitude < 2 then
+                            if d.Way then d.Way = nil d.Wait = 0.5 + math.random() * 1.5
+                            else
+                                local a = math.random() * math.pi * 2
+                                local r = 12 + math.random() * (R - 12)
+                                d.Way = Vector3.new(me.X + math.cos(a) * r, 0, me.Z + math.sin(a) * r)
+                            end
+                        end
+                        if d.Way then
+                            local to = Vector3.new(d.Way.X - pos.X, 0, d.Way.Z - pos.Z)
+                            if to.Magnitude > 0.1 then vel = to.Unit * speed standing = false end
+                        end
+                    end
+                elseif mode == "Strafe" then
+                    if now >= d.FlipAt then d.Dir = -d.Dir d.FlipAt = now + 0.5 + math.random() * 1.1 end
+                    if distMe > 0.1 then
+                        local radial = flatToMe.Unit
+                        local tang = Vector3.new(-radial.Z, 0, radial.X) * d.Dir
+                        local push = math.clamp((distMe - d.Dist) * 0.8, -speed, speed)
+                        vel = tang * speed + radial * push
+                        standing = false
+                    end
+                end
+                if vel.Magnitude > speed + 4 then vel = vel.Unit * (speed + 4) end
+                -- keep to the leash around you
+                if distMe > R + 15 and distMe > 0.1 then vel = flatToMe.Unit * speed d.Way = nil standing = false end
+                local nx, nz = pos.X + vel.X * dt, pos.Z + vel.Z * dt
+                -- ground (re-read 5x a second): never walk off a ledge into the void
+                if now - d.GAt > 0.2 then
+                    d.GAt = now
+                    local gy = groundY(nx, nz, d.Y)
+                    if gy and gy + 3 < d.Y - 14 or (not gy and (vel.X ~= 0 or vel.Z ~= 0)) then
+                        nx, nz = pos.X, pos.Z -- would fall: stay and pick another waypoint
+                        d.Way, d.Wait = nil, 0.3
+                        vel = Vector3.zero
+                    elseif gy then
+                        d.GY = gy
+                    end
+                end
+                -- hopping (airborne test) except for the pure "Stand" setting
+                local hop = 0
+                if D.Behave ~= "Stand" then
+                    if d.HopT then
+                        local k = (now - d.HopT) / 0.7
+                        if k >= 1 then d.HopT = nil d.HopAt = now + 2.5 + math.random() * 3 else hop = 4 * math.sin(math.pi * k) end
+                    elseif now >= d.HopAt then
+                        d.HopT = now
+                    end
+                end
+                d.Air = hop > 0.05
+                local wantY = (d.GY or (me.Y - 3)) + 3
+                d.Y = d.Y + (wantY - d.Y) * math.min(1, dt * 12)
+                local newPos = Vector3.new(nx, d.Y + hop, nz)
+                local sdt = math.max(dt, 1 / 240)
+                d.Vel = (newPos - Vector3.new(pos.X, d.Pos.Y + (d.LastHop or 0), pos.Z)) / sdt
+                d.LastHop = hop
+                d.Pos = Vector3.new(nx, d.Y, nz)
+                -- facing: toward you when standing / strafing (so "facing you" checks can be tested), else the way it walks
+                local face = d.Face
+                if D.FaceMe and (standing or mode == "Strafe") then
+                    if flatToMe.Magnitude > 0.1 then face = flatToMe end
+                elseif vel.Magnitude > 0.5 then
+                    face = Vector3.new(vel.X, 0, vel.Z)
+                end
+                d.Face = face
+                if face.Magnitude < 0.01 then face = Vector3.new(0, 0, -1) end
+                m:PivotTo(CFrame.lookAt(newPos, newPos + Vector3.new(face.X, 0, face.Z)))
+                -- orbs
+                if D.Shoot and now >= d.ShootAt then
+                    d.ShootAt = now + math.max(1, D.ShotEvery) * (0.7 + 0.6 * math.random())
+                    if distMe <= 90 then fireOrb(d, d.Root, me, now) end
+                end
+            end
+        end
+        -- move / expire orbs
+        for i = #orbs, 1, -1 do
+            local o = orbs[i]
+            local p = o.p
+            if not p.Parent or now - o.t > 2.5 or (me and (p.Position - me).Magnitude < 1.5) then
+                pcall(function() p:Destroy() end)
+                table.remove(orbs, i)
+            else
+                p.CFrame = CFrame.new(p.Position + o.v * dt)
+            end
+        end
+    end
+
+    D.Stop = function()
+        local was = D.On
+        D.On = false
+        D.Gen += 1
+        for i = #AX.Dummies, 1, -1 do removeDummy(AX.Dummies[i]) end
+        AX.Dummies = {}
+        for _, o in ipairs(orbs) do pcall(function() o.p:Destroy() end) end
+        orbs = {}
+        if folder then pcall(function() folder:Destroy() end) folder = nil end
+        AX.DummyFolder = nil
+        D.Status = "off"
+        AX.Bump()
+        return was
+    end
+    D.Kill = function()
+        local me = Players.LocalPlayer.Character and Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local best, bd
+        for _, d in ipairs(AX.Dummies) do
+            if d.Character and not d.DeadUntil then
+                local dd = me and (d.Root.Position - me.Position).Magnitude or 0
+                if not bd or dd < bd then best, bd = d, dd end
+            end
+        end
+        if best then best.DieAt = 0 return true end
+        return false
+    end
+    D.Toggle = function()
+        if D.On then D.Stop() Notify("Practice dummies off") return false end
+        if D.AloneOnly and #Players:GetPlayers() > 1 then
+            Notify("Practice dummies only run when you are alone in the server (turn off 'Only when alone' to allow it)")
+            return false
+        end
+        for _, c in ipairs(workspace:GetChildren()) do -- leftovers from an older hub load
+            if c.Name == FOLDER then pcall(function() c:Destroy() end) end
+        end
+        folder = Instance.new("Folder")
+        folder.Name = FOLDER
+        folder.Parent = workspace
+        AX.DummyFolder = folder
+        D.On = true
+        D.Gen += 1
+        local gen = D.Gen
+        D.Status = "starting"
+        Notify("Practice dummies ON - client-only, only you see them")
+        task.spawn(function()
+            local last, syncAt, aloneAt = tick(), 0, 0
+            while State.Active and D.On and D.Gen == gen do
+                RunService.Heartbeat:Wait()
+                local now = tick()
+                local dt = math.min(now - last, 0.1)
+                last = now
+                local ok, err = pcall(function()
+                    if now - syncAt >= 0.5 then
+                        syncAt = now
+                        local want = math.clamp(math.floor(D.Count), 1, 6)
+                        while #AX.Dummies < want do addDummy() end
+                        while #AX.Dummies > want do removeDummy(AX.Dummies[#AX.Dummies]) end
+                        D.Status = #AX.Dummies .. " dummies (only you see them)"
+                    end
+                    if D.AloneOnly and now - aloneAt >= 1 then
+                        aloneAt = now
+                        if #Players:GetPlayers() > 1 then
+                            D.Stop()
+                            Notify("Practice dummies removed: another player joined")
+                            return
+                        end
+                    end
+                    if D.On and D.Gen == gen then step(dt, now) end
+                end)
+                if not ok then warn("[Judo Hub] practice dummy hiccup: " .. tostring(err)) task.wait(0.5) end
+            end
+            if D.Gen == gen then D.Stop() end -- hub unloading: never leave rigs behind
+        end)
+        return true
+    end
+end
+
+-- ===== CROSSHAIR OVERLAY (client-only Drawing; Style / size / gap / thickness / colour / alpha / outline) =====
+do
+    local X, AX = State.Features.Crosshair, State.AimX
+    X.Stop = function()
+        X.On = false
+        X.Gen += 1
+        if X.Cleanup then pcall(X.Cleanup) X.Cleanup = nil end
+    end
+    X.Toggle = function()
+        if X.On then X.Stop() return false end
+        if not Drawing then Notify("This executor has no Drawing library") return false end
+        X.On = true
+        X.Gen += 1
+        local gen = X.Gen
+        local all = {}
+        local function mk(kind, props)
+            local ok, d = pcall(function()
+                local o = Drawing.new(kind)
+                for k, v in pairs(props) do o[k] = v end
+                return o
+            end)
+            if ok then all[#all + 1] = d return d end
+            return nil
+        end
+        local BLACK = Color3.fromRGB(0, 0, 0)
+        -- outlines first so the coloured shapes draw on top of them
+        local outL, arms = {}, {}
+        for i = 1, 4 do outL[i] = mk("Line", {Thickness = 3, Color = BLACK, Transparency = 1, Visible = false}) end
+        local circOut = mk("Circle", {NumSides = 48, Filled = false, Thickness = 3, Color = BLACK, Transparency = 1, Visible = false})
+        local dotOut = mk("Circle", {NumSides = 16, Filled = true, Color = BLACK, Transparency = 1, Visible = false})
+        for i = 1, 4 do arms[i] = mk("Line", {Thickness = 1, Transparency = 1, Visible = false}) end
+        local circ = mk("Circle", {NumSides = 48, Filled = false, Thickness = 1, Transparency = 1, Visible = false})
+        local dot = mk("Circle", {NumSides = 16, Filled = true, Transparency = 1, Visible = false})
+        X.Cleanup = function()
+            for _, d in ipairs(all) do pcall(function() d:Remove() end) end
+            all = {}
+        end
+        local put = AX.Put
+        local CROSS = {Vector2.new(0, -1), Vector2.new(0, 1), Vector2.new(-1, 0), Vector2.new(1, 0)}
+        local s2 = 0.70710678
+        local DIAG = {Vector2.new(-s2, -s2), Vector2.new(s2, -s2), Vector2.new(-s2, s2), Vector2.new(s2, s2)}
+        local function frame()
+            local cam = workspace.CurrentCamera
+            if not cam then return end
+            local vp = cam.ViewportSize
+            local c = Vector2.new(vp.X / 2, vp.Y / 2)
+            local style = X.Style
+            local size = math.clamp(X.Size, 2, 40)
+            local gap = math.clamp(X.Gap, 0, 20)
+            local th = math.clamp(X.Thickness, 1, 4)
+            local alpha = math.clamp(X.Alpha / 100, 0.1, 1)
+            local LK = State.Features.LockOn
+            local col = AX.Col(X.ColorIdx, Color3.fromRGB(80, 255, 120))
+            if X.TargetColor and LK.On and LK.Target then col = AX.Col(2, col) end
+            local lines = (style == "Cross" or style == "X")
+            local dirs = (style == "X") and DIAG or CROSS
+            for i = 1, 4 do
+                local a, o = arms[i], outL[i]
+                if a then
+                    if lines then
+                        local dir = dirs[i]
+                        put(a, "From", c + dir * gap) put(a, "To", c + dir * (gap + size))
+                        put(a, "Color", col) put(a, "Thickness", th) put(a, "Transparency", alpha)
+                    end
+                    put(a, "Visible", lines)
+                end
+                if o then
+                    local ov = lines and X.Outline
+                    if ov then
+                        local dir = dirs[i]
+                        put(o, "From", c + dir * (gap - 1)) put(o, "To", c + dir * (gap + size + 1))
+                        put(o, "Thickness", th + 2) put(o, "Transparency", alpha)
+                    end
+                    put(o, "Visible", ov)
+                end
+            end
+            local showCirc = (style == "Circle")
+            if circ then
+                if showCirc then
+                    put(circ, "Position", c) put(circ, "Radius", size) put(circ, "Color", col) put(circ, "Thickness", th) put(circ, "Transparency", alpha)
+                end
+                put(circ, "Visible", showCirc)
+            end
+            if circOut then
+                local ov = showCirc and X.Outline
+                if ov then put(circOut, "Position", c) put(circOut, "Radius", size + 1) put(circOut, "Thickness", th + 2) put(circOut, "Transparency", alpha) end
+                put(circOut, "Visible", ov)
+            end
+            local showDot = (style == "Dot") or X.CenterDot
+            local dr = (style == "Dot") and math.max(1.5, size / 4) or 1.5
+            if dot then
+                if showDot then put(dot, "Position", c) put(dot, "Radius", dr) put(dot, "Color", col) put(dot, "Transparency", alpha) end
+                put(dot, "Visible", showDot)
+            end
+            if dotOut then
+                local ov = showDot and X.Outline
+                if ov then put(dotOut, "Position", c) put(dotOut, "Radius", dr + 1) put(dotOut, "Transparency", alpha) end
+                put(dotOut, "Visible", ov)
+            end
+        end
+        task.spawn(function()
+            while State.Active and X.On and X.Gen == gen do
+                pcall(frame)
+                task.wait(0.1) -- the crosshair only moves when the window is resized or the colour changes: 10 checks a second is plenty
+            end
+            for _, d in ipairs(all) do pcall(function() d:Remove() end) end
+            all = {}
+        end)
+        return true
+    end
+end
+
 local function StopVisuals()
     pcall(State.Features.LockOn.StopExtras)
+    pcall(State.Features.Dummy.Stop)
+    pcall(State.Features.Crosshair.Stop)
+    pcall(State.AimX.ClearNpcs)
     StopVisEsp()
     StopFovDraw()
     StopTrigger()

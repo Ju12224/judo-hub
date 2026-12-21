@@ -424,7 +424,7 @@ end
 State.QueueRehub = QueueRehub
 -- Remember every game you run the hub in (by universe id) so the autoexec loader also brings it back in the other
 -- places / servers of that same game (lobby -> match, reserved servers, ...).
-task.defer(function()
+task.delay(4, function() -- deferred: not needed during startup
     if not (writefile and readfile) then return end
     pcall(function()
         local id = tostring(game.GameId)
@@ -436,7 +436,7 @@ task.defer(function()
         end
     end)
 end)
-task.defer(function()
+task.delay(2.5, function() -- deferred: JSON-encodes the whole store, keep it off the load path
     if State.Features.Persist.On then
         local ok, why = QueueRehub()
         if not ok then warn('[Judo Hub] keep-after-teleport: ' .. tostring(why)) end
@@ -1174,6 +1174,7 @@ function Features:ToggleJumpPower(val)
         if not wasEnabled then
             State.Features.JumpPower.Original = hum.JumpPower
             State.Features.JumpPower.OriginalHeight = hum.JumpHeight
+            State.Features.JumpPower.OriginalUse = hum.UseJumpPower
         end
         if hum.UseJumpPower then
             hum.JumpPower = State.Features.JumpPower.Value
@@ -1181,8 +1182,10 @@ function Features:ToggleJumpPower(val)
             hum.JumpHeight = (State.Features.JumpPower.Value^2) / (2 * workspace.Gravity)
         end
     elseif wasEnabled then
-        hum.JumpPower = State.Features.JumpPower.Original
-        hum.JumpHeight = State.Features.JumpPower.OriginalHeight
+        -- Writing JumpPower/JumpHeight silently flips UseJumpPower, so restore ONLY the original mode's value, then the flag.
+        local JP = State.Features.JumpPower
+        if JP.OriginalUse == false then hum.JumpHeight = JP.OriginalHeight else hum.JumpPower = JP.Original end
+        if JP.OriginalUse ~= nil then hum.UseJumpPower = JP.OriginalUse end
     end
     SyncToggle("JumpPower", val)
 end
@@ -1204,6 +1207,8 @@ function Features:ToggleFling(val)
                 RunService.Heartbeat:Wait()
                 local _, hrp, hum = GetChar()
                 if hrp and hum and hum.Health > 0 and not hum.Sit and running() then
+                  -- pcall: one bad frame (body destroyed mid-step) must not kill the loop for the rest of the session
+                  pcall(function()
                     -- Spike your velocity right after physics (others' collisions with you use this huge value),
                     -- then put it back before your own next physics step so YOU don't get launched.
                     local v = hrp.AssemblyLinearVelocity
@@ -1216,6 +1221,7 @@ function Features:ToggleFling(val)
                     RunService.Stepped:Wait()
                     hrp.AssemblyLinearVelocity = v + Vector3.new(0, nudge, 0)
                     nudge = -nudge -- tiny up/down wobble keeps your position updates flowing to the server
+                  end)
                 end
             end
             -- loop ended (toggled off / unloaded): make sure you are not left spinning
@@ -1267,15 +1273,26 @@ local function FlingPlayer(p, abort)
     Notify("Flinging " .. p.DisplayName)
     -- pcall: if anything errors mid-fling, still run the restore code below (otherwise Busy stays
     -- stuck on "Already flinging" and fly/noclip never come back).
+    local result = {peak = 0, moved = 0, secs = 0, flung = false}
     local ok, err = pcall(function()
         local start = tick()
-        -- Stop early if they leave, die, respawn, you die, or the script is unloaded / the caller aborts.
+        local startPos = tHrp.Position
+        local flungAt
+        -- Stop early if they leave, die, respawn, you die, get whitelisted, or the script is unloaded / the caller aborts.
         while tick() - start < 3 and State.Active and p.Parent and tHrp.Parent and tHum.Health > 0 and hrp.Parent
-            and not (abort and abort()) do
+            and not State.WLHas(p) and not (abort and abort()) do
             RunService.Heartbeat:Wait()
             local jitter = Vector3.new(math.random(-1, 1), 0, math.random(-1, 1)) * 0.1
             hrp.CFrame = tHrp.CFrame * CFrame.new(jitter)
+            -- measure what really happened to THEM (their replicated position/speed as your client sees it)
+            local sp = tHrp.AssemblyLinearVelocity.Magnitude
+            if sp == sp and sp > result.peak then result.peak = sp end
+            result.moved = (tHrp.Position - startPos).Magnitude
+            if not flungAt and (result.peak > 300 or result.moved > 60) then flungAt = tick() end
+            if flungAt and tick() - flungAt > 0.5 then break end -- they are gone: stop riding them into orbit
         end
+        result.secs = tick() - start
+        result.flung = result.peak > 300 or result.moved > 60
     end)
     if not ok then warn("[Judo Hub] fling error: " .. tostring(err)) end
     pcall(function() if not wasEnabled then Features:ToggleFling(false) end end)
@@ -1290,6 +1307,8 @@ local function FlingPlayer(p, abort)
     if wasNoclip and State.Active then pcall(function() Features:ToggleNoclip(true) end) end
     if wasFlying and State.Active then pcall(function() Features:ToggleFly(true) end) end
     State.Features.Fling.Busy = false
+    State.Features.Fling.LastResult = result
+    return result
 end
 
 -- ===== TROLL PACK: fling-all, juggle, giant/tiny size, limb scatter =====
@@ -1352,8 +1371,13 @@ local function ToggleJuggle(p)
     local saved = T.Saved
     Notify("Juggling " .. p.DisplayName)
     task.spawn(function()
+        local wlCheck = 0
         while State.Active and T.Juggling == p and T.JuggleGen == myGen and p.Parent do
             RunService.Heartbeat:Wait()
+            if tick() - wlCheck > 1 then -- they were added to the friend whitelist mid-juggle: let them go
+                wlCheck = tick()
+                if State.WLHas(p) then Notify(p.DisplayName .. " is whitelisted - juggle released") break end
+            end
             local _, h = GetChar()
             local tHrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
             if h and tHrp then h.CFrame = tHrp.CFrame end
@@ -1630,7 +1654,16 @@ local function TogglePossess()
         -- always give your body back (off, Stop-All, or unload)
         local _, h2, hm = GetChar()
         if hm and not State.Features.Fly.Enabled then pcall(function() hm.PlatformStand = false end) end
-        if h2 then h2.AssemblyAngularVelocity = Vector3.zero h2.AssemblyLinearVelocity = Vector3.zero end
+        if h2 then
+            h2.AssemblyAngularVelocity = Vector3.zero h2.AssemblyLinearVelocity = Vector3.zero
+            -- the flailing left you tilted: stand upright again (keeps position) and let the humanoid land normally
+            pcall(function()
+                local lk = h2.CFrame.LookVector
+                local flat = Vector3.new(lk.X, 0, lk.Z)
+                if flat.Magnitude > 0.01 then h2.CFrame = CFrame.lookAt(h2.Position, h2.Position + flat) end
+                if hm and not State.Features.Fly.Enabled then hm:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end)
+        end
         if R.PossessGen == gen then R.PossessOn = false end
     end)
     return true
@@ -1644,6 +1677,12 @@ local function IsGrabbable(p, myChar)
     if not p:IsA("BasePart") or p.Anchored then return false end
     if myChar and p:IsDescendantOf(myChar) then return false end
     if p.Size.Magnitude > 60 then return false end -- don't try to grab the whole map
+    -- A part WELDED to something anchored (a building piece) reports Anchored=false, but writing its CFrame would
+    -- shove the whole anchored assembly around locally. Also skip very heavy assemblies (real map props / trains).
+    local okA, root = pcall(function() return p.AssemblyRootPart end)
+    if okA and root and root.Anchored then return false end
+    local okM, mass = pcall(function() return p.AssemblyMass end)
+    if okM and type(mass) == "number" and mass > 4000 then return false end
     local m = p:FindFirstAncestorOfClass("Model")
     while m do
         if m:FindFirstChildOfClass("Humanoid") then return false end -- it's somebody's body
@@ -1818,7 +1857,11 @@ local function ToggleTelekinesis()
                         if #grabbed >= T.Max then break end
                         -- Replicated-only: skip anything we don't own (friends' cars, players, locked parts)
                         -- so telekinesis never wastes effort on client-side-only illusions.
-                        if not held[p] and IsGrabbable(p, char) and (not T.OwnedOnly or IsNetOwned(p)) then
+                        -- only the ROOT part of a welded group is grabbed (its CFrame moves the whole group; several parts of
+                        -- one assembly each being dragged to a different spot would just fight each other)
+                        local isRoot = true
+                        pcall(function() local r = p.AssemblyRootPart isRoot = (r == nil or r == p) end)
+                        if isRoot and not held[p] and IsGrabbable(p, char) and (not T.OwnedOnly or IsNetOwned(p)) then
                             held[p] = true
                             grabbed[#grabbed + 1] = p
                             origins[p] = p.CFrame
@@ -1950,11 +1993,20 @@ end
 local function FindNearestVehicle(hrp, range)
     local best, bestD = nil, range
     local me = Players.LocalPlayer.Character
-    for _, d in ipairs(workspace:GetDescendants()) do
-        -- empty, unanchored seats only (an occupied seat belongs to its driver); never your own character's
-        if (d:IsA("VehicleSeat") or d:IsA("Seat")) and not d.Anchored and d.Occupant == nil and not (me and d:IsDescendantOf(me)) then
-            local dist = (d.Position - hrp.Position).Magnitude
-            if dist < bestD then best, bestD = d, dist end
+    -- spatial query instead of walking every descendant of workspace (that stalls big maps for a frame)
+    local op = OverlapParams.new()
+    op.FilterType = Enum.RaycastFilterType.Exclude
+    op.FilterDescendantsInstances = me and {me} or {}
+    local okQ, hits = pcall(function() return workspace:GetPartBoundsInRadius(hrp.Position, range, op) end)
+    if not okQ or type(hits) ~= "table" then return nil end
+    for _, d in ipairs(hits) do
+        -- empty, unanchored, enabled seats only (an occupied seat belongs to its driver); never your own character's
+        if (d:IsA("VehicleSeat") or d:IsA("Seat")) and not d.Anchored and d.Occupant == nil and not d.Disabled then
+            local root = d.AssemblyRootPart
+            if not (root and root.Anchored) then -- a bench welded to the map is not a car
+                local dist = (d.Position - hrp.Position).Magnitude
+                if dist < bestD then best, bestD = d, dist end
+            end
         end
     end
     return best
@@ -1979,6 +2031,12 @@ local function ToggleVehicleSteal()
             RunService.Heartbeat:Wait()
             local _, hrp2 = GetChar()
             local seat2 = V.Seat
+            local root0 = seat2 and seat2.Parent and (seat2.AssemblyRootPart or seat2)
+            -- someone sat down (never fling a rider!), it got anchored/welded to the map: treat it as lost and look for another
+            if seat2 and (seat2.Occupant ~= nil or (root0 and root0.Anchored)) then
+                V.Seat = nil seat2 = nil
+                if lastRoot and lastRoot.Parent then pcall(function() lastRoot.AssemblyLinearVelocity = Vector3.zero lastRoot.AssemblyAngularVelocity = Vector3.zero end) end
+            end
             if hrp2 and seat2 and seat2.Parent and not seat2.Anchored then
                 lostAt = nil
                 local root = seat2.AssemblyRootPart or seat2
@@ -2067,7 +2125,7 @@ local function ToggleVisualCombo()
     task.spawn(function()
         local function alive()
             return State.Active and VC.Running and VC.Gen == gen
-                and hrp.Parent and target.Parent and tHrp.Parent and tHum.Health > 0
+                and hrp.Parent and target.Parent and tHrp.Parent and tHum.Health > 0 and not State.WLHas(target)
         end
         pcall(function()
             -- PHASE A: whirlwind - orbit your body around them, pulsing in and out so you keep clipping them.
@@ -2160,7 +2218,11 @@ local function ReactToSpeaker(player)
         local homeCF = hrp.CFrame -- you are put back here when the show is over
         local wasFly = State.Features.Fly.Enabled if wasFly then Features:ToggleFly(false) end
         local wasNoclip = State.Features.Noclip.Enabled if wasNoclip then Features:ToggleNoclip(false) end
-        local wasFling = State.Features.Fling.Enabled if not wasFling then Features:ToggleFling(true) end
+        -- a whitelisted friend who talks still gets the show (TP, laps, emotes) but WITHOUT the fling spikes
+        local wasFling = State.Features.Fling.Enabled
+        local friendly = State.WLHas(player)
+        if friendly and wasFling then Features:ToggleFling(false) end
+        if not friendly and not wasFling then Features:ToggleFling(true) end
         local function tpos() local c = player.Character and player.Character:FindFirstChild("HumanoidRootPart") return c and c.Position end
         local function run_for(sec, fn)
             local t0 = tick()
@@ -2211,7 +2273,13 @@ local function ReactToSpeaker(player)
         end) -- end pcall around the moves
 
         -- restore (each step pcall'd so a destroyed instance can't skip the V.Reacting reset below)
-        if not wasFling and State.Active then pcall(function() Features:ToggleFling(false) end) end
+        if State.Active then
+            if friendly then
+                if wasFling then pcall(function() Features:ToggleFling(true) end) end
+            elseif not wasFling then
+                pcall(function() Features:ToggleFling(false) end)
+            end
+        end
         task.wait(0.1)
         pcall(function() if hrp.Parent then hrp.AssemblyLinearVelocity = Vector3.zero hrp.AssemblyAngularVelocity = Vector3.zero end end)
         pcall(function() hum.WalkSpeed = wasSpeed end)
@@ -2369,7 +2437,7 @@ do
         Notify("Moonwalk ON - you glide backwards (others see it)")
         task.spawn(function()
             while State.Active and M.On and M.Gen == gen do
-                RunService.Heartbeat:Wait()
+                local dt = RunService.Heartbeat:Wait()
                 local _, hrp, hum = GetChar()
                 if hrp and hum and hum.Health > 0 then
                     if M.Hum ~= hum then moonRestore() M.Hum = hum M.Orig = hum.AutoRotate end
@@ -2379,7 +2447,9 @@ do
                         local back = Vector3.new(-md.X, 0, -md.Z)
                         if back.Magnitude > 0.01 then
                             local pos = hrp.Position
-                            hrp.CFrame = hrp.CFrame:Lerp(CFrame.lookAt(pos, pos + back), math.clamp(tonumber(M.Turn) or 0.35, 0.05, 1))
+                            -- frame-rate independent turn (Turn = fraction per 1/60 s)
+                            local a = 1 - (1 - math.clamp(tonumber(M.Turn) or 0.35, 0.05, 0.99)) ^ (math.clamp(tonumber(dt) or 1 / 60, 0.001, 0.1) * 60)
+                            hrp.CFrame = hrp.CFrame:Lerp(CFrame.lookAt(pos, pos + back), a)
                         end
                     end
                 end
@@ -2478,9 +2548,501 @@ do
         return true
     end
 
-    State.FunStopAll = function()
-        for _, n in ipairs({"Pogo", "Stilts", "Moonwalk", "Copycat"}) do
+    -- ===== ROUND 5 SHOW-OFF ADDITIONS (own body only: everyone sees them) =====
+    State.Features.Hover = {On = false, Gen = 0, Height = 8, Bob = 1.2, LV = nil, Att = nil}
+    State.Features.Satellite = {On = false, Gen = 0, Radius = 10, Speed = 1.2, Height = 3, Target = nil, ReturnHome = true}
+    State.Features.Conga = {On = false, Gen = 0, Gap = 5, Target = nil, Range = 300}
+
+    -- nearest other player, friends included (these three are friendly moves). maxD optional.
+    local function nearestAny(hrp, maxD)
+        local best, bd = nil, maxD or math.huge
+        for _, pl in ipairs(Players:GetPlayers()) do
+            local h = pl ~= LP and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
+            if h then
+                local d = (h.Position - hrp.Position).Magnitude
+                if d < bd then bd, best = d, pl end
+            end
+        end
+        return best
+    end
+    local function validSrc(pl)
+        return typeof(pl) == "Instance" and pl.Parent == Players and pl ~= LP and pl.Character ~= nil
+            and pl.Character:FindFirstChild("HumanoidRootPart") ~= nil
+    end
+
+    -- HOVER: you float above the ground, gently bobbing, and can still walk around (a vertical-only LinearVelocity,
+    -- so sideways walking stays yours). Off = you drop back down (no fall damage in Roblox, no teleport).
+    local function hoverClean()
+        local H = State.Features.Hover
+        if H.LV then pcall(function() H.LV:Destroy() end) end
+        if H.Att then pcall(function() H.Att:Destroy() end) end
+        H.LV, H.Att = nil, nil
+    end
+    function Features:ToggleHover(val)
+        local H = State.Features.Hover
+        if val == nil then val = not H.On end
+        val = val and true or false
+        if val == H.On then return H.On end
+        if val and State.Features.Fly.Enabled then
+            Notify("Turn Fly off first - hover and fly fight over your body")
+            SyncToggle("Hover", false)
+            return false
+        end
+        H.On = val
+        H.Gen += 1
+        SyncToggle("Hover", val)
+        hoverClean()
+        if not val then Notify("Hover off") return false end
+        local gen = H.Gen
+        Notify("Hover ON - you float and bob, walk around freely (others see it)")
+        task.spawn(function()
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            local groundY
+            while State.Active and H.On and H.Gen == gen do
+                RunService.Heartbeat:Wait()
+                local char, hrp, hum = GetChar()
+                if char and hrp and hum and hum.Health > 0 then
+                    if not (H.LV and H.LV.Parent == hrp) then -- first frame, or you respawned: rebuild in the new body
+                        hoverClean()
+                        H.Att = Create("Attachment", {Name = "JudoHoverAtt", Parent = hrp})
+                        H.LV = Create("LinearVelocity", {Name = "JudoHoverLV", Attachment0 = H.Att, VelocityConstraintMode = Enum.VelocityConstraintMode.Line, LineDirection = Vector3.new(0, 1, 0), LineVelocity = 0, RelativeTo = Enum.ActuatorRelativeTo.World, MaxForce = math.huge, Parent = hrp})
+                    end
+                    H.LV.Enabled = not (hum.Sit or State.Features.Fly.Enabled)
+                    rp.FilterDescendantsInstances = {char}
+                    local hit = workspace:Raycast(hrp.Position, Vector3.new(0, -80, 0), rp)
+                    if hit then groundY = hit.Position.Y elseif not groundY then groundY = hrp.Position.Y - 3 end
+                    local want = groundY + 3 + math.clamp(tonumber(H.Height) or 8, 1, 40) + math.sin(tick() * 2) * math.clamp(tonumber(H.Bob) or 1.2, 0, 5)
+                    H.LV.LineVelocity = math.clamp((want - hrp.Position.Y) * 5, -50, 50)
+                end
+            end
+            if H.Gen == gen then hoverClean() end -- ended by unload (a manual off already cleaned up)
+        end)
+        return true
+    end
+
+    -- SATELLITE: you orbit a player (the chosen one, else the nearest) at Radius studs, facing them, with a little
+    -- wave in height. Pure CFrame on your own body, no touching: friendly. Off = you are put back where you started.
+    function Features:ToggleSatellite(val, target)
+        local S = State.Features.Satellite
+        if target ~= nil then S.Target = target end
+        if val == nil then val = not S.On end
+        val = val and true or false
+        if val == S.On then return S.On end
+        if val and State.Features.Fly.Enabled then
+            Notify("Turn Fly off first - satellite and fly fight over your body")
+            SyncToggle("Satellite", false)
+            return false
+        end
+        S.On = val
+        S.Gen += 1
+        SyncToggle("Satellite", val)
+        if not val then Notify("Satellite off") return false end
+        local gen = S.Gen
+        Notify("Satellite ON - you orbit the nearest player (others see it)")
+        task.spawn(function()
+            local home, ang, src, lastPick = nil, 0, nil, 0
+            while State.Active and S.On and S.Gen == gen do
+                local dt = RunService.Heartbeat:Wait()
+                local _, hrp, hum = GetChar()
+                if hrp and hum and hum.Health > 0 and not hum.Sit and not State.Features.Fly.Enabled then
+                    home = home or hrp.CFrame
+                    local tgt = S.Target
+                    if not validSrc(tgt) then
+                        if not validSrc(src) and tick() - lastPick > 0.5 then lastPick = tick() src = nearestAny(hrp) end
+                        tgt = src
+                    end
+                    local tHrp = validSrc(tgt) and tgt.Character:FindFirstChild("HumanoidRootPart")
+                    if tHrp then
+                        ang = ang + math.clamp(tonumber(S.Speed) or 1.2, 0.2, 6) * math.clamp(tonumber(dt) or 1 / 60, 0.001, 0.1)
+                        local r = math.clamp(tonumber(S.Radius) or 10, 6, 40) -- never closer than 6: no touching
+                        local c = tHrp.Position
+                        local pos = c + Vector3.new(math.cos(ang) * r, math.clamp(tonumber(S.Height) or 3, 0, 20) + math.sin(ang * 2) * 1.5, math.sin(ang) * r)
+                        hrp.CFrame = CFrame.lookAt(pos, Vector3.new(c.X, pos.Y, c.Z))
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                        hrp.AssemblyAngularVelocity = Vector3.zero
+                    end
+                end
+            end
+            if not S.On and home and S.ReturnHome then -- (a newer session that already started owns your body: leave it alone)
+                local _, h2 = GetChar()
+                if h2 then h2.AssemblyLinearVelocity = Vector3.zero h2.AssemblyAngularVelocity = Vector3.zero h2.CFrame = home end
+            end
+        end)
+        return true
+    end
+
+    -- CONGA: you walk after a player (the chosen one, else the nearest) like a conga line - you keep Gap studs behind
+    -- them and jump when they jump. Uses the normal Humanoid walking (MoveTo), so the walk animation replicates.
+    function Features:ToggleConga(val, target)
+        local C = State.Features.Conga
+        if target ~= nil then C.Target = target end
+        if val == nil then val = not C.On end
+        val = val and true or false
+        if val == C.On then return C.On end
+        C.On = val
+        C.Gen += 1
+        SyncToggle("Conga", val)
+        if not val then
+            local _, h0, hm0 = GetChar()
+            if h0 and hm0 then pcall(function() hm0:MoveTo(h0.Position) end) end -- stop walking
+            Notify("Conga off")
+            return false
+        end
+        local gen = C.Gen
+        Notify("Conga ON - you follow the nearest player (others see it)")
+        task.spawn(function()
+            local src, lastPick = nil, 0
+            while State.Active and C.On and C.Gen == gen do
+                task.wait(0.1)
+                local _, hrp, hum = GetChar()
+                if hrp and hum and hum.Health > 0 and not hum.Sit and not State.Features.Fly.Enabled then
+                    local tgt = C.Target
+                    if not validSrc(tgt) then
+                        if not validSrc(src) and tick() - lastPick > 0.5 then lastPick = tick() src = nearestAny(hrp, tonumber(C.Range) or 300) end
+                        tgt = src
+                    end
+                    if validSrc(tgt) then
+                        local tHrp = tgt.Character:FindFirstChild("HumanoidRootPart")
+                        local tHum = tgt.Character:FindFirstChildOfClass("Humanoid")
+                        local gap = math.clamp(tonumber(C.Gap) or 5, 2, 30)
+                        local dist = (tHrp.Position - hrp.Position).Magnitude
+                        if dist > gap + 1.5 then
+                            hum:MoveTo(tHrp.Position - tHrp.CFrame.LookVector * gap)
+                        else
+                            hum:MoveTo(hrp.Position) -- close enough: stand still
+                        end
+                        if tHum and dist < gap + 8 and tHum:GetState() == Enum.HumanoidStateType.Jumping then hum.Jump = true end
+                    end
+                end
+            end
+            if not C.On and State.Active then
+                local _, h2, hm2 = GetChar()
+                if h2 and hm2 then pcall(function() hm2:MoveTo(h2.Position) end) end
+            end
+        end)
+        return true
+    end
+
+    -- Switch every show-off move off (also called by Panic and unload). Panic cancels a running multiplayer test too;
+    -- the test itself calls this with keepTest = true.
+    State.FunStopAll = function(keepTest)
+        for _, n in ipairs({"Pogo", "Stilts", "Moonwalk", "Copycat", "Hover", "Satellite", "Conga"}) do
             if State.Features[n] and State.Features[n].On then pcall(Features["Toggle" .. n], Features, false) end
+        end
+        if not keepTest and State.StopMultiTest then pcall(State.StopMultiTest) end
+    end
+end
+
+-- ===== MULTIPLAYER TEST HELPER (for the owner, own game only) =====
+-- State.RunMultiTest({Target = player?, Full = bool?}) -> ok, message. Needs at least one other (non-whitelisted) player.
+-- Picks the nearest one (or opts.Target), then runs a LABELLED sequence on them, measuring what it can on YOUR client
+-- (distance / speed / height / whether you own the grabbed objects) and logging one line per step to the F9 console
+-- and State.LogLines as "[Judo Hub] [MPTEST] <step> PASS|FAIL|SKIP <note>". Own-body moves cannot be verified from
+-- your side (only the friend can see them), so the final lines list what to ASK the friend. Panic / State.StopMultiTest()
+-- aborts at once; everything is switched off and you are put back at your start spot (fly/noclip restored).
+-- Calling RunMultiTest while it runs stops it (so one UI button can toggle). Status text -> MT.StatusLabel (optional TextLabel).
+-- State.MultiTestText() = the report lines joined by newlines.
+do
+    local LP = Players.LocalPlayer
+    local MT = {Running = false, Abort = false, Gen = 0, Report = {}, Summary = "", StatusLabel = nil, Target = nil}
+    State.Features.MultiTest = MT
+    local function setStatus(t)
+        if MT.StatusLabel then pcall(function() MT.StatusLabel.Text = t end) end
+    end
+    State.MultiTestText = function() return table.concat(MT.Report, "\n") end
+    State.StopMultiTest = function()
+        if not MT.Running then return false end
+        MT.Abort = true
+        setStatus("stopping ...")
+        return true
+    end
+    State.RunMultiTest = function(opts)
+        opts = type(opts) == "table" and opts or {}
+        if MT.Running then
+            if not MT.Abort then State.StopMultiTest() Notify("Multi-test: stopping ...") end
+            return false, "already running (stop requested)"
+        end
+        local _, hrp0, hum0 = GetChar()
+        if not (hrp0 and hum0 and hum0.Health > 0) then
+            State.Log("[MPTEST] you have no living character")
+            Notify("Multi-test: you have no living character")
+            return false, "no character"
+        end
+        local target = opts.Target
+        if target ~= nil and (typeof(target) ~= "Instance" or target.Parent ~= Players or target == LP) then target = nil end
+        if target and State.WLHas(target) then State.Log("[MPTEST] chosen target is on the friend whitelist - picking someone else") target = nil end
+        target = target or TrollNearest()
+        if not target then
+            local others = #Players:GetPlayers() - 1
+            local msg = (others <= 0) and "nobody else is in the server - join with a friend or alt, then run it again"
+                or "everyone else is whitelisted or has no character yet - nothing to test on"
+            State.Log("[MPTEST] " .. msg)
+            Notify("Multi-test: " .. msg)
+            setStatus(msg)
+            return false, msg
+        end
+        MT.Running, MT.Abort = true, false
+        MT.Gen += 1
+        MT.Target = target
+        MT.Report = {}
+        local gen = MT.Gen
+        local full = opts.Full == true
+        task.spawn(function()
+            local pass, fail, skip = 0, 0, 0
+            local function alive() return State.Active and MT.Running and not MT.Abort and MT.Gen == gen end
+            local function me() local _, h, hm = GetChar() return h, hm end
+            local function tparts()
+                local c = target.Character
+                return c and c:FindFirstChild("HumanoidRootPart"), c and c:FindFirstChildOfClass("Humanoid")
+            end
+            local function pause(sec)
+                local t0 = tick()
+                while alive() and tick() - t0 < sec do RunService.Heartbeat:Wait() end
+                return alive()
+            end
+            local function sample(sec, fn)
+                local t0 = tick()
+                while alive() and tick() - t0 < sec do
+                    RunService.Heartbeat:Wait()
+                    local h, hm = me()
+                    local th = tparts()
+                    if h and hm then fn(h, hm, th) end
+                end
+                return alive()
+            end
+            local function result(name, status, note)
+                if status == "PASS" then pass += 1 elseif status == "FAIL" then fail += 1 else status = "SKIP" skip += 1 end
+                local line = ("%-24s %s  %s"):format(name, status, note or "")
+                MT.Report[#MT.Report + 1] = line
+                State.Log("[MPTEST] " .. line)
+            end
+            local steps = {}
+            local function add(name, fn) steps[#steps + 1] = {name, fn} end
+            local function groundBelow(h)
+                local rp = RaycastParams.new()
+                rp.FilterType = Enum.RaycastFilterType.Exclude
+                rp.FilterDescendantsInstances = {h.Parent}
+                local hit = workspace:Raycast(h.Position, Vector3.new(0, -120, 0), rp)
+                return hit and hit.Position.Y
+            end
+
+            add("teleport next to target", function(h, hm, tHrp)
+                h.CFrame = tHrp.CFrame * CFrame.new(0, 0, 6)
+                h.AssemblyLinearVelocity = Vector3.zero
+                if not pause(0.5) then return "SKIP", "stopped" end
+                local h2 = me()
+                local d = h2 and (h2.Position - tHrp.Position).Magnitude or 1e9
+                return d < 15 and "PASS" or "FAIL", ("now %.1f studs from them"):format(d)
+            end)
+            add("pogo 2s", function(h)
+                local y0, rise = h.Position.Y, 0
+                Features:TogglePogo(true)
+                sample(2, function(hh) rise = math.max(rise, hh.Position.Y - y0) end)
+                Features:TogglePogo(false)
+                return rise > 4 and "PASS" or "FAIL", ("max rise %.1f studs (own body: friend should see bouncing)"):format(rise)
+            end)
+            add("stilts 1.5s", function(h, hm)
+                local o = hm.HipHeight
+                Features:ToggleStilts(true)
+                pause(1.5)
+                local lift = hm.HipHeight - o
+                Features:ToggleStilts(false)
+                return lift > 4 and "PASS" or "FAIL", ("HipHeight +%.1f"):format(lift)
+            end)
+            add("moonwalk 1.6s", function(h, hm)
+                local p0 = h.Position
+                Features:ToggleMoonwalk(true)
+                hm:MoveTo(p0 + h.CFrame.LookVector * 16)
+                pause(1.6)
+                local h2 = me()
+                Features:ToggleMoonwalk(false)
+                if not h2 then return "SKIP", "no body" end
+                local mv = h2.Position - p0
+                mv = Vector3.new(mv.X, 0, mv.Z)
+                pcall(function() hm:MoveTo(h2.Position) end)
+                if mv.Magnitude < 2 then return "SKIP", "could not walk (blocked?)" end
+                local dot = h2.CFrame.LookVector:Dot(mv.Unit)
+                return dot < -0.2 and "PASS" or "FAIL", ("facing/walk dot %.2f (negative = backwards)"):format(dot)
+            end)
+            add("hover 2s", function(h)
+                Features:ToggleHover(true)
+                pause(2)
+                local h2 = me()
+                local g = h2 and groundBelow(h2)
+                local height = (h2 and g) and (h2.Position.Y - g) or 0
+                Features:ToggleHover(false)
+                pause(0.8)
+                if not g then return "SKIP", "no ground found under you" end
+                return height > 5 and "PASS" or "FAIL", ("%.1f studs above ground"):format(height)
+            end)
+            add("satellite 3s", function()
+                local sum, n = 0, 0
+                Features:ToggleSatellite(true, target)
+                sample(3, function(hh, _, th) if th then sum += (hh.Position - th.Position).Magnitude n += 1 end end)
+                Features:ToggleSatellite(false)
+                pause(0.3)
+                local avg = n > 0 and sum / n or 0
+                local r = State.Features.Satellite.Radius
+                return (n > 0 and math.abs(avg - r) < 6) and "PASS" or "FAIL", ("avg orbit distance %.1f (radius %.0f)"):format(avg, tonumber(r) or 0)
+            end)
+            add("conga 4s", function(h, hm, tHrp)
+                h.CFrame = tHrp.CFrame * CFrame.new(0, 0, 20)
+                h.AssemblyLinearVelocity = Vector3.zero
+                pause(0.3)
+                Features:ToggleConga(true, target)
+                local best = 1e9
+                sample(4, function(hh, _, th) if th then best = math.min(best, (hh.Position - th.Position).Magnitude) end end)
+                Features:ToggleConga(false)
+                local gap = State.Features.Conga.Gap
+                return best < gap + 8 and "PASS" or "FAIL", ("closest approach %.1f studs (gap %.0f)"):format(best, tonumber(gap) or 0)
+            end)
+            add("telekinesis orbit 3s", function()
+                local T = State.Features.Telekinesis
+                if T.On then return "SKIP", "telekinesis is already on - left alone" end
+                local oldMode = T.Mode
+                T.Mode = "orbit"
+                ToggleTelekinesis()
+                pause(3)
+                local grabbed, owned = 0, 0
+                for _, p in ipairs(T.Grabbed) do
+                    grabbed += 1
+                    if IsNetOwned(p) then owned += 1 end
+                end
+                if T.On then ToggleTelekinesis() end
+                if oldMode ~= "return" then T.Mode = oldMode end
+                if grabbed == 0 then return "SKIP", "no loose unanchored parts within reach" end
+                return owned > 0 and "PASS" or "FAIL", ("grabbed %d, you own %d (only owned ones move for others)"):format(grabbed, owned)
+            end)
+            add("possess 2.5s", function(h, hm, tHrp)
+                local R = State.Features.Reanim
+                if R.PossessOn then return "SKIP", "possess already on" end
+                h.CFrame = tHrp.CFrame * CFrame.new(0, 0, 18)
+                TogglePossess()
+                local best = 1e9
+                sample(2.5, function(hh, _, th) if th then best = math.min(best, (hh.Position - th.Position).Magnitude) end end)
+                if R.PossessOn then TogglePossess() end
+                pause(0.4)
+                return best < 14 and "PASS" or "FAIL", ("closest approach %.1f studs"):format(best)
+            end)
+            add("touch fling", function()
+                local r = FlingPlayer(target, function() return not alive() end)
+                if not r then return "SKIP", "fling did not start (busy / whitelisted / no body)" end
+                local note = ("their peak speed %.0f studs/s, moved %.0f studs in %.1fs (as your client sees it)"):format(r.peak, r.moved, r.secs)
+                return r.flung and "PASS" or "FAIL", note
+            end)
+            add("pin / juggle 3s", function(h, hm, tHrp)
+                local T = State.Features.Troll
+                if T.Juggling then return "SKIP", "someone is already pinned" end
+                if not ToggleJuggle(target) then return "SKIP", "juggle refused" end
+                local maxD, y0, ySpan = 0, tHrp.Position.Y, 0
+                sample(3, function(hh, _, th)
+                    if th then
+                        maxD = math.max(maxD, (hh.Position - th.Position).Magnitude)
+                        ySpan = math.max(ySpan, math.abs(th.Position.Y - y0))
+                    end
+                end)
+                if T.Juggling == target then ToggleJuggle(target) end
+                local t0 = tick()
+                while T.Saved and tick() - t0 < 2 do task.wait(0.1) end -- let it put you back
+                return maxD < 8 and "PASS" or "FAIL", ("you stayed within %.1f studs of them; their height changed %.1f"):format(maxD, ySpan)
+            end)
+            if full then
+                add("visual combo (full)", function()
+                    local VC = State.Features.VisualCombo
+                    if VC.Running or VC.Busy then return "SKIP", "combo already running" end
+                    VC.Target = target
+                    if not ToggleVisualCombo() then return "SKIP", "combo refused to start" end
+                    local t0 = tick()
+                    while (VC.Running or VC.Busy) and alive() and tick() - t0 < 25 do task.wait(0.2) end
+                    if VC.Running then ToggleVisualCombo() end
+                    return (tick() - t0 < 25) and "PASS" or "FAIL", ("took %.1fs"):format(tick() - t0)
+                end)
+            end
+
+            -- ---- run ----
+            local home = hrp0.CFrame
+            local wasFly, wasNoclip = State.Features.Fly.Enabled, State.Features.Noclip.Enabled
+            if wasFly then Features:ToggleFly(false) end
+            if wasNoclip then Features:ToggleNoclip(false) end
+            State.FunStopAll(true)
+            State.Log(("[MPTEST] START on %s (%d steps%s) - Panic stops it"):format(target.Name, #steps, full and ", full" or ""))
+            Notify("Multi-test on " .. target.DisplayName .. " - Panic stops it")
+            for i, st in ipairs(steps) do
+                if not alive() then break end
+                local name = st[1]
+                setStatus(("[%d/%d] %s ..."):format(i, #steps, name))
+                local tHrp, tHum = tparts()
+                local h, hm = me()
+                if not (target.Parent and tHrp and tHum and tHum.Health > 0) then
+                    result(name, "SKIP", "target left / died / is respawning")
+                elseif State.WLHas(target) then
+                    result(name, "SKIP", "target was added to the friend whitelist")
+                elseif not (h and hm and hm.Health > 0) then
+                    result(name, "SKIP", "you died / are respawning")
+                else
+                    local ok, status, note = pcall(st[2], h, hm, tHrp, tHum)
+                    if ok then result(name, status, note) else result(name, "FAIL", "script error: " .. tostring(status):sub(1, 120)) end
+                end
+            end
+
+            -- ---- cleanup (always, also after Stop / Panic / unload) ----
+            local aborted = not alive()
+            pcall(function() State.FunStopAll(true) end)
+            pcall(function() local T = State.Features.Troll if T.Juggling then ToggleJuggle(T.Juggling) end end)
+            pcall(function() if State.Features.VisualCombo.Running then ToggleVisualCombo() end end)
+            pcall(function() if State.Features.Reanim.PossessOn then TogglePossess() end end)
+            pcall(function() if State.Features.Telekinesis.On then ToggleTelekinesis() end end)
+            task.wait(0.4)
+            if State.Active then
+                pcall(function()
+                    local h = me()
+                    if h then h.AssemblyLinearVelocity = Vector3.zero h.AssemblyAngularVelocity = Vector3.zero h.CFrame = home end
+                end)
+                if wasNoclip then pcall(function() Features:ToggleNoclip(true) end) end
+                if wasFly then pcall(function() Features:ToggleFly(true) end) end
+            end
+            MT.Summary = ("Multi-test on %s: %d PASS / %d FAIL / %d SKIP%s"):format(target.Name, pass, fail, skip, aborted and " (stopped early)" or "")
+            State.Log("[MPTEST] " .. MT.Summary)
+            if not aborted then
+                State.Log("[MPTEST] ASK YOUR FRIEND (only they can confirm what replicates): did you see me teleport next to you, bounce (pogo), grow tall (stilts), walk backwards, float (hover), circle you, follow you, objects orbiting me, me fly into you, me stuck on top of you?")
+            end
+            MT.Report[#MT.Report + 1] = MT.Summary
+            setStatus(MT.Summary)
+            if State.Active then Notify(MT.Summary, fail == 0 and "success" or "error") end
+            MT.Running = false
+        end)
+        return true, "started on " .. target.Name
+    end
+end
+
+-- ===== LOAD-TIME HELPERS for the UI (part 4) =====
+-- State.OnFirstShow(guiObject, fn): runs fn once, deferred, the first time guiObject is Visible (immediately if it already
+-- is). Build a heavy tab's controls inside fn so they do not cost startup time.
+-- State.Slice(budgetSeconds?): call inside a long build loop; it yields one frame whenever ~12 ms were used since the last
+-- yield, so building many controls never freezes the game for one long frame.
+do
+    State.OnFirstShow = function(gui, fn)
+        if typeof(gui) ~= "Instance" or type(fn) ~= "function" then return end
+        local fired = false
+        local function fire() if fired then return end fired = true task.defer(State.SafeCall, "lazy build", fn) end
+        if gui.Visible then fire() return end
+        local conn
+        conn = gui:GetPropertyChangedSignal("Visible"):Connect(function()
+            if gui.Visible then
+                if conn then conn:Disconnect() end
+                fire()
+            end
+        end)
+        table.insert(State.Connections, conn)
+    end
+    State.Slice = function(budget)
+        local now = os.clock()
+        local s = State.SliceT
+        if not s then State.SliceT = now return end
+        if now - s > (tonumber(budget) or 0.012) then
+            task.wait()
+            State.SliceT = os.clock()
         end
     end
 end

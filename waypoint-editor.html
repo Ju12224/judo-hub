@@ -66,6 +66,12 @@ label.chk input{width:24px;height:24px}
   <div class="line"><input type="text" id="setupBox" placeholder="Got a setup code from a friend? Paste it here (JUDOKEY1:...)" autocomplete="off"><button id="setupBtn" class="small">Paste setup code</button></div>
   <div class="line"><span>Model:</span><input type="text" id="aiModel" placeholder="gemini-flash-latest"></div>
   <div class="line"><input type="text" id="chgText" placeholder="Describe a change, e.g. make step 2 slower"><button id="chgBtn">Change it</button></div>
+  <h2 style="margin-top:18px">Ask Claude through GitHub <span class="hint">- no key needed</span></h2>
+  <div class="line"><button id="ghBtn" class="main">Send to Claude (GitHub)</button><button id="ghChgBtn">Send my change to Claude (GitHub)</button></div>
+  <div class="hint">Your sentence and spot names will be public on GitHub. Only people on Judo's allowed list of 3 get answers. A GitHub page opens with your request filled in: press Submit there, then keep this page open. Claude answers when it is available, so it can take a while.</div>
+  <div id="ghStatus" style="display:none"><div id="ghText" class="hint"></div><div id="ghLink" class="hint"></div><button id="ghStop" class="small">Stop waiting</button></div>
+  <div class="hint" id="ghSaid"></div>
+  <div class="line"><textarea id="ghPaste" style="min-height:44px" placeholder="Or paste Claude's reply here (the JUDO-REPLY block or a JUDO1: code)"></textarea><button id="ghPasteBtn" class="small">Use pasted reply</button></div>
 </div>
 
 <div class="box">
@@ -250,6 +256,118 @@ function describe(route, wps) {
   });
   return 'I understood: ' + parts.join(', then ') + (route.repeat ? ', and repeat forever.' : '.');
 }
+// ---------- "ask Claude through GitHub" (keyless, public issues) ----------
+var GH_REPO = 'Ju12224/judo-hub';
+var GH_REPLY_AUTHORS = ['Ju12224'];   // only comments written by these accounts are trusted as replies
+var B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+var MAX_URL = 7000;
+function makeReqId(rndBytes) { // rndBytes(n) -> array-like of n ints 0..255
+  var b = rndBytes(8), s = 'JREQ-';
+  for (var i = 0; i < 8; i++) s += B32.charAt(b[i] & 31);
+  return s;
+}
+function oneLine(s, max) { return String(s === undefined || s === null ? '' : s).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max); }
+function buildIssueBody(id, words, wps, currentRoute) {
+  var names = wps.map(function (w) { return oneLine(w.name, 40).replace(/,/g, ' '); }).filter(Boolean);
+  var lines = ['JUDO route request', 'id: ' + id, 'words: ' + oneLine(words, 1000), 'spots: ' + names.join(', ')];
+  if (currentRoute) lines.push('current: ' + JSON.stringify(routeToAI(currentRoute, wps)));
+  lines.push('', 'Claude will reply with a route code. Keep this page open.');
+  return lines.join('\n');
+}
+function buildIssueUrl(id, words, wps, currentRoute) {
+  var mk = function (w, ws) {
+    return 'https://github.com/' + GH_REPO + '/issues/new?title=' + encodeURIComponent('Route request ' + id) +
+      '&labels=route-request&body=' + encodeURIComponent(buildIssueBody(id, w, ws, currentRoute));
+  };
+  var url = mk(words, wps), ws = wps.slice(), w = words;
+  while (url.length > MAX_URL && ws.length > 5) { ws = ws.slice(0, Math.floor(ws.length * 0.8)); url = mk(w, ws); }
+  while (url.length > MAX_URL && w.length > 100) { w = w.slice(0, Math.floor(w.length * 0.8)); url = mk(w, ws); }
+  if (url.length > MAX_URL) return { error: 'The request is too long for GitHub. Shorten your sentence (or the change list).' };
+  return { url: url, id: id };
+}
+function searchUrl(id) { return 'https://api.github.com/search/issues?q=' + encodeURIComponent('repo:' + GH_REPO + ' ' + id + ' in:body is:issue').replace(/%20/g, '+').replace(/%3A/g, ':'); }
+function safeCommentsUrl(u) {
+  return typeof u === 'string' && u.indexOf('https://api.github.com/repos/' + GH_REPO + '/issues/') === 0 && /^[A-Za-z0-9\/_.-]+$/.test(u.slice(8)) ? u : null;
+}
+// pick our issue out of search results (must really contain "id: <id>" as a line)
+function findIssue(items, id) {
+  if (!Array.isArray(items)) return null;
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    if (!it || typeof it.body !== 'string') continue;
+    var lines = it.body.split(/\r?\n/);
+    for (var j = 0; j < lines.length; j++) if (lines[j].trim() === 'id: ' + id) { var cu = safeCommentsUrl(it.comments_url); if (cu) return { comments_url: cu }; }
+  }
+  return null;
+}
+// JUDO1: route code -> editor steps (same shape mapAI returns); spots not in wps become red rows
+function mapRouteCode(code, wps) {
+  var t = String(code || '').replace(/\s+/g, '');
+  if (t.indexOf('JUDO1:') !== 0 || t.length > 60000) throw new Error('That is not a route code.');
+  var data;
+  try { data = JSON.parse(b64dec(t.slice(6))); } catch (e) { throw new Error('The route code is damaged.'); }
+  if (!data || !Array.isArray(data.blocks)) throw new Error('The route code has no steps.');
+  var blocks = data.blocks, repeat = false;
+  if (blocks.length === 1 && blocks[0] && blocks[0].t === 'forever' && Array.isArray(blocks[0].body)) { repeat = true; blocks = blocks[0].body; }
+  var steps = [];
+  for (var i = 0; i < blocks.length && steps.length < MAX_STEPS; i++) {
+    var b = blocks[i];
+    if (!b || typeof b !== 'object') continue;
+    if (b.t === 'go') {
+      var id = typeof b.wp === 'number' && hasSpot(b.wp, wps) ? b.wp : null;
+      var style = STYLE_LIST.indexOf(b.style) >= 0 ? b.style : 'Default';
+      var sp = style === 'Glide' && isFinite(Number(b.speed)) && b.speed !== null && b.speed !== '' ? Math.round(clampNum(b.speed, 10, 2000, 100)) : null;
+      steps.push({ k: 'go', id: id, want: id === null ? 'unknown spot' : '', style: style, speed: sp });
+    } else if (b.t === 'wait') {
+      steps.push({ k: 'wait', sec: Math.round(clampNum(b.a, 0, 3600, 1) * 10) / 10 });
+    }
+  }
+  if (!steps.length) throw new Error('The route code has no usable steps.');
+  return { steps: steps, repeat: repeat };
+}
+// find the first usable reply inside ONE comment body: fenced JUDO-REPLY json block or a JUDO1: code.
+function extractReply(body, wps) {
+  body = String(body || '');
+  if (body.length > 100000) return null;
+  var cands = [], m, re1 = /(?:^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[ \t]*JUDO-REPLY[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\1/g;
+  while ((m = re1.exec(body)) !== null) cands.push({ at: m.index, kind: 'json', text: m[2] });
+  var re2 = /(?:^|[^A-Za-z0-9])JUDO1:([A-Za-z0-9+\/=]{8,})/g;
+  while ((m = re2.exec(body)) !== null) cands.push({ at: m.index, kind: 'code', text: 'JUDO1:' + m[1] });
+  cands.sort(function (a, b) { return a.at - b.at; });
+  for (var i = 0; i < cands.length; i++) {
+    try {
+      var c = cands[i];
+      if (c.kind === 'json') {
+        if (c.text.length > 30000) continue;
+        var obj = JSON.parse(c.text);
+        if (!obj || typeof obj !== 'object') continue;
+        var r = mapAI(obj, wps);
+        r.say = oneLine(obj.say, 300);
+        return r;
+      }
+      var r2 = mapRouteCode(c.text, wps);
+      r2.say = '';
+      return r2;
+    } catch (e) { /* try the next candidate */ }
+  }
+  return null;
+}
+// comments = array from the GitHub API (untrusted). Only comments by trusted accounts count.
+function pickReply(comments, wps, trusted) {
+  if (!Array.isArray(comments)) return null;
+  for (var i = 0; i < comments.length; i++) {
+    var c = comments[i];
+    if (!c || typeof c.body !== 'string') continue;
+    if (trusted) {
+      var login = c.user && typeof c.user.login === 'string' ? c.user.login.toLowerCase() : '';
+      if (!trusted.some(function (t) { return t.toLowerCase() === login; })) continue;
+    }
+    var r = extractReply(c.body, wps);
+    if (r) return r;
+  }
+  return null;
+}
+function nextPollDelay(slow) { return slow ? 60000 : 15000; }
 </script>
 
 <script id="ui">
@@ -489,6 +607,85 @@ function describe(route, wps) {
   $('chgBtn').onclick = function () {
     if (!route().steps.length) { setMsg('aiMsg', 'There is no list to change yet.', true); return; }
     askAI($('chgText').value, route(), 'aiMsg');
+  };
+
+  // ----- Ask Claude through GitHub (public issue + public API polling, no token) -----
+  var gh = null; // { id, routeIdx, timer, started, slow, commentsUrl }
+  function rnd(n) { var a = new Uint8Array(n); crypto.getRandomValues(a); return a; }
+  function ghShow(text, bad, link) {
+    $('ghStatus').style.display = '';
+    $('ghText').textContent = text; $('ghText').className = bad ? 'hint err' : 'hint';
+    var l = $('ghLink'); l.textContent = '';
+    if (link) { var a = h('a', { text: 'Tab did not open? Click here to open the GitHub request page.', href: link, target: '_blank', rel: 'noopener noreferrer' }); a.style.color = '#8ab4ff'; l.appendChild(a); }
+  }
+  function ghStop(msg) {
+    if (gh && gh.timer) clearTimeout(gh.timer);
+    gh = null;
+    if (msg) ghShow(msg, false, null);
+    $('ghStop').style.display = 'none';
+  }
+  function ghApply(r, routeIdx) {
+    commit(function () { state.routes[routeIdx].steps = r.steps; state.routes[routeIdx].repeat = r.repeat; });
+    $('ghSaid').textContent = r.say ? 'What Claude understood: ' + r.say : 'Claude sent a route. Check the list below.';
+  }
+  function ghSchedule() {
+    if (!gh) return;
+    if (Date.now() - gh.started > 30 * 60 * 1000) { ghStop('Stopped waiting after 30 minutes. If Claude answers later, paste the reply in the box below.'); return; }
+    gh.timer = setTimeout(ghPoll, nextPollDelay(gh.slow));
+  }
+  function ghGet(url) {
+    return fetch(url, { headers: { 'Accept': 'application/vnd.github+json' } }).then(function (res) {
+      if (res.status === 403 || res.status === 429) { var e = new Error('limit'); e.limit = true; throw e; }
+      if (!res.ok) throw new Error('GitHub returned ' + res.status);
+      return res.json();
+    });
+  }
+  function ghPoll() {
+    var me = gh; if (!me) return;
+    var step = me.commentsUrl ? Promise.resolve(me.commentsUrl) :
+      ghGet(searchUrl(me.id)).then(function (j) { var f = findIssue(j && j.items, me.id); if (f) me.commentsUrl = f.comments_url; return me.commentsUrl; });
+    step.then(function (cu) {
+      if (gh !== me) return null;
+      if (!cu) { me.slow = false; ghShow('Waiting for Claude\'s reply (request ' + me.id + ') - press Submit on the GitHub page that just opened', false, null); return null; }
+      return ghGet(cu + '?per_page=100');
+    }).then(function (comments) {
+      if (gh !== me) return;
+      if (comments) {
+        var r = pickReply(comments, state.wps, GH_REPLY_AUTHORS);
+        if (r) { ghApply(r, me.routeIdx); ghStop('Claude replied. Check the list below, fix anything, then copy the route code. (Undo brings back your old list.)'); return; }
+        me.slow = false; ghShow('Request ' + me.id + ' is on GitHub. Waiting for Claude\'s reply...', false, null);
+      }
+      ghSchedule();
+    }).catch(function (e) {
+      if (gh !== me) return;
+      if (e && e.limit) { me.slow = true; ghShow('GitHub asks for a short break (too many checks). I will keep trying slowly, once a minute.', false, null); }
+      else if (e instanceof TypeError) ghShow('Could not reach GitHub (offline?). Still trying...', true, null);
+      else ghShow('GitHub had a problem (' + oneLine(e && e.message, 80) + '). Still trying...', true, null);
+      ghSchedule();
+    });
+  }
+  function ghSend(current) {
+    var words = (current ? $('chgText').value : $('aiText').value);
+    if (!words.trim()) { setMsg('aiMsg', 'Type what you want first.', true); return; }
+    if (!state.wps.length) { setMsg('aiMsg', 'Load your waypoints first (Step 1) so I know the spot names.', true); return; }
+    if (current && !current.steps.length) { setMsg('aiMsg', 'There is no list to change yet.', true); return; }
+    if (gh) ghStop(null);
+    var id = makeReqId(rnd), r = buildIssueUrl(id, words, state.wps, current);
+    if (r.error) { setMsg('aiMsg', r.error, true); return; }
+    window.open(r.url, '_blank', 'noopener,noreferrer');
+    gh = { id: id, routeIdx: state.cur, timer: null, started: Date.now(), slow: false, commentsUrl: null };
+    $('ghStop').style.display = ''; $('ghSaid').textContent = '';
+    ghShow('Waiting for Claude\'s reply (request ' + id + ') - press Submit on the GitHub page that just opened', false, r.url);
+    gh.timer = setTimeout(ghPoll, 5000);
+  }
+  $('ghBtn').onclick = function () { ghSend(null); };
+  $('ghChgBtn').onclick = function () { ghSend(route()); };
+  $('ghStop').onclick = function () { ghStop('Stopped waiting. You can paste Claude\'s reply in the box below.'); };
+  $('ghPasteBtn').onclick = function () {
+    var r = extractReply($('ghPaste').value, state.wps);
+    if (!r) { setMsg('aiMsg', 'I could not find a JUDO-REPLY block or a JUDO1: code in that text.', true); return; }
+    ghApply(r, state.cur); $('ghPaste').value = '';
+    setMsg('aiMsg', 'Done. Check the list below, fix anything, then copy the route code. (Undo brings back your old list.)', false);
   };
 
   loadSaved();

@@ -57,6 +57,7 @@ label.chk input{width:24px;height:24px}
   <h2>Describe it in words (AI) <span class="hint">- optional</span></h2>
   <textarea id="aiText" placeholder="Example: go from the bank slowly, then go to school slowly, then go to the park, wait 10 seconds, repeat forever"></textarea>
   <div class="line"><button id="aiBtn" class="big main">Make my route</button><span id="aiMsg"></span></div>
+  <div class="hint" id="aiMode"></div>
   <div class="hint">The text you type and your spot NAMES (not coordinates) are sent to Google when you press Make my route. Nothing is sent to the game: the AI only fills the list below, you review it and copy the code yourself. Without a key everything else still works.</div>
   <div class="line"><span>Gemini API key:</span><input type="password" id="aiKey" placeholder="paste your key (saved only in this browser)" autocomplete="off"><button id="forgetKey" class="small">Forget key</button></div>
   <div class="hint">No key yet? get a free key at aistudio.google.com (type that address in your browser). The key is saved only in this browser and is only sent to Google.</div>
@@ -416,7 +417,51 @@ function describe(route, wps) {
   $('aiModel').onchange = function () { store(MODK, $('aiModel').value.trim() || null); };
   $('forgetKey').onclick = function () { store(KEYK, null); $('aiKey').value = ''; shareVis(); setMsg('aiMsg', 'Key forgotten.', false); };
   var busy = false;
+  // ----- Judo app (keyless): if Judo runs on this PC, route through it instead of needing a key -----
+  var JUDO = 'http://127.0.0.1:7777', judoUp = false;
+  function showMode(up) {
+    judoUp = up;
+    $('aiMode').textContent = up ? 'AI: using your Judo app (no key needed)' : 'Judo app not running - paste a Gemini key instead';
+  }
+  function probeJudo() {
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var t = setTimeout(function () { if (ctl) ctl.abort(); }, 1200);
+    var timeout = new Promise(function (_, rej) { setTimeout(function () { rej(new Error('timeout')); }, 1300); });
+    return Promise.race([fetch(JUDO + '/api/route/ping', ctl ? { signal: ctl.signal } : {}), timeout])
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) { clearTimeout(t); var up = !!(j && j.ok === true); showMode(up); return up; },
+            function () { clearTimeout(t); showMode(false); return false; });
+  }
+  function askJudo(userText, current, msgId) {
+    busy = true; setMsg(msgId, 'Asking your Judo app...', false);
+    var body = { text: userText, spots: state.wps.map(function (w) { return w.name; }) };
+    if (current) { body.current = routeToAI(current, state.wps).steps; body.repeat = !!current.repeat; body.instruction = userText; }
+    fetch(JUDO + '/api/route', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (res) {
+        return res.json().catch(function () { return null; }).then(function (j) {
+          if (!res.ok) throw new Error((j && j.error) || ('Judo app returned an error (' + res.status + ').'));
+          var m = mapAI(j, state.wps);
+          commit(function () { route().steps = m.steps; route().repeat = m.repeat; });
+          setMsg(msgId, 'Done. Check the list below, fix anything, then copy the route code. (Undo brings back your old list.)', false);
+        });
+      })
+      .catch(function (e) {
+        if (e instanceof TypeError) showMode(false);
+        setMsg(msgId, e instanceof TypeError ? 'Lost the Judo app. Start Judo again, or paste a Gemini key.' : e.message, true);
+      })
+      .then(function () { busy = false; });
+  }
   function askAI(userText, current, msgId) {
+    if (busy) return;
+    if (!userText.trim()) { setMsg(msgId, 'Type what you want first.', true); return; }
+    if (!state.wps.length) { setMsg(msgId, 'Load your waypoints first (Step 1) so I know the spot names.', true); return; }
+    busy = true; setMsg(msgId, 'Checking for your Judo app...', false);
+    probeJudo().then(function (up) {
+      busy = false;
+      if (up) askJudo(userText, current, msgId); else askGemini(userText, current, msgId);
+    });
+  }
+  function askGemini(userText, current, msgId) {
     if (busy) return;
     var key = $('aiKey').value.trim(), model = ($('aiModel').value.trim() || 'gemini-flash-latest');
     store(KEYK, key || null); store(MODK, model); shareVis();
@@ -448,6 +493,7 @@ function describe(route, wps) {
 
   loadSaved();
   render();
+  probeJudo();
 })();
 </script>
 </body>

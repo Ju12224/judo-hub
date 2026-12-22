@@ -3449,7 +3449,14 @@ local function BuildUI()
         local function isFn(x) return type(x) == "function" end
         local sec = UI:CreateSection(pg, "What is running", true)
         local lbl = UI:CreateInfo(sec, "press Refresh")
+        local remLbl = UI:CreateInfo(sec, "Remembered toggles: 0 (cleared by Panic)")
+        local function refreshRem()
+            remLbl.Text = "Remembered toggles: " .. tostring(State.RememberCount and State.RememberCount() or 0) .. " (cleared by Panic)  |  settings file: " .. tostring(State.StoreStatus or "?")
+        end
+        refreshRem()
+        task.spawn(function() while State.Active do task.wait(2) pcall(refreshRem) end end)
         local function refreshLoops()
+            pcall(refreshRem)
             local api = State.LoopAPI
             if type(api) ~= "table" or not isFn(api.Status) then lbl.Text = "Loop overview isn't available in this build." return end
             local okS, lines = pcall(api.Status)
@@ -3468,6 +3475,7 @@ local function BuildUI()
             local api = State.LoopAPI
             if type(api) == "table" and isFn(api.StopAll) then pcall(api.StopAll) else pcall(StopAll) end
             if State.FunStopAll then pcall(State.FunStopAll) end
+            if State.ClearRemembered then pcall(State.ClearRemembered) end
             task.delay(0.3, refreshLoops)
         end))
         local secLog = UI:CreateSection(pg, "Session log", false)
@@ -3501,6 +3509,7 @@ local function BuildUI()
             for _, k in ipairs({"R3_Hud", "R3_Markers", "R3_Spectate", "Pogo", "Stilts", "Moonwalk", "Copycat"}) do
                 if State.Toggles[k] then pcall(function() State.Toggles[k]:Set(false) end) end
             end
+            if State.ClearRemembered then pcall(State.ClearRemembered) end -- a panic must not be undone by the next load
         end
         State.PanicNow = panic
         local pb = Create("TextButton", {Name = "PanicBtn", Parent = titleBar, Size = UDim2.new(0, 58, 0, 24), Position = UDim2.new(1, -130, 0.5, -13), BackgroundColor3 = Color3.fromRGB(190, 45, 55), Text = "PANIC", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 12, Font = Enum.Font.GothamBold, AutoButtonColor = true, ZIndex = 5})
@@ -3850,8 +3859,15 @@ local function BuildUI()
             UI:CreateSlider(sec, "Orbit speed (x10)", 2, 60, math.floor((tonumber(F.Satellite.Speed) or 1.2) * 10 + 0.5), function(v) F.Satellite.Speed = v / 10 end)
             UI:CreateSlider(sec, "Orbit height", 0, 20, math.floor(tonumber(F.Satellite.Height) or 3), function(v) F.Satellite.Height = v end)
             local rh
+            do -- remembered choice (was memory-only)
+                local ms = State.Store.misc
+                if type(ms) == "table" and type(ms.SatReturnHome) == "boolean" then F.Satellite.ReturnHome = ms.SatReturnHome end
+            end
             rh = UI:CreateOption(sec, "Return to my start spot when off: " .. (F.Satellite.ReturnHome ~= false and "ON" or "OFF"), function()
                 F.Satellite.ReturnHome = not (F.Satellite.ReturnHome ~= false)
+                if type(State.Store.misc) ~= "table" then State.Store.misc = {} end
+                State.Store.misc.SatReturnHome = F.Satellite.ReturnHome and true or false
+                SaveStore()
                 rh.Text = "Return to my start spot when off: " .. (F.Satellite.ReturnHome and "ON" or "OFF")
             end)
         end
@@ -4013,6 +4029,47 @@ local function BuildUI()
     safe("late registry pass", function() -- controls added by the blocks above: badges + tooltips too
         if State.AddBadges then State.AddBadges() end
         if State.AddTips then State.AddTips() end
+    end)
+
+    -- ---------- AUTO-REMEMBER: switch back on what was ON last time (no setting; Panic clears the memory) ----------
+    safe("Restore remembered toggles", function()
+        local gen = State.RememberGen
+        local names = {}
+        for name, v in pairs(State.RememberedOn or {}) do if v == true then names[#names + 1] = name end end
+        table.sort(names)
+        task.delay(2, function()
+            local okR, errR = pcall(function()
+                if #names == 0 or not State.Active or gen ~= State.RememberGen then return end
+                local t0 = os.clock() -- wait (up to 10s) for the character, features need a body
+                while State.Active and os.clock() - t0 < 10 do
+                    local ch, hrp, hum = GetChar()
+                    if ch and hrp and hum then break end
+                    task.wait(0.25)
+                end
+                State.Restoring = true -- the restore itself is not recorded
+                local n = 0
+                for _, name in ipairs(names) do
+                    if not State.Active or gen ~= State.RememberGen then break end
+                    local tg = State.Toggles[name]
+                    -- no callback = the Trolls page wrapper of an older switch; its Troll_ switch restores the feature
+                    if tg and tg.Active ~= true and type(tg.Callback) == "function" then
+                        State.SafeCall("restore " .. name, tg.Callback, true) -- exactly what a click does
+                        task.wait(0.1)
+                        if tg.Active == true then
+                            n += 1
+                        elseif type(State.Store.on) == "table" then
+                            State.Store.on[name] = nil -- it refused (e.g. needed a target): forget it instead of retrying forever
+                        end
+                    end
+                end
+                if n > 0 and State.Active and gen == State.RememberGen then
+                    Notify("Restored " .. n .. " features you had on")
+                end
+            end)
+            State.Restoring = false
+            if State.Active then State.RememberLive = true end
+            if not okR then warn("[Judo Hub] restore failed: " .. tostring(errR)) end
+        end)
     end)
 
     -- Final safety net: if some block failed, say so; make sure a real page and the window are showing.

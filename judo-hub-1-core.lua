@@ -145,7 +145,16 @@ end
 State.Store.sliders = type(State.Store.sliders) == "table" and State.Store.sliders or {}
 State.Store.keys = type(State.Store.keys) == "table" and State.Store.keys or {}
 State.Store.sections = type(State.Store.sections) == "table" and State.Store.sections or {}
+State.Store.on = type(State.Store.on) == "table" and State.Store.on or {}
 env.JudoStore = State.Store
+-- AUTO-REMEMBER: which toggles were ON when the hub last ran. State.RememberedOn is the snapshot the restore step (end of BuildUI) uses;
+-- State.Store.on is kept up to date by the toggles themselves (RememberSet) and wiped by Panic (ClearRemembered).
+State.RememberedOn = {}
+for k, v in pairs(State.Store.on) do if v == true and type(k) == "string" then State.RememberedOn[k] = true end end
+State.RememberLive = false -- turns true once the restore step has finished (until then only real clicks are recorded)
+State.Restoring = false
+State.RememberGen = 0
+State.StoreStatus = "not saved yet"
 -- remember the web loader address too (so Reload / keep-after-teleport still know it if only the file survives)
 if type(env.JudoLoaderURL) == "string" and env.JudoLoaderURL ~= "" then
     State.Store.loaderURL = env.JudoLoaderURL
@@ -155,10 +164,82 @@ end
 local SaveStore
 do
     local dirty = false
+    -- Copy of the store that JSONEncode can always handle: NaN / inf / functions / Instances / Color3 / Vector3 / cycles are dropped,
+    -- Enum items become their name, mixed keys become strings. stats.dropped counts what was thrown away.
+    local function sanitize(v, depth, seen, stats)
+        local t = typeof(v)
+        if t == "number" then
+            if v ~= v or v == math.huge or v == -math.huge then stats.dropped += 1 return nil end
+            return v
+        elseif t == "string" or t == "boolean" then
+            return v
+        elseif t == "EnumItem" then
+            return v.Name
+        elseif t == "table" then
+            if depth > 8 or seen[v] then stats.dropped += 1 return nil end
+            seen[v] = true
+            local out = {}
+            local n = #v
+            if n > 0 then
+                for i = 1, n do
+                    local c = sanitize(v[i], depth + 1, seen, stats)
+                    if c ~= nil then out[#out + 1] = c end
+                end
+            else
+                for k, x in pairs(v) do
+                    local c = sanitize(x, depth + 1, seen, stats)
+                    if c ~= nil then out[tostring(k)] = c end
+                end
+            end
+            seen[v] = nil
+            return out
+        end
+        stats.dropped += 1
+        return nil
+    end
+    State.CleanStore = function(tbl)
+        local ok, res = pcall(sanitize, tbl, 0, {}, {dropped = 0})
+        if ok and type(res) == "table" then return res end
+        return {}
+    end
     local function writeFile()
         dirty = false
-        if not writefile then return end
-        pcall(function() writefile(STORE_FILE, game:GetService("HttpService"):JSONEncode(State.Store)) end)
+        if not writefile then State.StoreStatus = "memory only (this executor has no writefile)" return end
+        local stats = {dropped = 0}
+        local okC, clean = pcall(sanitize, State.Store, 0, {}, stats)
+        if not okC or type(clean) ~= "table" then State.StoreStatus = "save skipped: could not clean the store" return end
+        local okE, json = pcall(function() return game:GetService("HttpService"):JSONEncode(clean) end)
+        if not okE then State.StoreStatus = "save failed (encode): " .. tostring(json):sub(1, 60) return end
+        local okW, werr = pcall(writefile, STORE_FILE, json)
+        if okW then
+            State.StoreStatus = "saved " .. #json .. " bytes" .. (stats.dropped > 0 and (", dropped " .. stats.dropped .. " bad value(s)") or "")
+        else
+            State.StoreStatus = "save failed (write): " .. tostring(werr):sub(1, 60)
+        end
+    end
+    -- record one toggle as ON / OFF (not while restoring, not after unload); force = a real click, recorded even before the restore step is done
+    State.RememberSet = function(name, val, force)
+        if not State.Active or State.Restoring or type(name) ~= "string" then return end
+        if not (State.RememberLive or force) then return end
+        local st = State.Store
+        if type(st.on) ~= "table" then st.on = {} end
+        local nv = val and true or nil
+        if st.on[name] == nv then return end
+        st.on[name] = nv
+        SaveStore()
+    end
+    -- Panic: forget every remembered ON flag (and cancel a restore that is still running)
+    State.ClearRemembered = function()
+        State.RememberGen += 1
+        State.RememberedOn = {}
+        State.Store.on = {}
+        SaveStore()
+    end
+    State.RememberCount = function()
+        local n = 0
+        local on = State.Store.on
+        if type(on) == "table" then for _, v in pairs(on) do if v == true then n += 1 end end end
+        return n
     end
     SaveStore = function()
         env.JudoStore = State.Store -- memory copy is updated at once; the file write is debounced
@@ -396,7 +477,7 @@ local function QueueRehub()
     if not q then State.QueueInfo = "no queue_on_teleport in this executor" return false, State.QueueInfo end
     local genv = getgenv and getgenv() or {}
     local json = ""
-    pcall(function() json = game:GetService("HttpService"):JSONEncode(State.Store) end)
+    pcall(function() json = game:GetService("HttpService"):JSONEncode(State.CleanStore and State.CleanStore(State.Store) or State.Store) end)
     -- shared prefix: skip if another queued copy already ran in the last 5s (several queue calls must not load the hub twice)
     local prefix = ("local g = (getgenv and getgenv()) or _G if g.JudoQueuedAt and os.time() - g.JudoQueuedAt < 5 then return end g.JudoQueuedAt = os.time() if type(g.JudoStore) ~= 'table' then pcall(function() g.JudoStore = game:GetService('HttpService'):JSONDecode(%q) end) end "):format(json)
     local url = genv.JudoLoaderURL
@@ -540,12 +621,13 @@ function UI:CreateToggle(parent, featureName, text, default, callback)
     local dot = Create("Frame", {Size = UDim2.new(0, 14, 0, 14), Position = default and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7), BackgroundColor3 = Config.Colors.Text, BorderSizePixel = 0, Parent = box})
     Create("UICorner", {CornerRadius = UDim.new(1, 0), Parent = dot})
 
-    local obj = {Active = default, Frame = row}
+    local obj = {Active = default, Frame = row, Callback = callback}
     function obj:Set(val)
         val = val and true or false
         obj.Active = val
         Tween(box, 0.18, {BackgroundColor3 = val and Config.Colors.Accent or Config.Colors.Off})
         Tween(dot, 0.18, {Position = val and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)})
+        State.RememberSet(featureName, val) -- auto-remember: every state change of a toggle is recorded
     end
 
     local hit = Create("TextButton", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", Parent = row})
@@ -556,6 +638,7 @@ function UI:CreateToggle(parent, featureName, text, default, callback)
     table.insert(State.Connections, hit.MouseLeave:Connect(function() Tween(dot, 0.12, {Size = UDim2.new(0, 14, 0, 14)}) end))
     table.insert(State.Connections, hit.MouseButton1Click:Connect(function()
         if callback then State.SafeCall("toggle " .. tostring(featureName), callback, not obj.Active) end
+        State.RememberSet(featureName, obj.Active, true) -- a real click is always recorded
     end))
     State.Toggles[featureName] = obj
     return obj

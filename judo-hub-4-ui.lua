@@ -150,12 +150,12 @@ local function BuildUI()
     local worldPage = CreatePage("World")
     local bodyPage = CreatePage("Body")
     local settPage = CreatePage("Settings")
-    CreatePage("Trolls") CreatePage("Advanced") CreatePage("Diagnostics") CreatePage("TestLab") CreatePage("Guide") -- (reached through State.Pages: no extra locals in this big function)
+    CreatePage("Waypoints") CreatePage("Trolls") CreatePage("Advanced") CreatePage("Diagnostics") CreatePage("TestLab") CreatePage("Guide") -- (reached through State.Pages: no extra locals in this big function)
 
     -- NAVIGATION: 6 main categories in the sidebar; each one has its pages as pill tabs along the top.
     local CATS = {
         {"Combat",   {{"Aim", "Aim lock"}, {"Teams", "Teams"}, {"Visuals", "ESP & FOV"}, {"Trigger", "Trigger bot"}, {"Dodge", "Dodge"}}},
-        {"Movement", {{"Movement", "Move"}, {"Body", "Body"}}},
+        {"Movement", {{"Movement", "Move"}, {"Body", "Body"}, {"Waypoints", "Waypoints"}}},
         {"Players",  {{"Players", "Player list"}, {"Target", "Show on a player"}}},
         {"World",    {{"World", "World"}}},
         {"Trolls",   {{"Trolls", "Trolls"}}},
@@ -287,6 +287,7 @@ local function BuildUI()
         invisible = "invisibility hide ghost", ghost = "invisibility invisible", hide = "invisibility", gun = "dodge smart weapon trigger", scope = "zoom binoculars",
         compact = "compact layout", text = "text size accessibility", font = "text size", export = "backup export import", import = "backup export import", backup = "export import settings",
         setup = "setup assistant wizard", wizard = "setup assistant", shortcut = "keybind key", resize = "window size reset", opacity = "window opacity", scale = "ui scale",
+        waypoint = "waypoints teleport save spot bookmark checkpoint", waypoints = "waypoint teleport tp save spot glide", bookmark = "waypoint save spot", checkpoint = "waypoint save spot", tp = "teleport waypoint", teleport = "waypoint tp glide teleport style", glide = "waypoint teleport glide speed", death = "death spot waypoint",
         dodge = "dodge projectile sidestep", evade = "dodge projectile", projectile = "dodge projectile bullets", reload = "reload hub", smooth = "smoothing", prediction = "lead predict",
     }
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
@@ -392,6 +393,7 @@ local function BuildUI()
     -- except the disruptive ones marked noEnter, which need a click).
     local ACT_LIST = {
         {"Panic: stop everything", "panic stop freeze emergency kill off", false, function() if State.PanicNow then State.PanicNow() else pcall(StopAll) end end},
+        {"Play / stop waypoint route", "play route waypoint waypoints run path patrol loop stop", true, function() local w = State.Waypoints if w then w.RouteToggle() end end},
         {"Hide the window", "hide close window", false, function() if State.SetVisible then State.SetVisible(false) end end},
         {"Maximise / restore the window", "maximise maximize restore fullscreen big window", false, function() if State.ToggleMax then State.ToggleMax() end end},
         {"Reset window size and position", "reset window size position center centre", false, function() if State.ResetWin then State.ResetWin() end end},
@@ -1063,13 +1065,27 @@ local function BuildUI()
         {"Scope / binoculars  (only when zoomed in)", {Scan360 = false, Range = 600, Mode = "Crosshair", Part = "Head", Wall = false, Sticky = true, Fov = 500, Smooth = 0.35, Predict = 0.1, PingComp = true, Cam = true, Face = true, ZoomOnly = true, ZoomFov = 50, Hold = false, IgnoreTeam = true}},
         {"Defender  (threats first, close range)", {Scan360 = true, Range = 250, Mode = "Smart", Part = "Torso", Wall = true, Sticky = true, Fov = 900, Smooth = 0.5, Predict = 0.05, PingComp = true, Cam = true, Face = true, ZoomOnly = false, Hold = false, IgnoreTeam = true, WCenter = 0.4, WDist = 1.2, WHealth = 0.3, WThreat = 1.6}},
     }
+    -- OP preset: switches ON the four default-on upgrades (smart score, movement learning, human curve, visibility rays) with strong
+    -- values and leaves calibration / recoil / auto-tune exactly as they are. (Always the LAST entry, so the old preset numbers stay.)
+    PRESETS[#PRESETS + 1] = {"OP preset  (smart score + learning + curve + visibility)", {Mode = "Smart", Sticky = true, Wall = false, PingComp = true, Cam = true, Face = true, Scan360 = true, Range = 1000,
+        SmartScore = true, SSMargin = 0.2, SSPreset = "Balanced", MoveLearn = true, MLConf = 0.5, MLMemory = 5,
+        CurveAim = true, CurveStyle = "Snappy", CurveReactMs = 0, CurveArc = 0.2, VisRay = true, VrPart = "Head", VrBudget = 10}}
+    local AUK = {SmartScore = 1, SSMargin = 1, SSPreset = 1, MoveLearn = 1, MLConf = 1, MLMemory = 1, CurveAim = 1, CurveStyle = 1, CurveReactMs = 1, CurveArc = 1, VisRay = 1, VrPart = 1, VrBudget = 1}
+    local function applyPresetTable(pr)
+        local C = State.AdvCore
+        for k, v in pairs(pr[2]) do
+            -- the upgrade settings go through the Advanced core so they are remembered and every slider / toggle follows
+            if AUK[k] and C and C.set then pcall(C.set, "LockOn", k, v) else L0[k] = v end
+        end
+        for _, f in ipairs(syncList) do pcall(f) end
+        if State.AdvRefresh then pcall(State.AdvRefresh) end
+        LockSave()
+    end
     UI:CreateInfo(secPresets, "A preset changes many settings at once. You can still tweak anything after.")
     for _, pr in ipairs(PRESETS) do
         local pb = UI:CreateButton(secPresets, pr[1], Config.Colors.Header)
         table.insert(State.Connections, pb.MouseButton1Click:Connect(function()
-            for k, v in pairs(pr[2]) do L0[k] = v end
-            for _, f in ipairs(syncList) do pcall(f) end
-            LockSave()
+            applyPresetTable(pr)
             Notify("Preset applied: " .. (pr[1]:match("^(.-)%s%s") or pr[1]))
         end))
     end
@@ -1077,9 +1093,7 @@ local function BuildUI()
     State.ApplyPreset = function(i)
         local pr = PRESETS[i]
         if not pr then return end
-        for k, v in pairs(pr[2]) do L0[k] = v end
-        for _, f in ipairs(syncList) do pcall(f) end
-        LockSave()
+        applyPresetTable(pr)
     end
     State.AimSync = function()
         for _, f in ipairs(syncList) do pcall(f) end
@@ -1282,6 +1296,9 @@ local function BuildUI()
             Dummy = {Behave = {"Mixed", "Wander", "Strafe", "Stand"}},
         }
         ENUMS.LockOn.LockSoundKind = {"Ping", "Click", "Snap"}
+        ENUMS.LockOn.SSPreset = {"Balanced", "Threat", "Closest"}
+        ENUMS.LockOn.CurveStyle = {"Smooth", "Snappy", "Pro"}
+        ENUMS.LockOn.VrPart = {"Head", "Torso", "Exposed"}
         -- features where only a few named fields are shown / saved (the rest are the feature's own runtime state)
         local ONLY = {
             Fly = {SprintMult = 1}, Telekinesis = {ThrowOnClick = 1, ThrowSpeed = 1, ThrowCount = 1}, Troll = {RainSafe = 1, RainHold = 1},
@@ -1303,6 +1320,9 @@ local function BuildUI()
             ["Crosshair.Size"] = {2, 40, 1}, ["Crosshair.Gap"] = {0, 20, 1}, ["Crosshair.Thickness"] = {1, 4, 1}, ["Crosshair.ColorIdx"] = {1, NC, 1}, ["Crosshair.Alpha"] = {10, 100, 5},
             ["Dummy.Count"] = {1, 6, 1}, ["Dummy.Radius"] = {15, 120, 1}, ["Dummy.Speed"] = {0, 30, 1}, ["Dummy.ShotSpeed"] = {20, 150, 5}, ["Dummy.ShotEvery"] = {1, 10, 1}, ["Dummy.RespawnSecs"] = {8, 120, 1},
             ["LockOn.RingSize"] = {8, 60, 1}, ["LockOn.RingThick"] = {1, 5, 1}, ["LockOn.RingColorIdx"] = {1, NC, 1}, ["LockOn.LabelSize"] = {10, 20, 1}, ["LockOn.LockSoundVol"] = {0, 1, 0.05},
+            ["LockOn.SSMargin"] = {0, 1, 0.01}, ["LockOn.MLConf"] = {0.2, 0.95, 0.05}, ["LockOn.MLMemory"] = {1, 10, 0.5},
+            ["LockOn.CurveReactMs"] = {0, 400, 10}, ["LockOn.CurveArc"] = {0, 1, 0.05}, ["LockOn.RcStrength"] = {0, 100, 5}, ["LockOn.RcRecovery"] = {0, 1, 0.05},
+            ["LockOn.VrBudget"] = {1, 40, 1},
             ["Esp.TeamColor"] = {1, NC, 1}, ["Esp.EnemyColor"] = {1, NC, 1}, ["Esp.LockedColor"] = {1, NC, 1}, ["Esp.NpcColor"] = {1, NC, 1},
             ["Esp.TextSize"] = {10, 20, 1}, ["Esp.Thickness"] = {1, 4, 0.5}, ["Esp.ChamFill"] = {0, 1, 0.05},
         }
@@ -1587,6 +1607,64 @@ local function BuildUI()
             C.number(sec, "Trigger", "MinConf", "Skip uncertain team verdicts below", 0, 0.9, 0.05)
             C.bool(sec, "Trigger", "HeadOnly", "Only fire when aimed at the head", tg("HeadOnly"))
         end
+    end)
+
+    -- ============ AIM UPGRADES: seven separate toggles (engine = State.AimU in part 2; every setting is a LockOn field, so it also shows in Settings > Advanced and is remembered) ============
+    safe("Aim upgrades", function()
+        local C, AU = State.AdvCore, State.AimU
+        if not (C and AU) then return end
+        local function tg(n) return "AU_" .. n end
+        local sec = UI:CreateSection(aimPage, "Aim upgrades  -  seven separate toggles", true)
+        UI:CreateInfo(sec, "Each upgrade is its own switch (1, 2, 4, 6 start ON; 3, 5, 7 start OFF). They only change which target YOUR camera follows and how YOUR camera moves; the only thing other players can see is your character turning to face the target. Upgrades 3, 5 and 7 work while the aim lock is ON.")
+        local function setT(l, t) if l.Text ~= t then l.Text = t end end
+        -- 1
+        C.bool(sec, "LockOn", "SmartScore", "1. Smart target score", tg("SmartScore"))
+        UI:CreateInfo(sec, "Scores each enemy on closeness to your crosshair, distance, low health, whether they look toward you, visibility and 'hurt me recently'. Sticky: keeps the current target until a rival scores clearly higher. Used when 'Target by' is SMART. (Damage you dealt cannot be seen from here, so it is not scored.)")
+        C.number(sec, "LockOn", "SSMargin", "Switch margin (rival must beat current by)", 0, 1, 0.01)
+        C.enum(sec, "LockOn", "SSPreset", "Weights preset", C.ENUMS.LockOn.SSPreset)
+        -- 2
+        C.bool(sec, "LockOn", "MoveLearn", "2. Movement learning", tg("MoveLearn"))
+        local lblMove = UI:CreateInfo(sec, "Learns strafe / stop-and-go from the target's recent sideways speed and leads the next reversal instead of a straight line. Only used once it is confident; needs lead (Predict or bullet speed) above 0.")
+        C.number(sec, "LockOn", "MLConf", "Confidence needed", 0.2, 0.95, 0.05)
+        C.number(sec, "LockOn", "MLMemory", "Memory", 1, 10, 0.5, " s")
+        -- 3
+        C.bool(sec, "LockOn", "AutoCal", "3. Auto bullet calibration", tg("AutoCal"))
+        local lblCal = UI:CreateInfo(sec, "When you click with a tool and a fast part appears near it, measures its speed (and drop, if it is physics-driven) and saves the average to that weapon's profile. Hitscan weapons show nothing, so it stays silent. Needs the lock ON and real-game testing.")
+        -- 4
+        C.bool(sec, "LockOn", "CurveAim", "4. Human-curve aim", tg("CurveAim"))
+        UI:CreateInfo(sec, "Camera follows an eased curve with a small sideways arc and a reaction delay on each NEW target, never past the target. Replaces the plain Smoothing slider while ON (OFF = your old smoothing, unchanged). Your character still turns to face the target at once.")
+        C.enum(sec, "LockOn", "CurveStyle", "Style", C.ENUMS.LockOn.CurveStyle)
+        C.number(sec, "LockOn", "CurveReactMs", "Reaction delay on a new target", 0, 400, 10, " ms")
+        C.number(sec, "LockOn", "CurveArc", "Arc size", 0, 1, 0.05)
+        -- 5
+        C.bool(sec, "LockOn", "RecoilComp", "5. Recoil compensation", tg("RecoilComp"))
+        UI:CreateInfo(sec, "While you hold fire with a tool, counters camera kick that did not come from your mouse. Camera only. Experimental: some games rebuild the camera every frame and may fight it.")
+        C.number(sec, "LockOn", "RcStrength", "Strength", 0, 100, 5, " %")
+        C.number(sec, "LockOn", "RcRecovery", "Recovery (0 = instant, 1 = soft)", 0, 1, 0.05)
+        -- 6
+        C.bool(sec, "LockOn", "VisRay", "6. Visibility raycast", tg("VisRay"))
+        UI:CreateInfo(sec, "Raycasts from your camera to head, torso, root and limbs (ignores you, hats, see-through and non-solid parts) and aims at a part you can actually see. Walls: with the 'Wall check' setting ON hidden players are skipped; OFF still aims through walls at your preferred part.")
+        C.enum(sec, "LockOn", "VrPart", "Part preference (when 'Aim at' is Auto)", C.ENUMS.LockOn.VrPart)
+        C.number(sec, "LockOn", "VrBudget", "Max raycasts per frame (cached 0.1 s)", 1, 40, 1)
+        -- 7
+        C.bool(sec, "LockOn", "AutoTune", "7. Auto-tune stats", tg("AutoTune"))
+        local lblTune = UI:CreateInfo(sec, "Counts, on your side only: time on a target, time aimed within 2 degrees, time to acquire, and your own clicks while locked (no hit claims). Every 60 s of lock activity it suggests a setting.")
+        local ap = UI:CreateButton(sec, "Apply suggestion", Config.Colors.Accent)
+        table.insert(State.Connections, ap.MouseButton1Click:Connect(function()
+            local okA, res = pcall(AU.Apply)
+            Notify((okA and res) and "Suggestion applied" or "No suggestion waiting")
+        end))
+        C.bool(sec, "LockOn", "ATApply", "Apply suggestions automatically", tg("ATApply"))
+        task.spawn(function()
+            while State.Active and sec.Parent do
+                pcall(function()
+                    setT(lblMove, "2. " .. AU.St.Move)
+                    setT(lblCal, "3. " .. AU.St.Cal)
+                    setT(lblTune, "7. " .. AU.St.Tune)
+                end)
+                task.wait(0.5)
+            end
+        end)
     end)
 
     safe("Spin, Black hole", function()
@@ -2105,6 +2183,179 @@ local function BuildUI()
             C.bool(sec, "SafeNet", "Enabled", "Safe net on", tg("SafeEnabled"))
             C.bool(sec, "SafeNet", "Auto", "Safe net acts by itself when something is clearly wrong", tg("SafeAuto"))
             C.bool(sec, "SafeNet", "StopMoves", "Safe net also stops Fly / Spin when it acts", tg("SafeStop"))
+        end)
+    end)
+
+    -- ============ WAYPOINTS TAB (Movement > Waypoints) ============
+    safe("Waypoints tab", function()
+        local W = State.Waypoints
+        local page = State.Pages.Waypoints
+        if type(W) ~= "table" or not page then return end
+        local sec = UI:CreateSection(page, "Waypoints  -  save spots and teleport back to them", true)
+        UI:CreateInfo(sec, "Your character position replicates: EVERYONE sees you teleport or glide. Waypoints are saved per game and survive reloads and restarts (max 30 per game).")
+        local nameBox = UI:CreateTextBox(sec, "Name for Save / Rename  (blank Save = Spot N)")
+        local sb = UI:CreateButton(sec, "Save waypoint here", Config.Colors.Accent)
+        table.insert(State.Connections, sb.MouseButton1Click:Connect(function()
+            if W.Save(nameBox.Text) then nameBox.Text = "" end
+        end))
+        local bb = UI:CreateButton(sec, "Return to previous spot", Config.Colors.Header)
+        table.insert(State.Connections, bb.MouseButton1Click:Connect(function() pcall(W.Back) end))
+        local nb = UI:CreateButton(sec, "TP to next waypoint", Config.Colors.Header)
+        table.insert(State.Connections, nb.MouseButton1Click:Connect(function() pcall(W.Step, 1) end))
+        local pb = UI:CreateButton(sec, "TP to previous waypoint", Config.Colors.Header)
+        table.insert(State.Connections, pb.MouseButton1Click:Connect(function() pcall(W.Step, -1) end))
+        local xb = UI:CreateButton(sec, "Cancel glide", Config.Colors.Header)
+        table.insert(State.Connections, xb.MouseButton1Click:Connect(function() W.Cancel() end))
+        local cb = UI:CreateButton(sec, "Clear all (this game)", Config.Colors.Danger)
+        table.insert(State.Connections, cb.MouseButton1Click:Connect(function() pcall(W.Clear) end))
+        local info = UI:CreateInfo(sec, "")
+
+        local ssec = UI:CreateSection(page, "Waypoint settings", true)
+        local styleOpt = UI:CreateOption(ssec, "Teleport style: " .. W.Style, function()
+            W.Style = (W.Style == "Glide") and "Instant" or "Glide"
+            W.SaveCfg()
+        end)
+        UI:CreateSlider(ssec, "Glide speed", 50, 500, W.Speed, function(v) W.Speed = v W.SaveCfg() end, function(v) return v .. " studs/s" end, true)
+        UI:CreateToggle(ssec, "WaypointAutoDeath", "Auto-save a waypoint on death (\"Death spot\")", W.AutoDeath, function(v)
+            W.AutoDeath = v and true or false
+            State.Toggles.WaypointAutoDeath:Set(W.AutoDeath)
+            W.SaveCfg()
+        end)
+        UI:CreateKeybind(ssec, "Save waypoint key", W.Keys.Save, function(k) W.Keys.Save = k W.KeyT = os.clock() end)
+        UI:CreateKeybind(ssec, "Next waypoint key", W.Keys.Next, function(k) W.Keys.Next = k W.KeyT = os.clock() end)
+        UI:CreateKeybind(ssec, "Previous waypoint key", W.Keys.Prev, function(k) W.Keys.Prev = k W.KeyT = os.clock() end)
+        UI:CreateKeybind(ssec, "Return to previous spot key", W.Keys.Back, function(k) W.Keys.Back = k W.KeyT = os.clock() end)
+
+        local lsec = UI:CreateSection(page, "Saved waypoints (this game)", true)
+        local listFrame = Create("Frame", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = lsec})
+        Create("UIListLayout", {Parent = listFrame, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder})
+        local labels, shownRev = {}, -1
+        local refreshRoute
+        local function refresh()
+            shownRev = W.Rev
+            if refreshRoute then refreshRoute() end
+            for _, c in ipairs(listFrame:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+            labels = {}
+            for i, e in ipairs(W.List()) do
+                local row = Card(listFrame, 36)
+                row.LayoutOrder = i
+                labels[i] = {Create("TextLabel", {Parent = row, Size = UDim2.new(1, -186, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = e.name, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}), e.name}
+                local tpb = SmallButton(row, "TP", Config.Colors.Accent, -176, 40)
+                local rnb = SmallButton(row, "Rename", Config.Colors.Header, -132, 56)
+                local dlb = SmallButton(row, "Delete", Config.Colors.Danger, -72, 62)
+                tpb.MouseButton1Click:Connect(function() pcall(W.Tp, i) end)
+                rnb.MouseButton1Click:Connect(function()
+                    if not W.Rename(i, nameBox.Text) then Notify("Type the new name in the name box first") return end
+                    nameBox.Text = ""
+                end)
+                dlb.MouseButton1Click:Connect(function() W.Delete(i) end)
+            end
+        end
+        refresh()
+        -- ----- ROUTE -----
+        local rsec = UI:CreateSection(page, "Route  -  play waypoints in order", true)
+        UI:CreateInfo(rsec, "Honest note: a route moves your real character, so other players see you move along it. Steps point at waypoints by id (renaming is safe; a deleted waypoint is skipped). The route stops on death unless 'Resume after respawn' is on, and on Panic.")
+        local slotBtn = UI:CreateButton(rsec, "Route slot: Route 1  (click to switch)", Config.Colors.Header)
+        table.insert(State.Connections, slotBtn.MouseButton1Click:Connect(function() W.RouteSlot() refresh() end))
+        local renSlot = UI:CreateButton(rsec, "Rename this route slot (uses the name box above)", Config.Colors.Header)
+        table.insert(State.Connections, renSlot.MouseButton1Click:Connect(function()
+            if W.RouteRename(nameBox.Text) then nameBox.Text = "" else Notify("Type the new route name in the name box first") end
+        end))
+        local pickId
+        local function pickEntry()
+            local list = W.List()
+            for _, e in ipairs(list) do if e.id == pickId then return e, list end end
+            return list[1], list
+        end
+        local pickOpt = UI:CreateOption(rsec, "Waypoint to add: -", function()
+            local cur, list = pickEntry()
+            if not cur then return end
+            for i, e in ipairs(list) do if e.id == cur.id then pickId = list[i % #list + 1].id end end
+        end)
+        local addB = UI:CreateButton(rsec, "Add waypoint to route", Config.Colors.Accent)
+        table.insert(State.Connections, addB.MouseButton1Click:Connect(function()
+            local cur = pickEntry()
+            if not cur then Notify("Save a waypoint first") return end
+            W.RouteAdd(cur.id) refresh()
+        end))
+        local addAllB = UI:CreateButton(rsec, "Add all waypoints", Config.Colors.Header)
+        table.insert(State.Connections, addAllB.MouseButton1Click:Connect(function() W.RouteAddAll() refresh() end))
+        local clrRB = UI:CreateButton(rsec, "Clear route", Config.Colors.Danger)
+        table.insert(State.Connections, clrRB.MouseButton1Click:Connect(function() W.RouteClear() refresh() end))
+        local stepFrame = Create("Frame", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = rsec})
+        Create("UIListLayout", {Parent = stepFrame, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder})
+        refreshRoute = function()
+            for _, c in ipairs(stepFrame:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+            local names = {}
+            for _, e in ipairs(W.List()) do names[e.id] = e.name end
+            for i, s in ipairs(W.RouteSteps()) do
+                local row = Card(stepFrame, 66)
+                row.LayoutOrder = i
+                Create("TextLabel", {Parent = row, Size = UDim2.new(1, -212, 0, 26), Position = UDim2.new(0, 10, 0, 5), BackgroundTransparency = 1, Text = i .. ". " .. (names[s.id] or "(deleted waypoint)"), TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd})
+                local ub = SmallButton(row, "Move up", Config.Colors.Header, -200, 58)
+                ub.Position = UDim2.new(1, -200, 0, 5)
+                local db = SmallButton(row, "Move down", Config.Colors.Header, -136, 70)
+                db.Position = UDim2.new(1, -136, 0, 5)
+                local rb = SmallButton(row, "Remove", Config.Colors.Danger, -62, 56)
+                rb.Position = UDim2.new(1, -62, 0, 5)
+                Create("TextLabel", {Parent = row, Size = UDim2.new(0, 130, 0, 26), Position = UDim2.new(0, 10, 0, 35), BackgroundTransparency = 1, Text = "Wait after arriving (s):", TextColor3 = Config.Colors.TextDark, TextSize = 11, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left})
+                local mb = SmallButton(row, "-", Config.Colors.Header, 0, 28)
+                mb.Position = UDim2.new(0, 142, 0, 35)
+                local box = Create("TextBox", {Parent = row, Size = UDim2.new(0, 50, 0, 26), Position = UDim2.new(0, 174, 0, 35), BackgroundColor3 = Config.Colors.Header, Text = tostring(s.wait), TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Code, ClearTextOnFocus = false})
+                Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = box})
+                local pb2 = SmallButton(row, "+", Config.Colors.Header, 0, 28)
+                pb2.Position = UDim2.new(0, 228, 0, 35)
+                local sbtn = SmallButton(row, "Style: " .. s.style, Config.Colors.Header, 0, 124)
+                sbtn.Position = UDim2.new(0, 262, 0, 35)
+                ub.MouseButton1Click:Connect(function() W.RouteMove(i, -1) refresh() end)
+                db.MouseButton1Click:Connect(function() W.RouteMove(i, 1) refresh() end)
+                rb.MouseButton1Click:Connect(function() W.RouteRemove(i) refresh() end)
+                mb.MouseButton1Click:Connect(function() W.RouteWait(i, s.wait - 1) refresh() end)
+                pb2.MouseButton1Click:Connect(function() W.RouteWait(i, s.wait + 1) refresh() end)
+                sbtn.MouseButton1Click:Connect(function() W.RouteStyle(i) refresh() end)
+                box.FocusLost:Connect(function()
+                    if not W.RouteWait(i, box.Text) then box.Text = tostring(s.wait) end
+                    refresh()
+                end)
+            end
+        end
+        refreshRoute()
+        local playB = UI:CreateButton(rsec, "Play route", Config.Colors.Accent)
+        table.insert(State.Connections, playB.MouseButton1Click:Connect(function() pcall(W.RouteToggle) end))
+        local routeStatus = UI:CreateInfo(rsec, "route: idle")
+        local rOpts = {}
+        for _, o in ipairs({{"loop", "Loop route"}, {"pingpong", "Ping-pong (forward then back)"}, {"random", "Random order"}, {"nearest", "Start from nearest step"}, {"resume", "Resume after respawn"}}) do
+            rOpts[#rOpts + 1] = {o[1], o[2], UI:CreateOption(rsec, o[2] .. ": OFF", function()
+                local d0 = W.RouteData()
+                W.RouteSet(o[1], not d0[o[1]])
+            end)}
+        end
+        UI:CreateSlider(rsec, "Global speed multiplier (glide speed and waits)", 25, 400, math.floor(W.RouteData().mult * 100 + 0.5), function(v) W.RouteSet("mult", v / 100) end, function(v) return string.format("%.2fx", v / 100) end, true)
+        UI:CreateKeybind(rsec, "Play / stop route key", W.Keys.Route, function(k) W.Keys.Route = k W.KeyT = os.clock() end)
+        task.spawn(function()
+            while State.Active do
+                if page.Visible then
+                    pcall(function()
+                        if shownRev ~= W.Rev then refresh() end
+                        local list = W.List()
+                        for i, l in ipairs(labels) do
+                            local e = list[i]
+                            if e then l[1].Text = e.name .. (e.dist and ("   " .. math.floor(e.dist + 0.5) .. " studs") or "") end
+                        end
+                        styleOpt.Text = "Teleport style: " .. W.Style
+                        cb.Text = (os.clock() - W.ClearArm <= 3) and "Click again to confirm: clear ALL (this game)" or "Clear all (this game)"
+                        local rdn = W.RouteData()
+                        slotBtn.Text = "Route slot: " .. rdn.slots[rdn.cur].name .. "  (click to switch)"
+                        local pe = pickEntry()
+                        pickOpt.Text = "Waypoint to add: " .. (pe and pe.name or "none saved")
+                        playB.Text = W.Route.Playing and "Stop route" or "Play route"
+                        routeStatus.Text = "route: " .. tostring(W.Route.Status)
+                        for _, o in ipairs(rOpts) do o[3].Text = o[2] .. ": " .. (rdn[o[1]] and "ON" or "OFF") end
+                        info.Text = ("%d / 30 saved in this game  |  previous spot: %s  |  %s"):format(#list, W.Prev and "set" or "none", W.Gliding and "gliding..." or "idle")
+                    end)
+                end
+                task.wait(0.4)
+            end
         end)
     end)
 

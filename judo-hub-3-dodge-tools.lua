@@ -1909,6 +1909,7 @@ local function StopAll()
     stop(function() SessionNote("PANIC: all loops stopped") end)
     stop(StopLockOn) stop(StopLockEsp) stop(StopTeamScan) stop(StopVisuals) stop(StopDodge) stop(StopInvis)
     stop(function() if F.Freecam and F.Freecam.Enabled and SetFreecam then SetFreecam(false) end end) -- give the camera back too
+    stop(function() local w = State.Waypoints if w and w.Cancel then w.Cancel() end end) -- waypoint glide
     stop(function() local sn = State.SafeNet if sn and sn.Enabled then sn.Check(true) end end) -- if a stopped feature left you in the void / a wall, put you back
     Notify(("Panic: stopped all troll loops (%d steps)"):format(n))
 end
@@ -2591,6 +2592,554 @@ function RemoteFirer.Fire(remote, packed)
     end
 end
 
+-- ===== WAYPOINTS: save spots (per game / PlaceId) and teleport back to them =====
+-- Saved in State.Store.waypoints[tostring(PlaceId)] = {{name=, x=, y=, z=, ry=}, ...} (numbers only, max 30; survives reloads / restarts).
+-- TP moves your REAL HumanoidRootPart (hrp:PivotTo), so EVERYONE sees you teleport. Style "Instant" or "Glide" (Gen-guarded loop at
+-- Speed studs/s; stops on death / respawn / Panic / StopAll / unload). "Previous spot" remembers where you were before the last TP.
+-- Optional: AutoDeath saves one "Death spot" slot (overwritten) when you die. Keys (default none): Save, Next, Prev, Back.
+-- API: State.Waypoints.Save(name?, silent?) -> index | .Tp(i) -> bool | .List() -> {{name,x,y,z,ry,dist}} | .Delete(i) | .Rename(i, name) | .Back() | .Step(+1/-1) | .Clear() | .Cancel()
+do
+    local W = {Style = "Instant", Speed = 150, AutoDeath = false, Gen = 0, Idx = 0, Prev = nil, Gliding = false, ClearArm = 0, Rev = 0, KeyT = 0,
+        Keys = {Save = Enum.KeyCode.Unknown, Next = Enum.KeyCode.Unknown, Prev = Enum.KeyCode.Unknown, Back = Enum.KeyCode.Unknown, Route = Enum.KeyCode.Unknown}}
+    State.Waypoints = W
+    local R = {Gen = 0, Playing = false, Status = "idle"}
+    W.Route = R
+    local MAXN = 30
+    local CFG_KEYS = {"Style", "Speed", "AutoDeath"}
+    StoreLoad("waypointCfg", W, CFG_KEYS)
+    if W.Style ~= "Glide" then W.Style = "Instant" end
+    W.Speed = math.clamp(W.Speed, 50, 500)
+    W.SaveCfg = function() StoreSave("waypointCfg", W, CFG_KEYS) end
+
+    local function finite(n) return type(n) == "number" and n == n and math.abs(n) < 1e7 end
+    local function valid(e) return type(e) == "table" and finite(e.x) and finite(e.y) and finite(e.z) end
+    local function round2(v) return math.floor(v * 100 + 0.5) / 100 end
+    local function trim(s) local t = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "") return t:sub(1, 40) end
+    local function cfOf(e) return CFrame.new(e.x, e.y, e.z) * CFrame.Angles(0, finite(e.ry) and e.ry or 0, 0) end
+    local function persist() W.Rev += 1 SaveStore() end
+    local function newId()
+        local seq = (tonumber(State.Store.waypointSeq) or 0) + 1
+        State.Store.waypointSeq = seq
+        return seq
+    end
+    -- the list for this game (create = make it if missing); broken entries from an old / hand-edited file are dropped
+    local function bucket(create)
+        local s = State.Store
+        if type(s.waypoints) ~= "table" then if not create then return nil end s.waypoints = {} end
+        local key = tostring(game.PlaceId)
+        local b = s.waypoints[key]
+        if type(b) ~= "table" then if not create then return nil end b = {} s.waypoints[key] = b end
+        for i = #b, 1, -1 do if not valid(b[i]) then table.remove(b, i) end end
+        for _, e in ipairs(b) do if type(e.id) ~= "number" then e.id = newId() end end
+        return b
+    end
+    local function nextName(b)
+        local mx = 0
+        for _, e in ipairs(b) do
+            local k = type(e.name) == "string" and tonumber(e.name:match("^Spot (%d+)$"))
+            if k and k > mx then mx = k end
+        end
+        return "Spot " .. (mx + 1)
+    end
+    local function entryFor(cf, name, isDeath)
+        local p = cf.Position
+        local _, ry = cf:ToOrientation()
+        return {id = newId(), name = name, x = round2(p.X), y = round2(p.Y), z = round2(p.Z), ry = round2(ry), d = isDeath and true or nil}
+    end
+
+    function W.Cancel() W.Gen += 1 W.Gliding = false R.Gen += 1 R.Playing = false end
+
+    function W.Save(name, silent)
+        local _, hrp = GetChar()
+        if not (hrp and hrp.Parent) then Notify("Waypoints: no character to save", "error") return nil end
+        local b = bucket(true)
+        if #b >= MAXN then Notify("Waypoints: this game already has " .. MAXN .. " (delete one first)", "error") return nil end
+        name = trim(name)
+        if name == "" then name = nextName(b) end
+        b[#b + 1] = entryFor(hrp.CFrame, name, false)
+        persist()
+        if not silent then Notify("Saved waypoint: " .. name, "success") end
+        return #b
+    end
+
+    local function saveDeath(cf)
+        local b = bucket(true)
+        local e = entryFor(cf, "Death spot", true)
+        for i, old in ipairs(b) do if old.d == true then e.id = old.id or e.id b[i] = e persist() return end end
+        if #b >= MAXN then return end
+        b[#b + 1] = e
+        persist()
+    end
+
+    function W.List()
+        local out = {}
+        local b = bucket(false)
+        if not b then return out end
+        local _, hrp = GetChar()
+        local here = hrp and hrp.Position
+        for i, e in ipairs(b) do
+            out[i] = {id = e.id, name = tostring(e.name), x = e.x, y = e.y, z = e.z, ry = e.ry or 0, dist = here and (Vector3.new(e.x, e.y, e.z) - here).Magnitude or nil}
+        end
+        return out
+    end
+
+    -- blocking glide of the real root toward cf at `speed` studs/s; ok() = keep going. Returns "done" | "cancelled" | "interrupted" (died / respawned)
+    local function glideTo(char, cf, speed, ok)
+        local rot = cf - cf.Position
+        while true do
+            local dt = math.min(RunService.Heartbeat:Wait(), 0.1)
+            if not State.Active or not ok() then return "cancelled" end
+            local c, r, h = GetChar()
+            if c ~= char or not (r and r.Parent) or not h or h.Health <= 0 then return "interrupted" end
+            local d = cf.Position - r.Position
+            local step = math.clamp(speed, 10, 2000) * dt
+            if d.Magnitude <= step then
+                r:PivotTo(cf)
+                r.AssemblyLinearVelocity = Vector3.zero
+                r.AssemblyAngularVelocity = Vector3.zero
+                return "done"
+            end
+            r:PivotTo(CFrame.new(r.Position + d.Unit * step) * rot)
+            r.AssemblyLinearVelocity = Vector3.zero
+        end
+    end
+    -- move to a CFrame the configured way (hrp already checked by the caller)
+    local function go(char, hrp, cf, label)
+        W.Cancel()
+        if W.Style ~= "Glide" then
+            hrp:PivotTo(cf)
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            Notify("Teleported to " .. label .. " (everyone sees you move)", "success")
+            return true
+        end
+        local gen = W.Gen
+        W.Gliding = true
+        task.spawn(function()
+            local reason = glideTo(char, cf, W.Speed, function() return W.Gen == gen end)
+            if W.Gen == gen then W.Gliding = false end
+            if reason == "done" then Notify("Glided to " .. label, "success")
+            elseif reason == "interrupted" then Notify("Waypoints: glide stopped (you died or respawned)") end
+        end)
+        Notify(("Gliding to %s at %d studs/s (everyone sees you move)"):format(label, W.Speed))
+        return true
+    end
+
+    local function liveChar()
+        local char, hrp, hum = GetChar()
+        if char and hrp and hrp.Parent and hum and hum.Health > 0 then return char, hrp end
+        Notify("Waypoints: no living character to teleport", "error")
+        return nil
+    end
+
+    function W.Tp(i)
+        local b = bucket(false)
+        local e = b and b[i]
+        if not valid(e) then Notify("Waypoints: that waypoint is gone", "error") return false end
+        local char, hrp = liveChar()
+        if not char then return false end
+        W.Prev = hrp.CFrame
+        W.Idx = i
+        return go(char, hrp, cfOf(e), tostring(e.name))
+    end
+
+    function W.Back()
+        if not W.Prev then Notify("Waypoints: no previous spot yet (teleport to a waypoint first)") return false end
+        local char, hrp = liveChar()
+        if not char then return false end
+        local target = W.Prev
+        W.Prev = hrp.CFrame -- pressing it again swaps back
+        return go(char, hrp, target, "your previous spot")
+    end
+
+    function W.Step(dir)
+        local b = bucket(false)
+        local n = b and #b or 0
+        if n == 0 then Notify("Waypoints: none saved in this game yet") return false end
+        local idx = W.Idx
+        if idx < 1 or idx > n then idx = dir > 0 and 0 or n + 1 end
+        return W.Tp((idx - 1 + (dir > 0 and 1 or -1)) % n + 1)
+    end
+
+    function W.Delete(i)
+        local b = bucket(false)
+        if not (b and b[i]) then return false end
+        table.remove(b, i)
+        if i <= W.Idx then W.Idx = math.max(0, W.Idx - 1) end
+        persist()
+        return true
+    end
+
+    function W.Rename(i, name)
+        local b = bucket(false)
+        name = trim(name)
+        if not (b and b[i]) or name == "" then return false end
+        b[i].name = name
+        persist()
+        return true
+    end
+
+    -- first call arms (3 s), second call within 3 s clears this game's waypoints
+    function W.Clear()
+        if os.clock() - W.ClearArm <= 3 then
+            W.ClearArm = 0
+            local s = State.Store
+            if type(s.waypoints) == "table" then s.waypoints[tostring(game.PlaceId)] = nil end
+            W.Idx = 0
+            persist()
+            Notify("Waypoints: cleared this game's waypoints", "success")
+            return true
+        end
+        W.ClearArm = os.clock()
+        Notify("Click Clear again within 3 s to delete ALL waypoints in this game")
+        return false
+    end
+
+    -- ===== ROUTE: play a list of waypoint steps one after another (3 named slots per game) =====
+    -- State.Store.routes[tostring(PlaceId)] = {cur = 1..3, slots = {{name=, steps = {{id=, wait=, style="Default"|"Instant"|"Glide"}}} x3},
+    -- loop, pingpong, random, nearest, resume (booleans), mult (0.25..4)}. Steps point at waypoint ids, so renaming never breaks a route.
+    -- One Gen-guarded loop (R.Gen) plays it; Panic / StopAll / unload / Stop end it. Your REAL character moves, so everyone sees it.
+    local MAXSTEPS = 100
+    local function routeData()
+        local s = State.Store
+        if type(s.routes) ~= "table" then s.routes = {} end
+        local key = tostring(game.PlaceId)
+        local rd = s.routes[key]
+        if type(rd) ~= "table" then rd = {} s.routes[key] = rd end
+        if type(rd.slots) ~= "table" then rd.slots = {} end
+        for i = 1, 3 do
+            local sl = rd.slots[i]
+            if type(sl) ~= "table" then sl = {} rd.slots[i] = sl end
+            if type(sl.name) ~= "string" or sl.name == "" then sl.name = "Route " .. i end
+            if type(sl.steps) ~= "table" then sl.steps = {} end
+        end
+        if type(rd.cur) ~= "number" or rd.cur < 1 or rd.cur > 3 then rd.cur = 1 end
+        rd.cur = math.floor(rd.cur)
+        for _, k in ipairs({"loop", "pingpong", "random", "nearest"}) do if type(rd[k]) ~= "boolean" then rd[k] = false end end
+        if type(rd.resume) ~= "boolean" then rd.resume = true end
+        if type(rd.mult) ~= "number" or rd.mult ~= rd.mult then rd.mult = 1 end
+        rd.mult = math.clamp(rd.mult, 0.25, 4)
+        return rd
+    end
+    local function curSteps()
+        local rd = routeData()
+        local st = rd.slots[rd.cur].steps
+        for i = #st, 1, -1 do
+            local s = st[i]
+            if type(s) ~= "table" or type(s.id) ~= "number" then
+                table.remove(st, i)
+            else
+                if type(s.wait) ~= "number" or s.wait ~= s.wait then s.wait = 2 end
+                s.wait = math.clamp(s.wait, 0, 300)
+                if s.style ~= "Instant" and s.style ~= "Glide" then s.style = "Default" end
+            end
+        end
+        return st, rd
+    end
+    local function findById(b, id)
+        if type(b) ~= "table" then return nil end
+        for i, e in ipairs(b) do if e.id == id then return e, i end end
+        return nil
+    end
+    W.RouteData = routeData
+    function W.RouteSteps() local st = curSteps() return st end
+
+    function W.RouteAdd(id)
+        local st = curSteps()
+        if type(id) ~= "number" then return false end
+        if #st >= MAXSTEPS then Notify("Route: max " .. MAXSTEPS .. " steps", "error") return false end
+        st[#st + 1] = {id = id, wait = 2, style = "Default"}
+        persist()
+        return true
+    end
+    function W.RouteAddAll()
+        local b = bucket(false)
+        local st = curSteps()
+        if not b or #b == 0 then Notify("Route: no waypoints saved in this game yet") return false end
+        for _, e in ipairs(b) do
+            if #st >= MAXSTEPS then break end
+            st[#st + 1] = {id = e.id, wait = 2, style = "Default"}
+        end
+        persist()
+        return true
+    end
+    function W.RouteMove(i, dir)
+        local st = curSteps()
+        local j = i + (dir < 0 and -1 or 1)
+        if not (st[i] and st[j]) then return false end
+        st[i], st[j] = st[j], st[i]
+        persist()
+        return true
+    end
+    function W.RouteRemove(i)
+        local st = curSteps()
+        if not st[i] then return false end
+        table.remove(st, i)
+        persist()
+        return true
+    end
+    function W.RouteClear()
+        local rd = routeData()
+        rd.slots[rd.cur].steps = {}
+        persist()
+        return true
+    end
+    function W.RouteWait(i, v)
+        local st = curSteps()
+        v = tonumber(v)
+        if not (st[i] and v and v == v) then return false end
+        st[i].wait = math.floor(math.clamp(v, 0, 300) * 10 + 0.5) / 10
+        persist()
+        return true
+    end
+    function W.RouteStyle(i)
+        local s = curSteps()[i]
+        if not s then return false end
+        s.style = (s.style == "Default") and "Instant" or ((s.style == "Instant") and "Glide" or "Default")
+        persist()
+        return true
+    end
+    function W.RouteSet(k, v)
+        local rd = routeData()
+        if k == "mult" then
+            v = tonumber(v)
+            if not v or v ~= v then return false end
+            rd.mult = math.clamp(v, 0.25, 4)
+        elseif k == "loop" or k == "pingpong" or k == "random" or k == "nearest" or k == "resume" then
+            rd[k] = v and true or false
+        else
+            return false
+        end
+        persist()
+        return true
+    end
+    function W.RouteStop(quiet)
+        local was = R.Playing
+        R.Gen += 1
+        R.Playing = false
+        if was then
+            R.Status = "stopped"
+            if not quiet then Notify("Route stopped") end
+        end
+    end
+    function W.RouteSlot()
+        W.RouteStop(true)
+        local rd = routeData()
+        rd.cur = rd.cur % 3 + 1
+        persist()
+        return rd.slots[rd.cur].name
+    end
+    function W.RouteRename(name)
+        name = trim(name)
+        if name == "" then return false end
+        local rd = routeData()
+        rd.slots[rd.cur].name = name
+        persist()
+        return true
+    end
+
+    local function routeAlive(gen) return State.Active and R.Gen == gen end
+    local function liveNow()
+        local c, r, h = GetChar()
+        if c and r and r.Parent and h and h.Health > 0 then return c, r end
+        return nil
+    end
+    local function waitRespawn(gen)
+        local t0 = os.clock()
+        while routeAlive(gen) and os.clock() - t0 < 60 do
+            local c, r = liveNow()
+            if c then return c, r end
+            R.Status = "waiting for respawn"
+            task.wait(0.25)
+        end
+        return nil
+    end
+    -- go to one step and wait there; "ok" = done, "skip" = waypoint was deleted, "stop" = route ends
+    local function visit(gen, rd, step, k, n)
+        local b = bucket(false)
+        local e = findById(b, step.id)
+        if not e then return "skip" end
+        local name = tostring(e.name)
+        local cf = cfOf(e)
+        while routeAlive(gen) do
+            local char, hrp = liveNow()
+            if not char then
+                if not rd.resume then Notify("Route stopped: your character is gone", "error") return "stop" end
+                char, hrp = waitRespawn(gen)
+                if not char then
+                    if routeAlive(gen) then Notify("Route stopped: no character came back", "error") end
+                    return "stop"
+                end
+                task.wait(0.5)
+                char, hrp = liveNow()
+            end
+            if char then
+                local style = (step.style == "Glide" or step.style == "Instant") and step.style or W.Style
+                R.Status = ("step %d/%d -> %s (moving)"):format(k, n, name)
+                local res = "done"
+                if style == "Glide" then
+                    res = glideTo(char, cf, math.clamp(W.Speed * rd.mult, 10, 2000), function() return routeAlive(gen) end)
+                else
+                    hrp:PivotTo(cf)
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.AssemblyAngularVelocity = Vector3.zero
+                end
+                if res == "cancelled" then return "stop" end
+                if res == "done" then
+                    local died = false
+                    local t0 = os.clock()
+                    while routeAlive(gen) do
+                        local rem = step.wait / rd.mult - (os.clock() - t0)
+                        if rem <= 0 then break end
+                        R.Status = ("step %d/%d -> %s (waiting %.1fs)"):format(k, n, name, rem)
+                        if not liveNow() then died = true break end
+                        task.wait(0.1)
+                    end
+                    if not routeAlive(gen) then return "stop" end
+                    if not died then return "ok" end
+                end
+                if not rd.resume then Notify("Route stopped: you died or respawned", "error") return "stop" end
+            end
+        end
+        return "stop"
+    end
+    local function runRoute(gen, snap, rd)
+        local n = #snap
+        local startK = 1
+        if rd.nearest and not rd.random then
+            local _, r = liveNow()
+            local b = bucket(false)
+            if r and b then
+                local best
+                for k, s in ipairs(snap) do
+                    local e = findById(b, s.id)
+                    if e then
+                        local d = (Vector3.new(e.x, e.y, e.z) - r.Position).Magnitude
+                        if not best or d < best then best, startK = d, k end
+                    end
+                end
+            end
+        end
+        local first, reason = true, "finished"
+        while routeAlive(gen) do
+            local seq = {}
+            if rd.random then
+                for i = 1, n do seq[i] = i end
+                for i = n, 2, -1 do local j = math.random(i) seq[i], seq[j] = seq[j], seq[i] end
+            else
+                for i = first and startK or (rd.pingpong and 2 or 1), n do seq[#seq + 1] = i end
+                if rd.pingpong then for i = n - 1, 1, -1 do seq[#seq + 1] = i end end
+                if #seq == 0 then seq[1] = n end
+            end
+            first = false
+            local did = false
+            for _, k in ipairs(seq) do
+                local res = visit(gen, rd, snap[k], k, n)
+                if res == "stop" then reason = "stopped" break end
+                if res == "ok" then did = true end
+                task.wait() -- always yield at least once per step (no freeze with 0 s waits)
+            end
+            if reason == "stopped" then break end
+            if not did then reason = "no valid waypoints" break end
+            if not rd.loop then break end
+        end
+        if R.Gen == gen then
+            R.Playing = false
+            R.Status = reason
+            if reason == "finished" then Notify("Route finished", "success")
+            elseif reason ~= "stopped" then Notify("Route: " .. reason, "error") end
+        end
+    end
+    function W.RoutePlay()
+        if R.Playing then return true end
+        local st, rd = curSteps()
+        if #st == 0 then Notify("Route: add some steps first", "error") return false end
+        local char, hrp = liveChar()
+        if not char then return false end
+        local snap = {}
+        for i, s in ipairs(st) do snap[i] = {id = s.id, wait = s.wait, style = s.style} end
+        W.Cancel() -- also ends any glide
+        local gen = R.Gen
+        R.Playing = true
+        R.Status = "starting"
+        W.Prev = hrp.CFrame
+        Notify("Route playing (everyone sees you move along it)")
+        task.spawn(function()
+            local ok, err = pcall(runRoute, gen, snap, rd)
+            if not ok then
+                warn("[Judo Hub] route error: " .. tostring(err))
+                if R.Gen == gen then R.Playing = false R.Status = "error" end
+            end
+        end)
+        return true
+    end
+    function W.RouteToggle()
+        if R.Playing then W.RouteStop() return false end
+        return W.RoutePlay()
+    end
+
+    -- self-test helper: swaps in a 2-step route (0.5 s waits) over the "__test" / "__test2" waypoints, plays it; false restores everything
+    local routeBackup
+    function W.RouteTest(on)
+        if on then
+            local b = bucket(false)
+            local a, c
+            for _, e in ipairs(b or {}) do
+                if e.name == "__test" then a = e elseif e.name == "__test2" then c = e end
+            end
+            if not (a and c) then return false end
+            local rd = routeData()
+            local sl = rd.slots[rd.cur]
+            routeBackup = {steps = sl.steps, slot = rd.cur, loop = rd.loop, pingpong = rd.pingpong, random = rd.random, nearest = rd.nearest, mult = rd.mult}
+            sl.steps = {{id = a.id, wait = 0.5, style = "Instant"}, {id = c.id, wait = 0.5, style = "Instant"}}
+            rd.loop, rd.pingpong, rd.random, rd.nearest, rd.mult = false, false, false, false, 1
+            return W.RoutePlay()
+        end
+        W.RouteStop(true)
+        if routeBackup then
+            local rd = routeData()
+            local bk = routeBackup
+            routeBackup = nil
+            rd.slots[bk.slot].steps = bk.steps
+            rd.loop, rd.pingpong, rd.random, rd.nearest, rd.mult = bk.loop, bk.pingpong, bk.random, bk.nearest, bk.mult
+            persist()
+        end
+        return true
+    end
+
+    -- auto-save on death (default off): the root is still there when Died fires
+    local function hookChar(char)
+        task.spawn(function()
+            local hum = char:WaitForChild("Humanoid", 10)
+            if not hum then return end
+            hum.Died:Connect(function()
+                if not (State.Active and W.AutoDeath) then return end
+                local r = char:FindFirstChild("HumanoidRootPart")
+                if r and r.Position.Y > workspace.FallenPartsDestroyHeight + 50 then pcall(saveDeath, r.CFrame) end
+            end)
+        end)
+    end
+    local lpW = Players.LocalPlayer
+    if lpW then
+        table.insert(State.Connections, lpW.CharacterAdded:Connect(hookChar))
+        if lpW.Character then hookChar(lpW.Character) end
+    end
+
+    -- optional hotkeys (all default to none; set from the Waypoints tab)
+    table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input, gpe)
+        if gpe or State.Rebinding or not State.Active then return end
+        if os.clock() - W.KeyT < 0.4 then return end -- the key that was just bound must not also fire
+        local k = input.KeyCode
+        if k == Enum.KeyCode.Unknown or UserInputService:GetFocusedTextBox() then return end
+        local K = W.Keys
+        if k == K.Save then pcall(W.Save)
+        elseif k == K.Next then pcall(W.Step, 1)
+        elseif k == K.Prev then pcall(W.Step, -1)
+        elseif k == K.Back then pcall(W.Back)
+        elseif k == K.Route then pcall(W.RouteToggle) end
+    end))
+end
+
 -- SELF-TEST HOOK: lets a separate test script switch every solo-testable feature on and off and read the result.
 -- It only exposes the hub's own tables to your own executor session (getgenv); nothing here runs by itself.
 do
@@ -2614,6 +3163,18 @@ do
         {"Dodge", flip(ToggleDodge), flip(ToggleDodge)},
         {"DodgeTrainer", flip(ToggleDodgeTrainer), flip(ToggleDodgeTrainer)},
         {"SafeReturn", function() State.SafeAPI.Return() end, function() State.SafeAPI.Check(false) end},
+        {"Waypoints", function()
+            local W = State.Waypoints
+            local i = W.Save("__test", true)
+            W.Save("__test2", true)
+            if i then local st = W.Style W.Style = "Instant" W.Tp(i) W.Style = st end
+            W.RouteTest(true)
+        end, function()
+            local W = State.Waypoints
+            W.RouteTest(false)
+            local list = W.List()
+            for i = #list, 1, -1 do if list[i].name == "__test" or list[i].name == "__test2" then W.Delete(i) end end
+        end},
         {"Invisibility", flip(ToggleInvis), flip(ToggleInvis)},
         {"TornadoSpin", flip(ToggleSpin), flip(ToggleSpin)},
         {"Stabilizer", flip(ToggleStabilizer), flip(ToggleStabilizer)},

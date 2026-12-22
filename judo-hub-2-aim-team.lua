@@ -602,6 +602,595 @@ local function LockAllowed(L, pl)
     return true
 end
 
+-- ===== AIM UPGRADES (State.AimU) =====
+-- Seven separate toggles (all fields live on State.Features.LockOn, so Settings > Advanced lists and saves them):
+--   SmartScore, MoveLearn, AutoCal, CurveAim, RecoilComp, VisRay, AutoTune.  Runtime state lives in State.AimU (not in L, so it never shows as a setting).
+-- Everything here only changes YOUR camera / which target is picked; the character-facing of the lock is the only part other players can see.
+do
+    local AU = {}
+    State.AimU = AU
+    local L0 = State.Features.LockOn
+    local function def(k, v) if L0[k] == nil then L0[k] = v end end
+    def("SmartScore", true)     -- 1: weighted target score with a switch margin (applies when "Target by" = SMART)
+    def("SSMargin", 0.25)       --    a rival must beat the current target by this fraction before the lock switches
+    def("SSPreset", "Balanced") --    Balanced | Threat | Closest
+    def("MoveLearn", true)      -- 2: learn strafe / stop-and-go patterns and lead the next reversal
+    def("MLConf", 0.55)         --    confidence needed before the learned pattern replaces straight-line lead
+    def("MLMemory", 4)          --    seconds of movement remembered per target
+    def("AutoCal", false)       -- 3: measure projectile speed / drop from your own shots (needs the lock ON)
+    def("CurveAim", true)       -- 4: human-curve camera path instead of the plain smoothing
+    def("CurveStyle", "Snappy") --    Smooth | Snappy | Pro
+    def("CurveReactMs", 60)     --    reaction delay (ms) when a NEW target is acquired
+    def("CurveArc", 0.35)       --    0..1 size of the small sideways arc
+    def("RecoilComp", false)    -- 5: counter camera kick while you fire (camera only)
+    def("RcStrength", 70)       --    0..100 % of the measured kick that is countered
+    def("RcRecovery", 0.4)      --    0..1 how softly the counter is applied (0 = instantly)
+    def("VisRay", true)         -- 6: raycast visibility per body part, pick the part by preference
+    def("VrPart", "Head")       --    Head | Torso | Exposed   (used when "Aim at" is Auto)
+    def("VrBudget", 6)          --    max raycasts per frame (results cached 0.1 s)
+    def("AutoTune", false)      -- 7: track lock stats and suggest settings every 60 s of activity
+    def("ATApply", false)       --    apply the suggestion automatically
+
+    AU.rays = 6
+    AU.St = {Cal = "calibration: off", Tune = "auto-tune: off", Move = "movement learning: waiting for a target"}
+    AU.CalStats = {}
+    AU.Sug = nil
+    local function auSet(k, v)
+        local C = State.AdvCore
+        local ok = false
+        if C and C.set then ok = pcall(C.set, "LockOn", k, v) end
+        if not ok then L0[k] = v end
+    end
+
+    -- ---------- 1. SMART TARGET SCORE (higher = better) ----------
+    local WP = {
+        Balanced = {c = 0.30, d = 0.20, h = 0.15, a = 0.15, v = 0.15, r = 0.05},
+        Threat = {c = 0.15, d = 0.15, h = 0.05, a = 0.40, v = 0.10, r = 0.15},
+        Closest = {c = 0.15, d = 0.50, h = 0.05, a = 0.05, v = 0.15, r = 0.10},
+    }
+    AU.Score = function(L, pl, tChar, tHum, sd, dist, myPos, vis, nowT)
+        local w = WP[L.SSPreset] or WP.Balanced
+        local c = 1 - math.min(sd / math.max(L.Fov, 1), 1)
+        local d = 1 / (1 + dist / 60)
+        local h = 1 - math.clamp(tHum.Health / math.max(tHum.MaxHealth, 1), 0, 1)
+        local a = 0
+        local hrp = tChar:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local to = myPos - hrp.Position
+            local m = to.Magnitude
+            if m > 1 then a = math.clamp((hrp.CFrame.LookVector:Dot(to / m) - 0.5) / 0.5, 0, 1) end -- are they looking toward me (within ~60 deg)
+        end
+        local r = 0
+        local ht = L.Hurt[pl.UserId]
+        if ht and ht > nowT then r = math.clamp((ht - nowT) / 60, 0, 1) end -- hurt me recently (needs "Learn enemies from who hurts me")
+        return w.c * c + w.d * d + w.h * h + w.a * a + w.v * (vis and 1 or 0) + w.r * r
+    end
+
+    -- ---------- 6. VISIBILITY RAYCAST ----------
+    local vrParams = RaycastParams.new()
+    vrParams.FilterType = Enum.RaycastFilterType.Exclude
+    vrParams.RespectCanCollide = true -- non-collidable parts never block
+    local vrIgn = {}
+    local vrCache = setmetatable({}, {__mode = "k"}) -- player -> {char, v = {partName = bool}, t = {partName = time}}
+    AU.Ray = function(cam, part, tChar)
+        vrIgn[1] = Players.LocalPlayer.Character or tChar
+        vrIgn[2] = tChar
+        for i = #vrIgn, 3, -1 do vrIgn[i] = nil end
+        vrParams.FilterDescendantsInstances = vrIgn
+        local origin = cam.CFrame.Position
+        local delta = part.Position - origin
+        for _ = 1, 4 do
+            local res = workspace:Raycast(origin, delta, vrParams)
+            if not res then return true end
+            local inst = res.Instance
+            if inst.Transparency > 0.9 or inst:FindFirstAncestorOfClass("Accessory") then
+                vrIgn[#vrIgn + 1] = inst -- see-through / hat: look past it
+                vrParams.FilterDescendantsInstances = vrIgn
+            else
+                return false
+            end
+        end
+        return false
+    end
+    -- true / false, or nil when unknown (no raycast budget left and nothing cached)
+    AU.PartVisible = function(cam, pl, tChar, part)
+        local now = os.clock()
+        local e = vrCache[pl]
+        if not e or e.char ~= tChar then e = {char = tChar, v = {}, t = {}} vrCache[pl] = e end
+        local name = part.Name
+        local tt = e.t[name]
+        if tt and now - tt <= 0.1 then return e.v[name] end
+        if AU.rays > 0 then
+            AU.rays -= 1
+            local v = AU.Ray(cam, part, tChar)
+            e.v[name], e.t[name] = v, now
+            return v
+        end
+        return e.v[name] -- stale value (or nil)
+    end
+    local LIMB15 = {"LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg"}
+    local LIMB6 = {"Left Arm", "Right Arm", "Left Leg", "Right Leg"}
+    local ord, visf = {}, {}
+    local function addOrd(p) if p and p:IsA("BasePart") then ord[#ord + 1] = p end end
+    -- Returns the part to aim at plus whether it is visible. nil = nothing visible and the Wall check is on.
+    AU.Select = function(L, cam, pl, tChar)
+        local head = tChar:FindFirstChild("Head")
+        local torso = tChar:FindFirstChild("UpperTorso") or tChar:FindFirstChild("Torso")
+        local which = (L.Prof and L.Prof.Part) or L.Part
+        local pref = (which == "Head" or which == "Torso") and which or L.VrPart
+        for i = #ord, 1, -1 do ord[i] = nil end
+        if pref == "Torso" then addOrd(torso) addOrd(head) else addOrd(head) addOrd(torso) end
+        addOrd(tChar:FindFirstChild("HumanoidRootPart"))
+        local limbs = (torso and torso.Name == "UpperTorso") and LIMB15 or LIMB6
+        for i = 1, #limbs do addOrd(tChar:FindFirstChild(limbs[i])) end
+        local n = #ord
+        if n == 0 then return nil, false end
+        local first = ord[1]
+        if pref == "Exposed" then
+            local nVis, sum = 0, Vector3.zero
+            for i = 1, n do
+                local v = AU.PartVisible(cam, pl, tChar, ord[i])
+                if v == nil then v = true end -- unknown (no budget): assume visible
+                visf[i] = v
+                if v then nVis += 1 sum = sum + ord[i].Position end
+            end
+            if nVis == 0 then
+                if L.Wall then return nil, false end
+                return first, false
+            end
+            local c = sum / nVis
+            local best, bd
+            for i = 1, n do
+                if visf[i] then
+                    local d = (ord[i].Position - c).Magnitude
+                    if not bd or d < bd then best, bd = ord[i], d end
+                end
+            end
+            return best, true
+        end
+        for i = 1, n do
+            local v = AU.PartVisible(cam, pl, tChar, ord[i])
+            if v == nil then v = true end
+            if v then return ord[i], true end
+        end
+        if L.Wall then return nil, false end
+        return first, false -- walls allowed: aim at the preferred part anyway
+    end
+
+    -- ---------- 2. MOVEMENT LEARNING ----------
+    -- Lateral (sideways, relative to the line of sight) velocity of the target is sampled 20x/s into a 60-sample ring.
+    -- It is reduced to three states (left / still / right) with hysteresis. State changes give durations; if the durations of each
+    -- state repeat (strafe, stop-and-go) and the next-state history is consistent, confidence is high and the lead follows the
+    -- predicted reversals instead of a straight line.
+    local MLD = setmetatable({}, {__mode = "k"})
+    local function newML(now)
+        return {last = now, sampleAt = 0, i = 0, tt = {}, lv = {}, ls = {}, state = 0, start = now, pend = 0, pendN = 0, init = false,
+            nextOf = {}, hit = 0, miss = 0, durs = {}, dmean = {}, amp = {}, conf = 0, cAt = 0, lat = Vector3.new(1, 0, 0)}
+    end
+    AU.MLFeed = function(L, target, trkPos, camPos, now)
+        local mem = math.clamp(L.MLMemory, 1, 10)
+        local d = MLD[target]
+        if not d or now - d.last > mem * 1.5 + 1 then d = newML(now) MLD[target] = d end
+        local dirv = Vector3.new(trkPos.X - camPos.X, 0, trkPos.Z - camPos.Z)
+        if dirv.Magnitude < 1 then return d end
+        d.lat = Vector3.new(0, 1, 0):Cross(dirv.Unit)
+        d.last = now
+        if now - (AU.VelSince or 0) < 0.3 or now - d.sampleAt < 0.05 then return d end -- velocity still settling after a target switch / 20 Hz sampling
+        d.sampleAt = now
+        local lat = L.Vel:Dot(d.lat)
+        local ns = d.state
+        if lat > 3 then ns = 1 elseif lat < -3 then ns = -1 elseif math.abs(lat) < 1.8 then ns = 0 end
+        d.i = d.i % 60 + 1
+        d.tt[d.i], d.lv[d.i], d.ls[d.i] = now, lat, ns
+        if ns ~= d.state then
+            if d.pend == ns then d.pendN += 1 else d.pend, d.pendN = ns, 1 end
+            if d.pendN >= 2 then -- two samples in a row: a real change
+                local prev = d.state
+                local tStart = now - 0.05
+                if d.init then
+                    local list = d.durs[prev]
+                    if not list then list = {} d.durs[prev] = list end
+                    list[#list + 1] = {tStart, tStart - d.start}
+                    if #list > 8 then table.remove(list, 1) end
+                    if d.nextOf[prev] ~= nil then
+                        if d.nextOf[prev] == ns then d.hit += 1 else d.miss += 1 end
+                        if d.hit + d.miss > 12 then d.hit *= 0.7 d.miss *= 0.7 end
+                    end
+                end
+                d.nextOf[prev] = ns
+                d.state, d.start, d.init, d.pendN = ns, tStart, true, 0
+            end
+        else
+            d.pendN = 0
+        end
+        if now - d.cAt >= 0.1 then
+            d.cAt = now
+            local tmin = now - mem
+            local totalN, dev = 0, 0
+            for st = -1, 1 do
+                local list = d.durs[st]
+                d.dmean[st] = nil
+                if list then
+                    local n, sum = 0, 0
+                    for k = 1, #list do local e = list[k] if e[1] >= tmin then n += 1 sum += e[2] end end
+                    if n > 0 then
+                        local m = sum / n
+                        d.dmean[st] = m
+                        totalN += n
+                        if n >= 2 and m > 0.01 then
+                            local ad = 0
+                            for k = 1, #list do local e = list[k] if e[1] >= tmin then ad += math.abs(e[2] - m) end end
+                            dev += ad / m
+                        end
+                    end
+                end
+            end
+            local sa, na = {[-1] = 0, [0] = 0, [1] = 0}, {[-1] = 0, [0] = 0, [1] = 0}
+            for k = 1, 60 do
+                local tk = d.tt[k]
+                if tk and tk >= tmin then local s = d.ls[k] sa[s] += d.lv[k] na[s] += 1 end
+            end
+            for st = -1, 1 do d.amp[st] = na[st] > 0 and sa[st] / na[st] or nil end
+            local timing = math.clamp(1 - 2 * dev / math.max(totalN, 1), 0, 1)
+            local cons = (d.hit + 1) / (d.hit + d.miss + 2)
+            local strong = math.max(math.abs(d.amp[-1] or 0), math.abs(d.amp[1] or 0)) > 4
+            d.conf = (d.init and strong and totalN >= 3) and (timing * math.min(1, totalN / 5) * cons) or 0
+        end
+        return d
+    end
+    -- Sideways displacement (studs, along d.lat) expected over the next T seconds, following the learned state sequence; nil if unknown.
+    AU.MLLateral = function(d, now, T)
+        local st = d.state
+        local m = d.dmean[st]
+        if not m then return nil end
+        local rem = math.max(m - (now - d.start), 0.03)
+        local x = 0
+        for _ = 1, 6 do
+            local dt = math.min(T, rem)
+            x += (d.amp[st] or 0) * dt
+            T -= dt
+            if T <= 1e-4 then return x end
+            st = d.nextOf[st]
+            if st == nil then return nil end
+            rem = d.dmean[st]
+            if not rem then return nil end
+        end
+        return x
+    end
+
+    -- ---------- 4. HUMAN-CURVE AIM ----------
+    -- Speed follows an ease-in-out profile over the remaining angle, with a small sideways arc that returns to zero on arrival.
+    -- The step is clamped to the remaining angle, so the camera can never pass the target. Returns the new CFrame, or nil while the
+    -- reaction delay of a freshly acquired target is running.
+    local CS = {E0 = 0, Arc = 0, Seq = 0, Stamp = nil, React = 0}
+    AU.CS = CS
+    AU.Curve = function(L, cam, want, dt, now)
+        local cur = cam.CFrame
+        local cl, wl = cur.LookVector, want.LookVector
+        local e = math.acos(math.clamp(cl:Dot(wl), -1, 1))
+        if L.AcquiredAt ~= CS.Stamp then
+            CS.Stamp = L.AcquiredAt
+            CS.E0, CS.Arc = 0, 0
+            CS.Seq += 1
+            local ms = math.clamp(L.CurveReactMs, 0, 800)
+            if L.CurveStyle == "Pro" then
+                local h = math.sin(CS.Seq * 12.9898) * 43758.5453
+                ms = ms * (0.8 + 0.4 * (h - math.floor(h))) -- fixed per acquisition, never random between frames
+            end
+            CS.React = ms / 1000
+        end
+        if now - (L.AcquiredAt or 0) < CS.React then return nil end
+        if e < 1e-4 then return want end
+        local style = L.CurveStyle
+        local D = (style == "Snappy" and 0.12) or (style == "Pro" and 0.2) or 0.3 -- seconds to cross a big angle
+        local tau = (style == "Snappy" and 0.012) or (style == "Pro" and 0.02) or 0.035 -- follow time constant once close
+        local arcK = (style == "Snappy" and 0.5) or (style == "Pro" and 1) or 0.7
+        local step, delta = 0, 0
+        if e <= 0.035 then -- within ~2 degrees: plain soft tracking, arc fades out
+            CS.E0 = 0
+            step = e * (1 - math.exp(-dt / tau))
+            local na = CS.Arc * math.exp(-dt / 0.05)
+            delta = na - CS.Arc
+            CS.Arc = na
+        else
+            if CS.E0 == 0 or e > CS.E0 then CS.E0 = e end
+            local p = math.clamp(1 - e / CS.E0, 0, 1)
+            step = (CS.E0 / D) * (0.25 + 1.2 * math.sin(math.pi * p)) * dt -- ease in / out, never stalls (0.25 floor)
+            local amp = math.min(math.clamp(L.CurveArc, 0, 1) * arcK * 0.1 * CS.E0, 0.07)
+            local na = ((CS.Seq % 2 == 0) and 1 or -1) * amp * math.sin(math.pi * p)
+            delta = na - CS.Arc
+            CS.Arc = na
+        end
+        step = math.min(step, e) -- never past the target
+        if L.MaxTurn > 0 then step = math.min(step, math.rad(L.MaxTurn) * dt) end
+        local axis = cl:Cross(wl)
+        local newDir
+        if axis.Magnitude < 1e-4 then
+            if cl:Dot(wl) > 0 then return want end
+            axis = cur.UpVector -- exactly behind: turn around the vertical
+        end
+        local ax = axis.Unit
+        newDir = CFrame.fromAxisAngle(ax, step):VectorToWorldSpace(cl)
+        if delta ~= 0 then newDir = newDir + ax * delta end
+        if newDir.Magnitude < 1e-4 or newDir.X ~= newDir.X or newDir.Y ~= newDir.Y or newDir.Z ~= newDir.Z then return want end
+        newDir = newDir.Unit
+        if math.abs(newDir.Y) > 0.9995 then return want end
+        return CFrame.lookAt(cur.Position, cur.Position + newDir)
+    end
+
+    -- ---------- 5. RECOIL COMPENSATION ----------
+    -- While you fire (left mouse held with a tool) the camera change since the end of OUR last frame, on frames where your mouse did not
+    -- move, is treated as kick and countered (Strength %), softly (Recovery). Camera only; the game's own camera script may still overwrite it.
+    local R = {pp = 0, py = 0}
+    AU.R = R
+    local function pitchYaw(cf)
+        local lv = cf.LookVector
+        return math.asin(math.clamp(lv.Y, -1, 1)), math.atan2(-lv.X, -lv.Z)
+    end
+    AU.Firing = function(now)
+        if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then R.fireEnd = now + 0.12 end
+        if now > (R.fireEnd or 0) then return false end
+        if now - (R.toolAt or 0) > 0.25 then
+            R.toolAt = now
+            local ch = Players.LocalPlayer.Character
+            R.tool = (ch and ch:FindFirstChildOfClass("Tool")) ~= nil
+        end
+        return R.tool == true
+    end
+    AU.Recoil = function(L, cam)
+        local now = os.clock()
+        local dt = math.min(now - (R.at or now), 0.1)
+        R.at = now
+        local cf = cam.CFrame
+        local pitch, yaw = pitchYaw(cf)
+        local s = math.clamp(L.RcStrength, 0, 100) / 100
+        if AU.Firing(now) then
+            if R.lp and s > 0 and UserInputService:GetMouseDelta().Magnitude < 0.5 then
+                local dp, dy = pitch - R.lp, yaw - R.ly
+                if dy > math.pi then dy -= 2 * math.pi elseif dy < -math.pi then dy += 2 * math.pi end
+                if math.abs(dp) < 0.1 and math.abs(dy) < 0.1 then
+                    R.pp = math.clamp(R.pp - dp * s, -0.35, 0.35)
+                    R.py = math.clamp(R.py - dy * s, -0.35, 0.35)
+                end
+            end
+        else
+            R.pp, R.py = 0, 0
+        end
+        if math.abs(R.pp) > 1e-6 or math.abs(R.py) > 1e-6 then
+            local f = 1 - math.exp(-dt / (0.005 + 0.25 * math.clamp(L.RcRecovery, 0, 1)))
+            local ap, ay = R.pp * f, R.py * f
+            R.pp -= ap
+            R.py -= ay
+            local rot = cf.Rotation
+            if ay ~= 0 then rot = CFrame.fromAxisAngle(Vector3.new(0, 1, 0), ay) * rot end
+            if ap ~= 0 then rot = CFrame.fromAxisAngle(rot.RightVector, ap) * rot end
+            if math.abs(rot.LookVector.Y) < 0.98 then cam.CFrame = CFrame.new(cf.Position) * rot end
+        end
+    end
+
+    -- ---------- 3. AUTO BULLET CALIBRATION ----------
+    -- On a shot (mouse down with a tool) for 0.3 s every new BasePart in workspace that is near the tool and not part of a character is
+    -- sampled 5x over ~0.16 s. If it really moves (> 20 studs/s) the speed (and, from its physics velocity, the drop) is averaged into
+    -- L.Profiles[tool]. Hitscan weapons create nothing that moves, so nothing is measured and nothing is said.
+    AU.Measure = function(L, sh, inst, gen)
+        local sm = {}
+        for i = 1, 5 do
+            if not (State.Active and L.On and L.Gen == gen and inst.Parent and not sh.done) then return end
+            sm[#sm + 1] = {t = os.clock(), p = inst.Position, v = inst.AssemblyLinearVelocity}
+            if i < 5 then task.wait(0.04) end
+        end
+        if sh.done or #sm < 4 then return end
+        local first, last = sm[1], sm[#sm]
+        local span = last.t - first.t
+        if span < 0.08 or (last.p - first.p).Magnitude < 3 then return end
+        local physSum, physN = 0, 0
+        for i = 1, #sm do local m = sm[i].v.Magnitude if m >= 20 then physSum += m physN += 1 end end
+        local speed, gfrac
+        if physN >= 3 then
+            speed = physSum / physN
+            local ay = (last.v.Y - first.v.Y) / span
+            if ay <= 0 then gfrac = math.clamp(-ay / math.max(workspace.Gravity, 1), 0, 1) end
+        else
+            speed = (last.p - first.p).Magnitude / span -- anchored / CFrame-moved projectile: speed only, no drop
+        end
+        if not (speed >= 20 and speed <= 5000) then return end
+        local key = sh.tool.Name:lower()
+        local cs = AU.CalStats[key]
+        if cs and cs.n >= 3 and math.abs(speed - cs.s) > 0.5 * cs.s then return end -- outlier (some other moving part)
+        sh.done = true
+        if not cs then cs = {n = 0, s = speed, g = 0, gn = 0} AU.CalStats[key] = cs end
+        cs.n += 1
+        cs.s += (speed - cs.s) / math.min(cs.n, 20)
+        if gfrac then cs.gn += 1 cs.g += (gfrac - cs.g) / math.min(cs.gn, 20) end
+        local P = L.Profiles[key]
+        if type(P) ~= "table" then P = {} L.Profiles[key] = P end
+        P.BulletSpeed = math.floor(cs.s + 0.5)
+        if cs.gn > 0 then P.ProjGravity = math.floor(cs.g * 100 + 0.5) / 100 end
+        AU.CalN = (AU.CalN or 0) + 1
+        L.ForceEval = true
+        AU.St.Cal = ("calibrated %d shot%s  (%s: %d studs/s%s%s)"):format(cs.n, cs.n == 1 and "" or "s", sh.tool.Name, P.BulletSpeed,
+            P.ProjGravity and (", drop " .. P.ProjGravity) or "", L.UseProfiles and "" or " - turn on 'Use saved per-weapon profiles'")
+        if not AU.CalSaving then
+            AU.CalSaving = true
+            task.delay(2, function()
+                AU.CalSaving = false
+                pcall(function()
+                    local C = State.AdvCore
+                    if C and C.copy then State.Store.aimprof = C.copy(L.Profiles) SaveStore() end
+                end)
+            end)
+        end
+    end
+    AU.Candidate = function(L, sh, inst, gen)
+        local ch = Players.LocalPlayer.Character
+        if not ch or inst:IsDescendantOf(ch) or inst:FindFirstAncestorOfClass("Tool") or inst.Name:sub(1, 4) == "Judo" then return end
+        local m = inst:FindFirstAncestorOfClass("Model")
+        if m and (State.AimX.PlayerOf(m, "aim") or m:FindFirstChildOfClass("Humanoid")) then return end -- someone's body
+        local handle = sh.tool:FindFirstChild("Handle")
+        local ref = (handle and handle:IsA("BasePart")) and handle.Position or (ch.PrimaryPart and ch.PrimaryPart.Position)
+        if not ref or (inst.Position - ref).Magnitude > 14 then return end
+        sh.n += 1
+        if sh.n > 4 then return end
+        task.spawn(function() pcall(AU.Measure, L, sh, inst, gen) end)
+    end
+    AU.OnFire = function(L, gen)
+        local ch = Players.LocalPlayer.Character
+        local tool = ch and ch:FindFirstChildOfClass("Tool")
+        if not tool then return end
+        if L.AutoTune and L.Target and AU.ActiveNow then
+            local T = AU.T
+            T.shots += 1
+            local w = AU.WeaponStat(tool.Name:lower())
+            w.shots += 1
+        end
+        if L.AutoCal then AU.Shot = {t = os.clock(), tool = tool, n = 0, done = false} end
+    end
+    -- Called once per lock start: owns every connection of the upgrades; the returned function disconnects all of them.
+    AU.Start = function(L, gen)
+        local S = {conns = {}}
+        AU.S = S
+        AU.Shot = nil
+        S.conns[#S.conns + 1] = UserInputService.InputBegan:Connect(function(input)
+            if not (State.Active and L.On and L.Gen == gen) then return end
+            local ut = input.UserInputType
+            if ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch then pcall(AU.OnFire, L, gen) end
+        end)
+        S.ensure = function() -- 10x/s: the (busy) workspace listener only exists while AutoCal is ON
+            if L.AutoCal and not S.calConn then
+                if (AU.CalN or 0) == 0 then AU.St.Cal = "calibrated 0 shots - fire a projectile weapon (hitscan weapons stay silent)" end
+                S.calConn = workspace.DescendantAdded:Connect(function(inst)
+                    local sh = AU.Shot
+                    if not sh then return end
+                    if os.clock() - sh.t > 0.3 then AU.Shot = nil return end
+                    if sh.done or not inst:IsA("BasePart") then return end
+                    pcall(AU.Candidate, L, sh, inst, gen)
+                end)
+            elseif (not L.AutoCal) and S.calConn then
+                S.calConn:Disconnect() S.calConn = nil AU.Shot = nil
+                AU.St.Cal = "calibration: off"
+            end
+        end
+        S.stop = function()
+            for _, c in ipairs(S.conns) do pcall(function() c:Disconnect() end) end
+            S.conns = {}
+            if S.calConn then pcall(function() S.calConn:Disconnect() end) S.calConn = nil end
+            AU.Shot = nil
+            if AU.S == S then AU.S = nil end
+        end
+        return S
+    end
+
+    -- ---------- 7. AUTO-TUNE STATS ----------
+    -- Counts only what can be measured on your side: time with a target, time the camera is within ~2 degrees of the aim point,
+    -- time to acquire a target, and how many times YOU clicked while locked. No hit claims.
+    local T = {active = 0, held = 0, aligned = 0, shots = 0, acqN = 0, acqSum = 0, W = {}, Wins = 0}
+    AU.T = T
+    AU.WeaponStat = function(key)
+        local w = T.W[key]
+        if not w then w = {held = 0, aligned = 0, shots = 0} T.W[key] = w end
+        return w
+    end
+    AU.Suggest = function(L)
+        local aligned = T.held > 0 and T.aligned / T.held or 0
+        local acq = T.acqN > 0 and T.acqSum / T.acqN or nil
+        local sug
+        if T.held < 4 then
+            sug = {text = "not enough time on targets in this window to suggest anything"}
+        elseif aligned < 0.55 then
+            if L.CurveAim then
+                if L.CurveStyle ~= "Snappy" then sug = {k = "CurveStyle", v = "Snappy", text = ("you trail the target (%d%% on target): curve style Snappy"):format(math.floor(aligned * 100))}
+                elseif L.CurveReactMs > 0 then sug = {k = "CurveReactMs", v = math.max(0, L.CurveReactMs - 30), text = ("you trail the target (%d%% on target): reaction delay %d ms"):format(math.floor(aligned * 100), math.max(0, L.CurveReactMs - 30))} end
+            else
+                sug = {k = "Smooth", v = math.min(1, math.floor((L.Smooth + 0.15) * 100 + 0.5) / 100), text = ("you trail the target (%d%% on target): raise Smooth to %.2f"):format(math.floor(aligned * 100), math.min(1, L.Smooth + 0.15))}
+            end
+        elseif acq and acq > 0.7 and L.ReacquireDelay > 0.1 then
+            sug = {k = "ReacquireDelay", v = math.max(0, math.floor((L.ReacquireDelay - 0.1) * 100 + 0.5) / 100), text = ("slow to pick targets (%.2f s): lower the pause before locking"):format(acq)}
+        elseif aligned > 0.95 and (not L.CurveAim) and L.Smooth > 0.85 then
+            sug = {k = "Smooth", v = 0.6, text = ("on target %d%% of the time, very robotic: lower Smooth to 0.60"):format(math.floor(aligned * 100))}
+        end
+        if not sug or not sug.k then
+            AU.Sug = nil
+            AU.St.Tune = ("auto-tune window done: %s"):format(sug and sug.text or "settings look balanced, no change suggested")
+        elseif L.ATApply then
+            auSet(sug.k, sug.v)
+            AU.Sug = nil
+            AU.St.Tune = "auto-tune applied: " .. sug.text
+        else
+            AU.Sug = sug
+            AU.St.Tune = "auto-tune suggestion: " .. sug.text .. "  (press Apply suggestion)"
+        end
+        T.Wins += 1
+        T.active, T.held, T.aligned, T.shots, T.acqN, T.acqSum = 0, 0, 0, 0, 0, 0
+    end
+    AU.Apply = function()
+        local s = AU.Sug
+        if not (s and s.k) then return false end
+        auSet(s.k, s.v)
+        AU.St.Tune = "auto-tune applied: " .. s.text
+        AU.Sug = nil
+        return true
+    end
+
+    -- every frame after the step (also when the step returned early)
+    AU.Post = function(L)
+        local now = os.clock()
+        if L.RecoilComp then
+            local cam = workspace.CurrentCamera
+            if cam then R.lp, R.ly = pitchYaw(cam.CFrame) end
+        else
+            R.lp = nil
+        end
+        local dtp = math.min(now - (T.at or now), 0.1)
+        T.at = now
+        if not L.AutoTune then
+            if AU.St.Tune ~= "auto-tune: off" and not AU.Sug then AU.St.Tune = "auto-tune: off" end
+            return
+        end
+        if AU.ActiveNow then
+            T.active += dtp
+            if L.Target and L.AimPart then
+                T.held += dtp
+                local w = AU.WeaponStat(AU.ToolKey or "(none)")
+                w.held += dtp
+                if AU.AlignedNow then T.aligned += dtp w.aligned += dtp end
+                if AU.SeekFrom then
+                    T.acqN += 1
+                    T.acqSum += math.min(now - AU.SeekFrom, 5)
+                    AU.SeekFrom = nil
+                end
+            else
+                AU.SeekFrom = AU.SeekFrom or now
+            end
+            if T.active >= 60 then pcall(AU.Suggest, L) end
+            if now - (AU.TuneTxtAt or 0) >= 1 and T.active > 0 then
+                AU.TuneTxtAt = now
+                if T.active < 60 and not AU.Sug then
+                    AU.St.Tune = ("auto-tune: %d/60 s active | on target %d%% | acquire %s | your clicks while locked %d"):format(
+                        math.floor(T.active), math.floor(T.held > 0 and T.aligned / T.held * 100 or 0), T.acqN > 0 and ("%.2f s"):format(T.acqSum / T.acqN) or "-", T.shots)
+                end
+            end
+        else
+            AU.SeekFrom = nil
+        end
+    end
+    -- 10x/s with the target evaluation
+    AU.Tick = function(L)
+        if AU.S then AU.S.ensure() end
+        local ch = Players.LocalPlayer.Character
+        local tool = ch and ch:FindFirstChildOfClass("Tool")
+        AU.ToolKey = tool and tool.Name:lower() or nil
+    end
+    AU.Reset = function()
+        MLD = setmetatable({}, {__mode = "k"})
+        vrCache = setmetatable({}, {__mode = "k"})
+        CS.Stamp, CS.E0, CS.Arc = nil, 0, 0
+        R.pp, R.py, R.lp, R.at, R.fireEnd = 0, 0, nil, nil, nil
+        AU.VelSince, AU.SeekFrom, AU.ActiveNow, AU.AlignedNow, AU.Shot = nil, nil, false, false, nil
+        T.at = nil
+        AU.St.Move = "movement learning: waiting for a target"
+    end
+end
+
 local function LockParts(L, tChar)
     local head = tChar:FindFirstChild("Head")
     local torso = tChar:FindFirstChild("UpperTorso") or tChar:FindFirstChild("Torso") or tChar:FindFirstChild("HumanoidRootPart")
@@ -663,12 +1252,42 @@ local function LockPick(L, cam)
     local best, bestPart, bestScore
     local nowT, hurtPick = tick(), L.AutoPickHurt
     local coverBudget = 16 -- extra "is it behind cover" raycasts allowed per scan (keeps big servers cheap)
-    for _, pl in ipairs(pool) do
+    local AU = State.AimU
+    local vr = L.VisRay and AU ~= nil
+    local ss = L.SmartScore and L.Mode == "Smart" and AU ~= nil
+    local curScore, curPart
+    local np = #pool
+    local rot = 0
+    if vr and np > 1 then AU.Rot = ((AU.Rot or 0) + 1) % np rot = AU.Rot end -- rotate the start so the raycast budget is shared fairly
+    for ii = 1, np do
+        local pl = pool[(ii - 1 + rot) % np + 1]
         if L.Pinned == pl or LockAllowed(L, pl) then
             local tChar = pl.Character
             local tHum = tChar and tChar:FindFirstChildOfClass("Humanoid")
             if tHum and tHum.Health > 0 then
-                for _, part in ipairs(LockParts(L, tChar)) do
+                local plist, vrVis
+                if vr then
+                    -- cheap pre-check (no raycast) so players far outside the circle cost nothing
+                    local skip = false
+                    local rp = tChar:FindFirstChild("HumanoidRootPart") or tChar:FindFirstChild("Head")
+                    if rp and L.Pinned ~= pl then
+                        if L.Scan360 then
+                            skip = (rp.Position - cam.CFrame.Position).Magnitude > L.Range + 5
+                        else
+                            local sp0, on0 = cam:WorldToViewportPoint(rp.Position)
+                            skip = not (on0 and sp0.Z > 0 and (L.Mode == "Distance" or L.Mode == "Health" or (Vector2.new(sp0.X, sp0.Y) - center).Magnitude <= L.Fov + 150))
+                        end
+                    end
+                    if skip then
+                        plist = {}
+                    else
+                        local sel, vv = AU.Select(L, cam, pl, tChar)
+                        plist, vrVis = sel and {sel} or {}, vv
+                    end
+                else
+                    plist = LockParts(L, tChar)
+                end
+                for _, part in ipairs(plist) do
                     local sp, on = cam:WorldToViewportPoint(part.Position)
                     local sd = (Vector2.new(sp.X, sp.Y) - center).Magnitude
                     local pinned = (L.Pinned == pl)
@@ -685,14 +1304,22 @@ local function LockPick(L, cam)
                         inView = on and sp.Z > 0 and (L.Mode == "Distance" or L.Mode == "Health" or sd <= L.Fov)
                     end
                     if pinned or inView then
-                        if (not L.Wall) or LockVisible(cam, part, tChar) then
+                        if vr or (not L.Wall) or LockVisible(cam, part, tChar) then
                             local score
                             local dist = (part.Position - cam.CFrame.Position).Magnitude
-                            if L.Mode == "Smart" then
+                            if ss then
+                                -- Smart target score: higher = better, stored negated so "lower wins" still holds; the switch margin is applied after the loop
+                                local vis = true
+                                if vr then vis = (vrVis ~= false)
+                                elseif (not L.Wall) and L.CoverPenalty > 0 and coverBudget > 0 then coverBudget -= 1 vis = LockVisible(cam, part, tChar) end
+                                score = -AU.Score(L, pl, tChar, tHum, sd, dist, myPos, vis, nowT)
+                            elseif L.Mode == "Smart" then
                                 -- lower = better: near the crosshair, close, low health, and dangerous to me
                                 score = L.WCenter * (sd / math.max(L.Fov, 1)) + L.WDist * (dist / 300)
                                     + L.WHealth * (tHum.Health / math.max(tHum.MaxHealth, 1)) - L.WThreat * LockThreat(pl, myPos)
-                                if (not L.Wall) and L.CoverPenalty > 0 and coverBudget > 0 then
+                                if vr then
+                                    if L.CoverPenalty > 0 and not L.Wall and vrVis == false then score = score + L.CoverPenalty end -- (visibility already measured per part)
+                                elseif (not L.Wall) and L.CoverPenalty > 0 and coverBudget > 0 then
                                     coverBudget -= 1
                                     if not LockVisible(cam, part, tChar) then score = score + L.CoverPenalty end -- behind cover = worse target
                                 end
@@ -713,15 +1340,20 @@ local function LockPick(L, cam)
                                 local ht = L.Hurt[pl.UserId]
                                 if ht and ht > nowT then
                                     local rec = math.clamp((ht - nowT) / 60, 0, 1)
-                                    if L.Mode == "Smart" then score = score - 0.8 * rec else score = score * (1 - 0.5 * rec) end
+                                    if ss then score = score - 0.3 * rec elseif L.Mode == "Smart" then score = score - 0.8 * rec else score = score * (1 - 0.5 * rec) end
                                 end
                             end
+                            if pl == L.Target and (not curScore or score < curScore) then curScore, curPart = score, part end
                             if not bestScore or score < bestScore then best, bestPart, bestScore = pl, part, score end
                         end
                     end
                 end
             end
         end
+    end
+    -- Smart target score switch margin: keep the current target unless a rival scores more than current * (1 + margin)
+    if ss and best and L.Target and best ~= L.Target and curScore and bestScore then
+        if -bestScore <= -curScore * (1 + math.max(L.SSMargin, 0)) then return L.Target, curPart end
     end
     return best, bestPart
 end
@@ -734,11 +1366,20 @@ local function LockKeep(L, cam, pl)
     local tHum = tChar and tChar:FindFirstChildOfClass("Humanoid")
     if not (tHum and tHum.Health > 0) then return nil end
     local center = LockCenter(cam)
-    for _, part in ipairs(LockParts(L, tChar)) do
+    local AU = State.AimU
+    local vr = L.VisRay and AU ~= nil
+    local plist
+    if vr then
+        local sel = AU.Select(L, cam, pl, tChar) -- per-part raycast (cached 0.1 s, budgeted); nil = hidden and the Wall check is on
+        plist = sel and {sel} or {}
+    else
+        plist = LockParts(L, tChar)
+    end
+    for _, part in ipairs(plist) do
         local sp, on = cam:WorldToViewportPoint(part.Position)
         local pinned = (L.Pinned == pl)
         local inFov = pinned or (L.Scan360 and (part.Position - cam.CFrame.Position).Magnitude <= L.Range * 1.1) or (on and sp.Z > 0 and (L.Mode == "Distance" or L.Mode == "Health" or (Vector2.new(sp.X, sp.Y) - center).Magnitude <= L.Fov * 1.4))
-        if inFov and ((not L.Wall) or LockVisible(cam, part, tChar)) then return part end
+        if inFov and (vr or (not L.Wall) or LockVisible(cam, part, tChar)) then return part end
     end
     return nil
 end
@@ -825,7 +1466,16 @@ local function ToggleLockOn()
         if label then put(label, "Visible", false) end
         L.LastAimPos = nil -- no target: the next target must not inherit a stale position (fake velocity)
     end
+    local AU = State.AimU
+    local auS
+    if AU then
+        pcall(AU.Reset)
+        local okS, sObj = pcall(AU.Start, L, gen)
+        if okS then auS = sObj end
+    end
     L.Cleanup = function()
+        if auS then pcall(auS.stop) auS = nil end -- aim upgrades: every connection they own (input, projectile listener)
+        if AU then pcall(AU.Reset) end
         for _, d in ipairs(drawings) do pcall(function() d:Remove() end) end
         drawings = {}
         if lockSnd then pcall(function() lockSnd:Destroy() end) lockSnd = nil end
@@ -843,6 +1493,10 @@ local function ToggleLockOn()
         local cam = workspace.CurrentCamera
         if not cam then return end
         local _, hrp, hum = GetChar()
+        AU.ActiveNow, AU.AlignedNow = false, false
+        AU.rays = math.clamp(math.floor(L.VrBudget), 1, 40) -- raycast budget for this frame (visibility upgrade)
+        -- 5. recoil compensation (camera only): runs before the aim so the lock starts from the corrected camera
+        if L.RecoilComp and hum and hum.Health > 0 and not L.SpectateOn and not (State.Features.Freecam and State.Features.Freecam.Enabled) then AU.Recoil(L, cam) end
 
         -- Activation gates: hold-RMB mode and "only while zoomed in" (binoculars/scope lower the FOV).
         local active = true
@@ -868,6 +1522,7 @@ local function ToggleLockOn()
             hideAll() releaseFacing()
             return
         end
+        AU.ActiveNow = true -- (auto-tune stats count only frames where the lock is really running)
         -- Spectate and the hub's freecam own the camera: don't fight them (aiming data / ring still update).
         local camFree = not L.SpectateOn and not (State.Features.Freecam and State.Features.Freecam.Enabled)
         -- The pinned player left the server: drop the pin instead of keeping a dead reference around.
@@ -881,6 +1536,7 @@ local function ToggleLockOn()
         if L.ForceEval or now - lastEval >= 0.1 then
             L.ForceEval = false
             lastEval = now
+            AU.Tick(L)
             if L.PingComp and now - (L.PingAt or 0) >= 1 then L.PingAt = now L.Ping = LockPing() end -- ping barely changes: ask once a second
             -- Per-weapon tuning: the tool you hold selects a saved profile (see L.SaveProfile).
             if L.UseProfiles then
@@ -951,7 +1607,7 @@ local function ToggleLockOn()
         -- for constant acceleration a, fast lags the real speed by a*0.08 and slow by a*0.35, so a = (fast-slow)/0.27.
         local trk = (tChar and tChar:FindFirstChild("HumanoidRootPart")) or part
         local trkPos = trk.Position
-        if L.VelTarget ~= target then L.VelTarget = target L.Vel = Vector3.zero L.VelSlow = Vector3.zero L.Acc = Vector3.zero L.LastAimPos = nil end
+        if L.VelTarget ~= target then L.VelTarget = target L.Vel = Vector3.zero L.VelSlow = Vector3.zero L.Acc = Vector3.zero L.LastAimPos = nil AU.VelSince = frameNow end
         if L.LastAimPos and dt > 0.0005 then
             local raw = (trkPos - L.LastAimPos) / dt
             if raw.Magnitude < 250 then -- ignore teleports/respawns
@@ -982,6 +1638,7 @@ local function ToggleLockOn()
         -- because the flight time itself depends on where the target will be.
         local aim = part.Position
         local flight = 0
+        local leadT = 0
         if predict > 0 or bs > 0 then
             local t0 = predict
             if predict > 0 and L.PingComp then t0 = t0 + L.Ping / 2 end
@@ -992,9 +1649,26 @@ local function ToggleLockOn()
                 end
             end
             local t = math.min(t0 + flight, maxT)
+            leadT = t
             if t > 0 then aim = LockLead(trkPos, vel, acc, airborne, g, t) + off else aim = p end
         end
         if pg > 0 and flight > 0 then aim = aim + Vector3.new(0, 0.5 * pg * flight * flight, 0) end -- aim above: the shot will drop
+        -- 2. movement learning: when a strafe / stop-and-go pattern is confident, swap the straight-line sideways lead for the predicted reversals
+        if L.MoveLearn then
+            local d = AU.MLFeed(L, target, trkPos, camPos, frameNow)
+            if d and leadT > 0.01 and d.conf >= L.MLConf then
+                local x = AU.MLLateral(d, frameNow, leadT)
+                if x then
+                    local xs = d.lat:Dot(aim - (trkPos + off)) -- what the straight-line lead assumed
+                    aim = aim + d.lat * math.clamp((x - xs) * math.min(1, d.conf + 0.15), -12, 12)
+                    AU.MLUsedAt = frameNow
+                end
+            end
+            if d and frameNow - (AU.StAt or 0) >= 0.5 then
+                AU.StAt = frameNow
+                AU.St.Move = (d.conf >= L.MLConf and "movement learning: pattern locked on " or "movement learning: watching ") .. target.DisplayName .. (" (confidence %d%%)"):format(math.floor(d.conf * 100))
+            end
+        end
         local hum_ = L.Humanize
         if hum_ > 0 then
             -- tiny slow wobble (about 0.6 stud at 100 studs at full strength), never random-jumpy
@@ -1006,6 +1680,11 @@ local function ToggleLockOn()
         local aimV = aim - camPos
         if L.Cam and camFree and aimV.Magnitude > 0.05 and aimV.X == aimV.X and aimV.Y == aimV.Y and aimV.Z == aimV.Z and math.abs(aimV.Unit.Y) < 0.9995 then -- (skips NaN and straight up/down, where lookAt is degenerate)
             local want = CFrame.lookAt(camPos, aim)
+            if L.CurveAim then
+                -- 4. human-curve path (replaces the plain smoothing below while ON; nil = reaction delay of a new target)
+                local cf = AU.Curve(L, cam, want, dt, frameNow)
+                if cf then cam.CFrame = cf end
+            else
             local s = L.Smooth
             if (P and P.Smooth) then s = P.Smooth end
             if hum_ > 0 then s = math.min(s, 0.95 - 0.6 * hum_) end
@@ -1020,7 +1699,9 @@ local function ToggleLockOn()
                 if ang > 1e-4 then alpha = math.min(alpha, math.rad(L.MaxTurn) * dt / ang) end
             end
             if alpha >= 0.999 then cam.CFrame = want else cam.CFrame = cam.CFrame:Lerp(want, alpha) end
+            end -- CurveAim off: the original smoothing above is untouched
         end
+        if aimV.Magnitude > 0.05 and cam.CFrame.LookVector:Dot(aimV.Unit) > 0.9994 then AU.AlignedNow = true end -- within ~2 degrees (auto-tune stat)
         if L.Face and hrp and hum and hum.Health > 0 and not State.Features.Fly.Enabled and not State.Features.Spin.On then
             if faceHum ~= hum then
                 releaseFacing() -- respawned onto a new Humanoid: let go of the old one first
@@ -1081,6 +1762,7 @@ local function ToggleLockOn()
     local function runStep()
         L.LastTick = tick()
         local ok, err = pcall(step)
+        if AU then pcall(AU.Post, L) end -- recoil baseline (camera after OUR writes) + auto-tune stats; also after early returns
         if not ok then
             L.Errs = (L.Errs or 0) + 1
             L.Target, L.AimPart, L.VelTarget = nil, nil, nil

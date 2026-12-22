@@ -290,6 +290,8 @@ local function BuildUI()
         waypoint = "waypoints teleport save spot bookmark checkpoint", waypoints = "waypoint teleport tp save spot glide", bookmark = "waypoint save spot", checkpoint = "waypoint save spot", tp = "teleport waypoint", teleport = "waypoint tp glide teleport style", glide = "waypoint teleport glide speed", death = "death spot waypoint",
         dodge = "dodge projectile sidestep", evade = "dodge projectile", projectile = "dodge projectile bullets", reload = "reload hub", smooth = "smoothing", prediction = "lead predict",
     }
+    ALIASES.horse = "mount fly ride seat vehicle" ALIASES.mount = "mount fly ride horse seat vehicle" ALIASES.ride = "mount fly horse vehicle seat"
+    ALIASES.vehicle = "mount fly vehicle seat ride" ALIASES.seat = "mount fly seat ride" ALIASES.horsefly = "mount fly horse"
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
     Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = searchBox})
     Create("UIPadding", {Parent = searchBox, PaddingLeft = UDim.new(0, 8)})
@@ -597,6 +599,22 @@ local function BuildUI()
     UI:CreateToggle(movePage, "JumpPower", "Jump Power", State.Features.JumpPower.Enabled, function(v) Features:ToggleJumpPower(v) end)
     UI:CreateSlider(movePage, "Jump Value", 50, 300, State.Features.JumpPower.Value, function(v) State.Features.JumpPower.Value = v if State.Features.JumpPower.Enabled then Features:ToggleJumpPower(true) end end)
     UI:CreateToggle(movePage, "InfJump", "Infinite Jump", State.Features.InfJump.Enabled, function(v) State.Features.InfJump.Enabled = v SyncToggle("InfJump", v) end)
+    safe("Mount fly toggle", function() -- MOUNT FLY (horse fly): engine = State.Mount / Features:ToggleMountFly in part 3
+        local MFt, Mnt = State.Features.MountFly, State.Mount
+        if type(MFt) ~= "table" or type(Mnt) ~= "table" or not Features.ToggleMountFly then return end
+        UI:CreateToggle(movePage, "MountFly", "Mount fly (fly a horse / seat / vehicle you are riding)", MFt.On, function(v) Features:ToggleMountFly(v) end)
+        local info = UI:CreateInfo(movePage, "Mounted on: -")
+        local own = UI:CreateInfo(movePage, "WASD / joystick + Space up, Shift down (jump is blocked while it flies; turn it off to dismount). Teleports and waypoint glides take your mount with you while 'Move mount with me' is on.")
+        task.spawn(function()
+            while State.Active and info.Parent do
+                pcall(function()
+                    info.Text = Mnt.Info() .. "   |   Mount fly: " .. tostring(MFt.Status)
+                    own.Text = "Network ownership: " .. Mnt.Owner() .. ". The mount only moves for other players if YOUR client owns it; a server-controlled one can snap back."
+                end)
+                task.wait(0.5)
+            end
+        end)
+    end)
 
     -- TROLL PAGES (your own game + friends): split into Target (effects on another player), World
     -- (grab/throw map objects), and Body (your own character). Each gets its own intro, a collapse-all,
@@ -1328,6 +1346,9 @@ local function BuildUI()
             ["Esp.TextSize"] = {10, 20, 1}, ["Esp.Thickness"] = {1, 4, 0.5}, ["Esp.ChamFill"] = {0, 1, 0.05},
         }
         local SKIPF = {}
+        FEATS[#FEATS + 1] = {"MountFly", "Mount fly"}
+        ONLY.MountFly = {Speed = 1, VSpeed = 1, Smooth = 1, KeepUpright = 1, Hover = 1, DismountStops = 1, Arm = 1, MoveWith = 1}
+        RANGES["MountFly.Speed"] = {10, 300, 5} RANGES["MountFly.VSpeed"] = {5, 200, 5} RANGES["MountFly.Smooth"] = {0, 0.95, 0.05}
         -- Settings some features only create when they first run: create them now (same defaults as part 3) so they can be shown and saved.
         local SEEDS = {
             Dodge = {WorldSounds = true, Hitscan = true, Adaptive = true, AvoidHazards = true, PingComp = true, Learning = true, DrawDebug = false, SoundRange = 180, ReplayMax = 40, MaxParts = 500, IgnoreFalling = true, PauseOnChaos = true},
@@ -1817,6 +1838,22 @@ local function BuildUI()
                     UI:CreateKeybind(sec, "Fly sprint key (hold to boost)", FL.SprintKey, function(k) FL.SprintKey = k end)
                 end
                 C.number(sec, "Fly", "SprintMult", "Sprint speed multiplier", 1.5, 6, 0.1, "x")
+            end
+        end
+
+        do -- MOUNT FLY settings (also listed in Settings > Advanced and remembered)
+            local MFt = F.MountFly
+            if type(MFt) == "table" then
+                local sec = UI:CreateSection(movePage, "Mount fly settings", false)
+                UI:CreateInfo(sec, "Sit on a horse / seat / vehicle, then switch Mount fly on. Other players only see the mount move if your client owns its physics (the status line under the toggle says whether it looks like it does).")
+                C.number(sec, "MountFly", "Speed", "Speed", 10, 300, 5, " st/s")
+                C.number(sec, "MountFly", "VSpeed", "Vertical speed", 5, 200, 5, " st/s")
+                C.number(sec, "MountFly", "Smooth", "Smoothing (0 = snappy, 0.95 = floaty)", 0, 0.95, 0.05)
+                C.bool(sec, "MountFly", "KeepUpright", "Keep upright (face the camera, no tipping)", tg("MF_KeepUpright"))
+                C.bool(sec, "MountFly", "Hover", "Hover when idle (cancel gravity)", tg("MF_Hover"))
+                C.bool(sec, "MountFly", "DismountStops", "Dismount stops fly (auto off when you leave the seat)", tg("MF_DismountStops"))
+                C.bool(sec, "MountFly", "Arm", "Arm until mounted (stay on and start when you mount)", tg("MF_Arm"))
+                C.bool(sec, "MountFly", "MoveWith", "Move mount with me (teleports / glides take the mount too)", tg("MF_MoveWith"))
             end
         end
 
@@ -2651,6 +2688,29 @@ local function BuildUI()
                 task.wait(0.25)
             end
         end)
+    end)
+
+    -- FREECAM TP (Movement > Waypoints): mark spots from freecam and teleport to them (logic: State.FreecamTP in part 3)
+    safe("Freecam TP section", function()
+        local FT, page = State.FreecamTP, State.Pages.Waypoints
+        if type(FT) ~= "table" or not page then return end
+        local fsec = UI:CreateSection(page, "Freecam TP  -  mark spots anywhere from freecam (free cam teleport)", true)
+        UI:CreateInfo(fsec, "Honest note: the freecam camera and the markers are only YOU (client-side). Marks are saved as normal waypoints (\"Mark N\", this game). Teleporting moves your REAL character, so everyone sees it.")
+        UI:CreateInfo(fsec, "Click = mark the spot under the mouse | right-click a marker = remove | middle click or the key below = TP there | Enter = TP to the last mark | Backspace = undo last mark. Hold RMB and drag to look around.")
+        local ftT = UI:CreateToggle(fsec, "FreecamTP", "Freecam TP mode (mark spots, TP from freecam)", false, function(v)
+            if v then FT.Start() else FT.Stop() end
+            State.Toggles.FreecamTP:Set(FT.On)
+            -- never auto-restore into freecam: forget the remembered ON flag (a click records it just after this runs)
+            task.defer(function() local on = State.Store.on if type(on) == "table" and on.FreecamTP then on.FreecamTP = nil SaveStore() end end)
+        end)
+        local function onoff(b) return b and "ON" or "OFF" end
+        local mo, so, wo, lo
+        mo = UI:CreateOption(fsec, "Mark on click: " .. onoff(FT.MarkClick), function() FT.MarkClick = not FT.MarkClick mo.Text = "Mark on click: " .. onoff(FT.MarkClick) FT.SaveCfg() end)
+        so = UI:CreateOption(fsec, "Snap to ground: " .. onoff(FT.Snap), function() FT.Snap = not FT.Snap so.Text = "Snap to ground: " .. onoff(FT.Snap) FT.SaveCfg() end)
+        wo = UI:CreateOption(fsec, "Show markers: " .. onoff(FT.Markers), function() FT.Markers = not FT.Markers wo.Text = "Show markers: " .. onoff(FT.Markers) FT.SaveCfg() end)
+        lo = UI:CreateOption(fsec, "Leave freecam after TP: " .. onoff(FT.Leave), function() FT.Leave = not FT.Leave lo.Text = "Leave freecam after TP: " .. onoff(FT.Leave) FT.SaveCfg() end)
+        UI:CreateSlider(fsec, "Max mark distance", 100, 2000, FT.MaxDist, function(v) FT.MaxDist = v FT.SaveCfg() end, function(v) return v .. " studs" end, true)
+        UI:CreateKeybind(fsec, "Freecam TP: TP to mouse point key", FT.Key, function(k) FT.Key = k FT.KeyT = os.clock() end)
     end)
 
     -- TESTING PAGE: simple flow is Refresh -> Find levers -> set a number on each named lever.
@@ -4803,6 +4863,7 @@ env.JudoUnload = function()
         if Tr then Tr.Raining = false Tr.RainGen = (Tr.RainGen or 0) + 1 Tr.FlingAllOn = false Tr.FlingAllGen = (Tr.FlingAllGen or 0) + 1 end
         if Stabilizer then Stabilizer.On = false Stabilizer.Gen = (Stabilizer.Gen or 0) + 1 end
     end)
+    pcall(function() if State.FreecamTP then State.FreecamTP.Stop(true) end end) -- Freecam TP markers + HUD
     if State.Features.Freecam and State.Features.Freecam.Enabled then pcall(SetFreecam, false) end
     for _, conn in pairs(State.Connections) do if conn then conn:Disconnect() end end
     if State.NoclipCache then

@@ -1870,6 +1870,283 @@ local function ToggleDodgeTrainer()
     return true
 end
 
+-- MOUNT + MOUNT FLY ("horse fly"). Generic: a "mount" is anything you ride - a seat / vehicle your Humanoid is sitting in (SeatPart), or a model
+-- your character is welded / attached to (a non-character, unanchored assembly). State.Mount: .Active() .Root() .Model() .Seat() .Name() .Info()
+-- .Owner() (network-ownership text) .Refresh(force) .Pivot(cf). Pivot moves the WHOLE mount together with you (relative offsets kept, speeds zeroed)
+-- when 'Move mount with me' (State.Features.MountFly.MoveWith, default ON) is on; otherwise / when not mounted it moves just your HumanoidRootPart.
+-- The waypoint teleport / glide / hop / route code calls it. MOUNT FLY (Features:ToggleMountFly, toggle "MountFly"): WASD / joystick + Space / Shift fly
+-- the mount with a LinearVelocity + AlignOrientation on its root part. Settings live in State.Features.MountFly (Settings > Advanced saves them).
+-- NETWORK OWNERSHIP: the mount's movement only replicates to other players if YOUR client owns its physics (usually true for a mount you ride).
+-- If the game anchors it or controls it on the server it may snap back; your own character's position replicates either way.
+do
+    local CAS = game:GetService("ContextActionService")
+    local LP = Players.LocalPlayer
+    local MF = {On = false, Gen = 0, Speed = 80, VSpeed = 60, Smooth = 0.5, KeepUpright = true, Hover = true, DismountStops = true, Arm = true, MoveWith = true, Status = "off"}
+    State.Features.MountFly = MF
+    local M = {}
+    State.Mount = M
+    local S = {t = 0, res = {active = false}}
+    local built = {}
+
+    local function upModel(inst)
+        local p = inst and inst.Parent
+        while p and not p:IsA("Model") do p = p.Parent end
+        return p
+    end
+    local function compute()
+        local char, hrp, hum = GetChar()
+        local res = {char = char, active = false}
+        if not (char and hrp and hrp.Parent and hum) then return res end
+        local root
+        local seat = hum.SeatPart
+        if seat and seat.Parent then
+            local ar = seat.AssemblyRootPart or seat
+            if not ar:IsDescendantOf(char) then root = ar res.seat = seat res.how = "seat" end
+        end
+        if not root then
+            local ar = hrp.AssemblyRootPart
+            if ar and not ar:IsDescendantOf(char) and not ar.Anchored then root = ar res.how = "attached" end
+        end
+        if not root or not root:IsDescendantOf(workspace) then return res end
+        local model = upModel(res.seat or root)
+        while model and not root:IsDescendantOf(model) do model = upModel(model) end
+        if model == char then model = nil end
+        res.active, res.root, res.model, res.name = true, root, model, (model and model.Name) or root.Name
+        return res
+    end
+    function M.Refresh(force)
+        local now = os.clock()
+        if force or now - S.t >= 0.2 or S.res.char ~= LP.Character then
+            S.t = now
+            local ok, res = pcall(compute)
+            S.res = ok and res or {active = false}
+        end
+        return S.res
+    end
+    function M.Active() return M.Refresh().active == true end
+    function M.Root() return M.Refresh().root end
+    function M.Model() return M.Refresh().model end
+    function M.Seat() return M.Refresh().seat end
+    function M.Name() return M.Refresh().name end
+    function M.Info() local r = M.Refresh() return r.active and ("Mounted on: " .. tostring(r.name)) or "Mounted on: nothing (sit on a mount first)" end
+    -- do I appear to own the mount's physics? (text; only a guess from what a client can read)
+    function M.Owner()
+        local r = M.Refresh()
+        if not r.active then return "not mounted" end
+        local root = r.root
+        if root.Anchored then return "the mount is anchored (the game holds it in place) - it cannot be flown" end
+        local owned = "unknown"
+        local ok, o = pcall(function() return root:GetNetworkOwner() end)
+        if ok then
+            owned = (o == LP) and "yes" or "no"
+        else
+            local fn = getgenv and getgenv().isnetworkowner
+            if type(fn) == "function" then
+                local ok2, v = pcall(fn, root)
+                if ok2 then owned = v and "yes" or "no" end
+            end
+        end
+        local extra = ""
+        pcall(function()
+            local can, why = root:CanSetNetworkOwnership()
+            if can == false then extra = " (cannot be owned: " .. tostring(why) .. ")" end
+        end)
+        if owned == "yes" then return "you appear to own it - its movement replicates to others" .. extra end
+        if owned == "no" then return "NOT yours (server or another player) - it may snap back; your own position still replicates" .. extra end
+        return "unknown (this executor cannot tell) - if it snaps back the server owns it; your own position still replicates" .. extra
+    end
+
+    local function zeroVel(p)
+        if p and p.Parent then
+            p.AssemblyLinearVelocity = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
+        end
+    end
+    -- move the rider (and the whole mount with it) so the rider's HumanoidRootPart ends at cf. Returns true, movedMount
+    function M.Pivot(cf)
+        local _, hrp = GetChar()
+        if not (hrp and hrp.Parent) then return false end
+        if MF.MoveWith ~= false then
+            local r = M.Refresh()
+            if r.active and r.root and r.root.Parent then
+                local ok = pcall(function()
+                    local delta = cf * hrp.CFrame:Inverse()
+                    local model = r.model
+                    if model and model.Parent then model:PivotTo(delta * model:GetPivot()) else r.root.CFrame = delta * r.root.CFrame end
+                    if (hrp.Position - cf.Position).Magnitude > 3 then hrp:PivotTo(cf) end -- the rider was not carried: place the body too
+                    zeroVel(r.root)
+                    zeroVel(hrp)
+                    built.vel = Vector3.zero
+                end)
+                if ok then return true, true end
+            end
+        end
+        hrp:PivotTo(cf)
+        zeroVel(hrp)
+        return true, false
+    end
+
+    -- ---------- the fly ----------
+    local function teardown()
+        local b = built
+        built = {}
+        for _, k in ipairs({"lv", "ao", "att"}) do
+            if b[k] then pcall(function() b[k]:Destroy() end) end
+        end
+        pcall(function() CAS:UnbindAction("JudoMountFlySink") end)
+        if b.root and b.root.Parent then pcall(zeroVel, b.root) end
+    end
+    local function build(root)
+        local att = Create("Attachment", {Name = "JudoMountAtt", Parent = root})
+        local lv = Create("LinearVelocity", {Name = "JudoMountLV", Parent = root, Attachment0 = att, VelocityConstraintMode = Enum.VelocityConstraintMode.Vector, RelativeTo = Enum.ActuatorRelativeTo.World, VectorVelocity = Vector3.zero, MaxForce = math.huge})
+        local ao = Create("AlignOrientation", {Name = "JudoMountAO", Parent = root, Attachment0 = att, Mode = Enum.OrientationAlignmentMode.OneAttachment, RigidityEnabled = false, MaxTorque = math.huge, Responsiveness = 30, CFrame = root.CFrame})
+        built = {root = root, att = att, lv = lv, ao = ao, vel = root.AssemblyLinearVelocity, face = root.CFrame.LookVector}
+        -- Space would make you jump off the seat: swallow it while flying (Space still reads as "up" below)
+        pcall(function() CAS:BindActionAtPriority("JudoMountFlySink", function() return Enum.ContextActionResult.Sink end, false, 3000, Enum.KeyCode.Space) end)
+    end
+    local function stepFly(dt, r, root)
+        local b = built
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local cf = cam.CFrame
+        local look, right = cf.LookVector, cf.RightVector
+        local typing = UserInputService:GetFocusedTextBox() ~= nil
+        local function down(k) return (not typing) and UserInputService:IsKeyDown(k) end
+        local f = (down(Enum.KeyCode.W) and 1 or 0) - (down(Enum.KeyCode.S) and 1 or 0)
+        local s = (down(Enum.KeyCode.D) and 1 or 0) - (down(Enum.KeyCode.A) and 1 or 0)
+        local u = (down(Enum.KeyCode.Space) and 1 or 0) - ((down(Enum.KeyCode.LeftShift) or down(Enum.KeyCode.LeftControl)) and 1 or 0)
+        local move = look * f + right * s
+        if move.Magnitude < 0.01 and not typing then -- joystick / gamepad: Humanoid.MoveDirection (flat); look up or down to climb or dive
+            local _, _, hum = GetChar()
+            local md = hum and hum.MoveDirection or Vector3.zero
+            if md.Magnitude > 0.05 then
+                local fl = Vector3.new(look.X, 0, look.Z)
+                local slope, fwd = 0, 0
+                if fl.Magnitude > 0.05 then slope = math.clamp(look.Y / fl.Magnitude, -3, 3) fwd = md:Dot(fl.Unit) end
+                move = md + Vector3.new(0, fwd * slope, 0)
+            end
+        end
+        local speed = math.clamp(tonumber(MF.Speed) or 80, 10, 300)
+        local vspeed = math.clamp(tonumber(MF.VSpeed) or 60, 5, 200)
+        local target = (move.Magnitude > 0.01 and move.Unit * speed or Vector3.zero) + Vector3.new(0, u * vspeed, 0)
+        local idle = target.Magnitude < 0.1
+        local rate = 1.5 + 14 * (1 - math.clamp(tonumber(MF.Smooth) or 0.5, 0, 0.95))
+        local vel = b.vel or Vector3.zero
+        vel = vel:Lerp(target, 1 - math.exp(-dt * rate))
+        if idle and vel.Magnitude < 0.3 then vel = Vector3.zero end
+        if idle and MF.Hover == false then
+            b.lv.Enabled = false -- gravity takes over
+            vel = root.AssemblyLinearVelocity
+        else
+            b.lv.Enabled = true
+            b.lv.VectorVelocity = vel
+        end
+        b.vel = vel
+        -- face the camera: the seat (or my body when merely attached) looks where the camera looks
+        local ref = r.seat
+        if not ref then local _, hrp = GetChar() ref = hrp end
+        if ref then
+            local face = look
+            if MF.KeepUpright ~= false then face = Vector3.new(look.X, 0, look.Z) end
+            if face.Magnitude < 0.05 or math.abs(face.Unit.Y) > 0.98 then face = b.face else face = face.Unit end
+            b.face = face
+            local off = root.CFrame:ToObjectSpace(ref.CFrame)
+            local offRot = off - off.Position
+            b.ao.CFrame = CFrame.lookAt(Vector3.zero, face) * offRot:Inverse()
+        end
+        MF.Status = ("flying %s at %d st/s"):format(tostring(r.name), math.floor(vel.Magnitude + 0.5))
+    end
+    local function loop(gen)
+        local flown, lastOwn, last = false, 0, os.clock()
+        while State.Active and MF.On and MF.Gen == gen do
+            RunService.Heartbeat:Wait()
+            if not (State.Active and MF.On and MF.Gen == gen) then break end
+            local now = os.clock()
+            local dt = math.min(now - last, 0.1)
+            last = now
+            local quit = false
+            local ok, err = pcall(function()
+                local r = M.Refresh(true)
+                local root = r.active and r.root
+                if root and root.Anchored then
+                    teardown()
+                    MF.Status = "the mount is anchored by the game - it cannot be flown"
+                    return
+                end
+                if not root then
+                    if built.root then teardown() end
+                    if flown then
+                        flown = false
+                        if MF.DismountStops ~= false then
+                            quit = true
+                            MF.On = false
+                            MF.Gen += 1
+                            MF.Status = "off (you left the mount)"
+                            SyncToggle("MountFly", false)
+                            Notify("Mount fly off: you left the mount")
+                            return
+                        end
+                    end
+                    MF.Status = "armed - sit on a mount to start"
+                    return
+                end
+                if built.root ~= root or not (built.lv and built.lv.Parent == root) then
+                    teardown()
+                    build(root)
+                    Notify("Mount fly: flying " .. tostring(r.name))
+                end
+                flown = true
+                if now - lastOwn > 1 then lastOwn = now MF.OwnerText = M.Owner() end
+                stepFly(dt, r, root)
+            end)
+            if not ok then
+                warn("[Judo Hub] Mount fly error: " .. tostring(err))
+                quit = true
+                MF.On = false
+                MF.Gen += 1
+                MF.Status = "off (error)"
+                SyncToggle("MountFly", false)
+                Notify("Mount fly stopped (error, see F9)", "error")
+            end
+            if quit then break end
+        end
+        if MF.Gen == gen or not MF.On then teardown() end
+    end
+
+    function Features:ToggleMountFly(val)
+        val = val and true or false
+        if val == MF.On then SyncToggle("MountFly", MF.On) return end
+        if not val then
+            MF.On = false
+            MF.Gen += 1
+            teardown()
+            MF.Status = "off"
+            SyncToggle("MountFly", false)
+            Notify("Mount fly off")
+            return
+        end
+        if State.Features.Fly.Enabled then
+            SyncToggle("MountFly", false)
+            Notify("Turn Fly off first - it and Mount fly fight over the same body")
+            return
+        end
+        if not M.Active() then
+            if MF.Arm == false then
+                SyncToggle("MountFly", false)
+                Notify("Sit on a mount first", "error")
+                return
+            end
+            Notify("Sit on a mount first - Mount fly is armed and starts when you mount")
+        end
+        teardown()
+        MF.On = true
+        MF.Gen += 1
+        MF.Status = "armed - sit on a mount to start"
+        SyncToggle("MountFly", true)
+        task.spawn(loop, MF.Gen)
+    end
+end
+
 -- PANIC: force every troll loop off at once. Each loop is Gen-guarded, so bumping the Gen (and clearing
 -- the flags) makes them all exit on their next frame, and each loop puts back what it changed (AutoRotate, HipHeight,
 -- sim radius, camera). Every step runs on its own so one failing step can't stop the rest.
@@ -1905,11 +2182,13 @@ local function StopAll()
     stop(function() F.BlackHole.On = false F.BlackHole.Gen += 1 end)
     stop(function() FollowX.On = false FollowX.Gen += 1 FollowX.Status = "off" end)
     stop(function() Stabilizer.On = false Stabilizer.Gen += 1 end)
+    stop(function() local ft = State.FreecamTP if ft and ft.On then ft.Stop(true) end end) -- Freecam TP mode (markers + HUD)
     stop(function() if State.DodgeTrainerStop then State.DodgeTrainerStop() end end) -- fake test shots and their panel
     stop(function() SessionNote("PANIC: all loops stopped") end)
     stop(StopLockOn) stop(StopLockEsp) stop(StopTeamScan) stop(StopVisuals) stop(StopDodge) stop(StopInvis)
     stop(function() if F.Freecam and F.Freecam.Enabled and SetFreecam then SetFreecam(false) end end) -- give the camera back too
     stop(function() local w = State.Waypoints if w and w.Cancel then w.Cancel() end end) -- waypoint glide
+    stop(function() if Features.ToggleMountFly then Features:ToggleMountFly(false) end end) -- mount fly
     stop(function() local sn = State.SafeNet if sn and sn.Enabled then sn.Check(true) end end) -- if a stopped feature left you in the void / a wall, put you back
     Notify(("Panic: stopped all troll loops (%d steps)"):format(n))
 end
@@ -2702,12 +2981,12 @@ do
             local d = cf.Position - r.Position
             local step = math.clamp(speed, 10, 2000) * dt
             if d.Magnitude <= step then
-                r:PivotTo(cf)
+                State.Mount.Pivot(cf) -- moves your mount too when you are riding one
                 r.AssemblyLinearVelocity = Vector3.zero
                 r.AssemblyAngularVelocity = Vector3.zero
                 return "done"
             end
-            r:PivotTo(CFrame.new(r.Position + d.Unit * step) * rot)
+            State.Mount.Pivot(CFrame.new(r.Position + d.Unit * step) * rot)
             r.AssemblyLinearVelocity = Vector3.zero
         end
     end
@@ -2728,9 +3007,9 @@ do
             local last = d.Magnitude <= dist
             local okP = pcall(function()
                 if last then
-                    r:PivotTo(cf)
+                    State.Mount.Pivot(cf)
                 else
-                    r:PivotTo(CFrame.new(r.Position + d.Unit * dist + Vector3.new(0, lift, 0)) * rot)
+                    State.Mount.Pivot(CFrame.new(r.Position + d.Unit * dist + Vector3.new(0, lift, 0)) * rot)
                 end
                 r.AssemblyLinearVelocity = Vector3.zero
                 r.AssemblyAngularVelocity = Vector3.zero
@@ -2747,7 +3026,7 @@ do
         W.Cancel()
         style = style or W.Style
         if style ~= "Glide" and style ~= "Hops" then
-            hrp:PivotTo(cf)
+            State.Mount.Pivot(cf)
             hrp.AssemblyLinearVelocity = Vector3.zero
             hrp.AssemblyAngularVelocity = Vector3.zero
             Notify("Teleported to " .. label .. " (everyone sees you move)", "success")
@@ -3050,7 +3329,7 @@ do
                 elseif style == "Hops" then
                     res = hopTo(char, cf, function() return routeAlive(gen) end)
                 else
-                    hrp:PivotTo(cf)
+                    State.Mount.Pivot(cf)
                     hrp.AssemblyLinearVelocity = Vector3.zero
                     hrp.AssemblyAngularVelocity = Vector3.zero
                 end
@@ -3656,7 +3935,7 @@ do
         end
         local function moveTo(ctx, char, hrp, cf, style, spd, hd, ht, arrive)
             if style ~= "Glide" and style ~= "Hops" then
-                hrp:PivotTo(cf)
+                State.Mount.Pivot(cf)
                 hrp.AssemblyLinearVelocity = Vector3.zero
                 hrp.AssemblyAngularVelocity = Vector3.zero
                 return nil
@@ -3742,7 +4021,7 @@ do
             if style ~= "Instant" and style ~= "Glide" and style ~= "Hops" then style = W.Style end
             W.Prev = hrp.CFrame
             if style == "Instant" then
-                if type(TeleportTo) == "function" then TeleportTo(p) else hrp:PivotTo(tHrp.CFrame * CFrame.new(0, 0, 3)) end
+                if type(TeleportTo) == "function" then TeleportTo(p) else State.Mount.Pivot(tHrp.CFrame * CFrame.new(0, 0, 3)) end
                 return nil
             end
             return moveTo(ctx, char, hrp, tHrp.CFrame * CFrame.new(0, 0, 3), style, W.Speed, nil, nil, true)
@@ -4071,6 +4350,348 @@ do
     end))
 end
 
+-- FREECAM TP (Waypoints tab): turn freecam on, then mark spots / teleport to the point under your mouse. Marks are normal waypoints ("Mark N")
+-- saved per game through the waypoints store. The freecam camera and the world markers are YOU ONLY (client-side); the teleport moves your
+-- REAL character, so everyone sees it. Click = mark, right-click a marker = remove, middle click / T = TP to the mouse point, Enter = TP to
+-- the last mark, Backspace = undo last mark. Travel uses State.Waypoints.Tp (so the Waypoints travel style / mount-aware helper apply).
+-- Gen-guarded; ends on toggle off, respawn, Panic / StopAll, unload and when freecam is switched off elsewhere.
+-- API: State.FreecamTP.Start() | .Stop() | .Toggle() | .Mark() | .Undo() | .TpHere() | .TpLast() | .TestOn() | .TestOff()
+do
+    local FT = {On = false, Gen = 0, Started = false, MarkClick = true, Snap = true, Markers = true, MaxDist = 500, Leave = true,
+        Key = Enum.KeyCode.T, KeyT = 0, RDown = 0, RPos = Vector2.zero, RValid = false, Shown = {}, Rev = -1, TestId = nil}
+    State.FreecamTP = FT
+    local CFG_KEYS = {"MarkClick", "Snap", "Markers", "MaxDist", "Leave"}
+    StoreLoad("freecamTpCfg", FT, CFG_KEYS)
+    FT.MaxDist = math.clamp(FT.MaxDist, 100, 2000)
+    FT.SaveCfg = function() StoreSave("freecamTpCfg", FT, CFG_KEYS) end
+    local MAXN = 30
+    local folder, hud
+
+    local function finite(n) return type(n) == "number" and n == n and math.abs(n) < 1e7 end
+    local function round2(v) return math.floor(v * 100 + 0.5) / 100 end
+    local function charHeight()
+        local _, hrp, hum = GetChar()
+        if hrp and hum then return hum.HipHeight + hrp.Size.Y / 2 + 0.1 end
+        return 3
+    end
+    local function markNum(name) return type(name) == "string" and tonumber(name:match("^Mark (%d+)$")) end
+    local function bucket()
+        local s = State.Store
+        if type(s.waypoints) ~= "table" then s.waypoints = {} end
+        local key = tostring(game.PlaceId)
+        local b = s.waypoints[key]
+        if type(b) ~= "table" then b = {} s.waypoints[key] = b end
+        return b
+    end
+    local function indexOfId(id)
+        for i, e in ipairs(State.Waypoints.List()) do if e.id == id then return i end end
+        return nil
+    end
+    local function removeId(id)
+        local i = id and indexOfId(id)
+        if i then return State.Waypoints.Delete(i) end
+        return false
+    end
+    -- add a waypoint at a CFrame (same entry shape as Waypoints.Save). Returns the new id or nil.
+    local function addEntry(cf, name)
+        local W = State.Waypoints
+        local b = bucket()
+        if #b >= MAXN then Notify("Freecam TP: this game already has " .. MAXN .. " waypoints (delete one first)", "error") return nil end
+        local seq = (tonumber(State.Store.waypointSeq) or 0) + 1
+        State.Store.waypointSeq = seq
+        local p = cf.Position
+        local _, ry = cf:ToOrientation()
+        if not (finite(p.X) and finite(p.Y) and finite(p.Z)) then return nil end
+        b[#b + 1] = {id = seq, name = name, x = round2(p.X), y = round2(p.Y), z = round2(p.Z), ry = round2(ry)}
+        W.Rev += 1
+        SaveStore()
+        return seq
+    end
+    local function marks()
+        local out = {}
+        for _, e in ipairs(State.Waypoints.List()) do
+            local n = markNum(e.name)
+            if n then out[#out + 1] = {id = e.id, name = e.name, n = n, x = e.x, y = e.y, z = e.z} end
+        end
+        return out
+    end
+    local function lastMark()
+        local best
+        for _, m in ipairs(marks()) do if not best or m.id > best.id then best = m end end
+        return best
+    end
+
+    -- ----- world markers + HUD (client only) -----
+    local function clearMarkers()
+        FT.Shown = {}
+        if folder then pcall(function() folder:Destroy() end) folder = nil end
+    end
+    local function syncMarkers()
+        FT.Rev = State.Waypoints.Rev
+        if not FT.On or not FT.Markers then clearMarkers() return end
+        if not (folder and folder.Parent) then
+            folder = Instance.new("Folder")
+            folder.Name = "JudoFreecamTPMarks"
+            folder.Parent = workspace
+            FT.Shown = {}
+        end
+        local want, drop = {}, charHeight() - 0.8
+        for _, m in ipairs(marks()) do want[m.id] = m end
+        for id, rec in pairs(FT.Shown) do
+            if not want[id] or rec.name ~= want[id].name or not rec.part.Parent then rec.part:Destroy() FT.Shown[id] = nil end
+        end
+        for id, m in pairs(want) do
+            if not FT.Shown[id] then
+                local part = Instance.new("Part")
+                part.Name = "JudoMark"
+                part.Shape = Enum.PartType.Ball
+                part.Size = Vector3.new(2.4, 2.4, 2.4)
+                part.Anchored, part.CanCollide, part.CanTouch = true, false, false
+                part.CanQuery = true
+                part.Material = Enum.Material.Neon
+                part.Color = Color3.fromRGB(255, 190, 60)
+                part.Position = Vector3.new(m.x, m.y - drop, m.z)
+                part:SetAttribute("wid", id)
+                local bb = Instance.new("BillboardGui")
+                bb.Size = UDim2.fromOffset(110, 22)
+                bb.StudsOffset = Vector3.new(0, 2.2, 0)
+                bb.AlwaysOnTop = true
+                bb.Parent = part
+                local tl = Instance.new("TextLabel")
+                tl.Size = UDim2.fromScale(1, 1)
+                tl.BackgroundTransparency = 1
+                tl.Text = m.name
+                tl.TextColor3 = Color3.fromRGB(255, 220, 120)
+                tl.TextStrokeTransparency = 0.3
+                tl.TextSize = 14
+                tl.Font = Enum.Font.GothamBold
+                tl.Parent = bb
+                part.Parent = folder
+                FT.Shown[id] = {part = part, name = m.name}
+            end
+        end
+    end
+    local function clearHud() if hud then pcall(function() hud:Destroy() end) hud = nil end end
+    local function buildHud()
+        clearHud()
+        pcall(function()
+            local g = Instance.new("ScreenGui")
+            g.Name = "JudoFreecamTPHud"
+            g.ResetOnSpawn = false
+            g.IgnoreGuiInset = true
+            g.DisplayOrder = 49
+            g.Parent = (gethui and gethui()) or Players.LocalPlayer:WaitForChild("PlayerGui")
+            local tl = Instance.new("TextLabel")
+            tl.Size = UDim2.fromOffset(640, 26)
+            tl.AnchorPoint = Vector2.new(0.5, 0)
+            tl.Position = UDim2.new(0.5, 0, 0, 8)
+            tl.BackgroundColor3 = Color3.fromRGB(20, 20, 28)
+            tl.BackgroundTransparency = 0.25
+            tl.TextColor3 = Color3.fromRGB(255, 220, 120)
+            tl.TextSize = 14
+            tl.Font = Enum.Font.GothamBold
+            tl.Text = "FREECAM TP: click = mark, middle = TP here, Enter = TP to last mark, Backspace = undo"
+            tl.Active = false
+            tl.Parent = g
+            hud = g
+        end)
+    end
+
+    function FT.Stop(silent)
+        if not FT.On then return end
+        FT.On = false
+        FT.Gen += 1
+        clearMarkers()
+        clearHud()
+        if FT.Started then
+            FT.Started = false
+            local Fc = State.Features.Freecam
+            if Fc and Fc.Enabled and SetFreecam then pcall(SetFreecam, false) end
+        end
+        local t = State.Toggles.FreecamTP
+        if t and t.Active then t:Set(false) end
+        if not silent then Notify("Freecam TP off") end
+    end
+
+    function FT.Start()
+        if FT.On or not State.Active then return end
+        FT.On = true
+        FT.Gen += 1
+        local gen = FT.Gen
+        local Fc = State.Features.Freecam
+        FT.Started = not (Fc and Fc.Enabled)
+        if FT.Started then SetFreecam(true) end
+        buildHud()
+        syncMarkers()
+        task.spawn(function()
+            while State.Active and FT.On and FT.Gen == gen do
+                task.wait(0.2)
+                if FT.Gen ~= gen then return end
+                local f = State.Features.Freecam
+                if not (f and f.Enabled) then FT.Started = false break end -- freecam was switched off elsewhere (Panic, button)
+                if FT.Rev ~= State.Waypoints.Rev then pcall(syncMarkers) end
+            end
+            if FT.Gen == gen then FT.Stop(true) end
+        end)
+        Notify("Freecam TP on: your camera and markers are only yours; teleporting moves your real character")
+    end
+    function FT.Toggle() if FT.On then FT.Stop() else FT.Start() end end
+
+    -- ----- picking a point under the mouse -----
+    local function rayParams(withMarks)
+        local rp = RaycastParams.new()
+        if withMarks then
+            rp.FilterType = Enum.RaycastFilterType.Include
+            rp.FilterDescendantsInstances = {folder}
+        else
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            local ex = {}
+            if folder then ex[#ex + 1] = folder end
+            local ch = Players.LocalPlayer.Character
+            if ch then ex[#ex + 1] = ch end
+            rp.FilterDescendantsInstances = ex
+        end
+        return rp
+    end
+    local function mouseRay()
+        local cam = workspace.CurrentCamera
+        if not cam then return nil end
+        local loc = UserInputService:GetMouseLocation()
+        local r = cam:ViewportPointToRay(loc.X, loc.Y)
+        return r.Origin, r.Direction.Unit, cam
+    end
+    -- returns a CFrame to stand at (with camera yaw), and whether the ray really hit something
+    local function pickPoint()
+        local o, d, cam = mouseRay()
+        if not o then return nil end
+        local rp = rayParams(false)
+        local res = workspace:Raycast(o, d * FT.MaxDist, rp)
+        local hitPos, nrm, hit
+        if res then hitPos, nrm, hit = res.Position, res.Normal, true
+        else hitPos, nrm, hit = o + d * FT.MaxDist, Vector3.new(0, 1, 0), false end
+        local p = hitPos + nrm * 0.5
+        if FT.Snap then
+            local down = workspace:Raycast(hitPos + nrm, Vector3.new(0, -150, 0), rp)
+            if down then p = down.Position end
+        end
+        local _, ry = cam.CFrame:ToOrientation()
+        return CFrame.new(p + Vector3.new(0, charHeight(), 0)) * CFrame.Angles(0, ry, 0), hit
+    end
+    local function nextName()
+        local mx = 0
+        for _, m in ipairs(marks()) do if m.n > mx then mx = m.n end end
+        return "Mark " .. (mx + 1)
+    end
+
+    function FT.Mark()
+        if not FT.On then return nil end
+        local cf, hit = pickPoint()
+        if not cf then return nil end
+        local name = nextName()
+        local id = addEntry(cf, name)
+        if not id then return nil end
+        syncMarkers()
+        Notify(hit and ("Marked " .. name) or ("Nothing under the mouse: marked " .. name .. " at max distance (" .. FT.MaxDist .. " studs)"), "success")
+        return id
+    end
+    function FT.Undo()
+        local m = lastMark()
+        if not m then Notify("Freecam TP: no marks to undo") return false end
+        removeId(m.id)
+        syncMarkers()
+        Notify("Removed " .. m.name)
+        return true
+    end
+    local function finishTp(ok)
+        if ok and FT.Leave and FT.On then FT.Stop() end
+    end
+    function FT.TpLast()
+        local m = lastMark()
+        if not m then Notify("Freecam TP: no marks yet (click to mark one)") return false end
+        local i = indexOfId(m.id)
+        if not i then return false end
+        local ok = State.Waypoints.Tp(i)
+        finishTp(ok)
+        return ok
+    end
+    function FT.TpHere()
+        local cf = pickPoint()
+        if not cf then return false end
+        local id = addEntry(cf, "__fctp") -- temporary waypoint so the shared travel code does the move
+        if not id then return false end
+        local i = indexOfId(id)
+        local ok = i and State.Waypoints.Tp(i) or false
+        removeId(id)
+        finishTp(ok)
+        return ok
+    end
+    local function removeUnderMouse()
+        if not (folder and folder.Parent) then return end
+        local o, d = mouseRay()
+        if not o then return end
+        local res = workspace:Raycast(o, d * 2000, rayParams(true))
+        local id = res and res.Instance and res.Instance:GetAttribute("wid")
+        if id and removeId(id) then syncMarkers() Notify("Removed marker") end
+    end
+
+    -- ----- input (one permanent connection set; everything checks FT.On) -----
+    local function overHub(loc)
+        if not (State.Visible and not State.Minimized and State.Gui) then return false end
+        local main = State.Gui:FindFirstChild("Main")
+        if not main then return false end
+        local pt = loc
+        if not State.Gui.IgnoreGuiInset then pt = loc - game:GetService("GuiService"):GetGuiInset() end
+        local a, s = main.AbsolutePosition, main.AbsoluteSize
+        return pt.X >= a.X and pt.X <= a.X + s.X and pt.Y >= a.Y and pt.Y <= a.Y + s.Y
+    end
+    table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input, gpe)
+        if not (FT.On and State.Active) or State.Rebinding then return end
+        local t = input.UserInputType
+        if t == Enum.UserInputType.Keyboard then
+            if gpe or UserInputService:GetFocusedTextBox() then return end
+            if os.clock() - FT.KeyT < 0.4 then return end
+            local k = input.KeyCode
+            if k == Enum.KeyCode.Return or k == Enum.KeyCode.KeypadEnter then pcall(FT.TpLast)
+            elseif k == Enum.KeyCode.Backspace then pcall(FT.Undo)
+            elseif k ~= Enum.KeyCode.Unknown and k == FT.Key then pcall(FT.TpHere) end
+            return
+        end
+        local loc = UserInputService:GetMouseLocation()
+        if gpe or overHub(loc) then FT.RValid = false return end
+        if t == Enum.UserInputType.MouseButton1 then
+            if FT.MarkClick then pcall(FT.Mark) end
+        elseif t == Enum.UserInputType.MouseButton2 then
+            FT.RDown, FT.RPos, FT.RValid = os.clock(), loc, true
+        elseif t == Enum.UserInputType.MouseButton3 then
+            pcall(FT.TpHere)
+        end
+    end))
+    table.insert(State.Connections, UserInputService.InputEnded:Connect(function(input)
+        if not (FT.On and FT.RValid) or input.UserInputType ~= Enum.UserInputType.MouseButton2 then return end
+        FT.RValid = false
+        -- a quick right-click (not a look-around drag) removes the marker under the mouse
+        if os.clock() - FT.RDown < 0.3 and (UserInputService:GetMouseLocation() - FT.RPos).Magnitude < 6 then pcall(removeUnderMouse) end
+    end))
+    local lpF = Players.LocalPlayer
+    if lpF then table.insert(State.Connections, lpF.CharacterAdded:Connect(function() if FT.On then FT.Stop() end end)) end
+
+    -- self-test helpers: on = mode on + a mark 8 studs in front of you; off = remove that mark and restore
+    function FT.TestOn()
+        local _, hrp = GetChar()
+        if not hrp then return false end
+        FT.Start()
+        local cf = CFrame.new(hrp.Position + hrp.CFrame.LookVector * 8)
+        FT.TestId = addEntry(cf, nextName())
+        syncMarkers()
+        return FT.TestId ~= nil
+    end
+    function FT.TestOff()
+        if FT.TestId then removeId(FT.TestId) FT.TestId = nil end
+        FT.Stop(true)
+        return true
+    end
+end
+
 -- SELF-TEST HOOK: lets a separate test script switch every solo-testable feature on and off and read the result.
 -- It only exposes the hub's own tables to your own executor session (getgenv); nothing here runs by itself.
 do
@@ -4080,6 +4701,10 @@ do
     genv.JudoState = State
     genv.JudoTests = {
         {"Fly", function() F:ToggleFly(true) end, function() F:ToggleFly(false) end},
+        {"MountFly", function()
+            if not State.Mount.Active() then SessionNote("MountFly test: skipped (not mounted)") Notify("MountFly test skipped: sit on a mount first") return end
+            F:ToggleMountFly(true)
+        end, function() F:ToggleMountFly(false) end},
         {"Noclip", function() F:ToggleNoclip(true) end, function() F:ToggleNoclip(false) end},
         {"WalkSpeed", function() F:ToggleWalkSpeed(true) end, function() F:ToggleWalkSpeed(false) end},
         {"JumpPower", function() F:ToggleJumpPower(true) end, function() F:ToggleJumpPower(false) end},
@@ -4139,5 +4764,6 @@ do
         {"PinNearest", flip(TogglePinNearest), flip(TogglePinNearest)},
         {"Possess", flip(TogglePossess), flip(TogglePossess)},
         {"VisualCombo", flip(ToggleVisualCombo), flip(ToggleVisualCombo)},
+        {"FreecamTP", function() State.FreecamTP.TestOn() end, function() State.FreecamTP.TestOff() end},
     }
 end

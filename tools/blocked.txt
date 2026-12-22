@@ -1,1 +1,0 @@
-# logins that are never offered a slot again (one per line)

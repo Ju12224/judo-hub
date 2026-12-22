@@ -3594,10 +3594,8 @@ end
 do
     local W = {Style = "Instant", Speed = 150, AutoDeath = false, Gen = 0, Idx = 0, Prev = nil, Gliding = false, ClearArm = 0, Rev = 0, KeyT = 0,
         HopDist = 50, HopDelay = 0.05, HopLift = false, -- "Hops" style (string teleport): fixed-length jumps toward the target
-        Keys = {Save = Enum.KeyCode.Unknown, Next = Enum.KeyCode.Unknown, Prev = Enum.KeyCode.Unknown, Back = Enum.KeyCode.Unknown, Route = Enum.KeyCode.Unknown, Block = Enum.KeyCode.Unknown}}
+        Keys = {Save = Enum.KeyCode.Unknown, Next = Enum.KeyCode.Unknown, Prev = Enum.KeyCode.Unknown, Back = Enum.KeyCode.Unknown, Panel = Enum.KeyCode.Unknown, Chain = Enum.KeyCode.Unknown}}
     State.Waypoints = W
-    local R = {Gen = 0, Playing = false, Status = "idle"}
-    W.Route = R
     local MAXN = 30
     local CFG_KEYS = {"Style", "Speed", "AutoDeath", "HopDist", "HopDelay", "HopLift"}
     StoreLoad("waypointCfg", W, CFG_KEYS)
@@ -3646,8 +3644,8 @@ do
     end
 
     function W.Cancel()
-        W.Gen += 1 W.Gliding = false R.Gen += 1 R.Playing = false
-        if W.BlockStop then pcall(W.BlockStop, true) end -- Panic / StopAll / a new teleport also end a running block script
+        W.Gen += 1 W.Gliding = false
+        if W.ChainStop then pcall(W.ChainStop, true) end -- Panic / StopAll / a new teleport also end a running Waypoint TP chain
     end
 
     function W.Save(name, silent)
@@ -3684,16 +3682,78 @@ do
         return out
     end
 
+    -- GROUND: where the root must be to stand ON the ground below p. Casts straight down from 150 studs above p and from just above p (a roof can
+    -- hide the floor) and takes the hit whose standing height is closest to refY. Ignores your character, your mount, other characters, non-collidable
+    -- and > 0.9 transparent parts (Terrain / water counts as ground). With dir + range: when nothing is below p, p slides forward / back along dir in
+    -- 2-stud steps (up to range) to find ground. Returns the root Vector3 or nil (void / no ground). maxd = how far from refY a hit may be (default 80).
+    function W.Ground(char, p, refY, dir, range, maxd)
+        local _, hrp, hum = GetChar()
+        if not (hrp and hrp.Parent and hum) then return nil end
+        local ex = {char or hrp.Parent}
+        local mm
+        pcall(function() if State.Mount.Active() then mm = State.Mount.Model() end end)
+        if typeof(mm) == "Instance" then ex[#ex + 1] = mm end
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Exclude
+        rp.FilterDescendantsInstances = ex
+        local function cast(o)
+            for _ = 1, 10 do
+                local res = workspace:Raycast(o, Vector3.new(0, -700, 0), rp)
+                if not res then return nil end
+                local inst = res.Instance
+                local m = inst:FindFirstAncestorOfClass("Model")
+                local isChar = m and m:FindFirstChildOfClass("Humanoid")
+                if inst:IsA("Terrain") or (inst.CanCollide and inst.Transparency <= 0.9 and not isChar) then return res.Position.Y end
+                ex[#ex + 1] = inst
+                rp.FilterDescendantsInstances = ex
+            end
+            return nil
+        end
+        local hh = hum.HipHeight + hrp.Size.Y / 2 + (hum.RigType == Enum.HumanoidRigType.R6 and 2 or 0) + 0.1
+        if mm then -- riding: keep the rider's current height above the ground
+            local g0 = cast(hrp.Position + Vector3.new(0, 2, 0))
+            if g0 and hrp.Position.Y - g0 > 0 and hrp.Position.Y - g0 < 40 then hh = hrp.Position.Y - g0 end
+        end
+        refY = refY or p.Y
+        maxd = maxd or 80
+        local function at(q)
+            local a, b = cast(q + Vector3.new(0, 150, 0)), cast(q + Vector3.new(0, 4, 0))
+            local best = a
+            if b and (not best or math.abs(b + hh - refY) < math.abs(best + hh - refY)) then best = b end
+            if best and math.abs(best + hh - refY) <= maxd then return Vector3.new(q.X, best + hh, q.Z) end
+            return nil
+        end
+        local d = (dir and dir.Magnitude > 0.01) and Vector3.new(dir.X, 0, dir.Z).Unit or nil
+        local r = (d and range) and math.floor(range) or 0
+        for o = 0, r, 2 do
+            for _, sgn in ipairs(o == 0 and {1} or {1, -1}) do
+                local g = at(d and (p + d * (o * sgn)) or p)
+                if g then return g end
+            end
+        end
+        return nil
+    end
+    -- a saved destination that floats more than ~4 studs above the ground is brought down onto it (no ground below: unchanged)
+    function W.LandCF(cf)
+        local gp = W.Ground(nil, cf.Position, cf.Position.Y, nil, nil, 3000)
+        if gp and cf.Position.Y - gp.Y > 4 then return CFrame.new(gp) * (cf - cf.Position) end
+        return cf
+    end
+
     -- blocking glide of the real root toward cf at `speed` studs/s; ok() = keep going. Returns "done" | "cancelled" | "interrupted" (died / respawned)
-    local function glideTo(char, cf, speed, ok)
+    -- nat (optional, Waypoint TP): {cap = max studs/s, decel = slow down for the last 10 studs}
+    local function glideTo(char, cf, speed, ok, nat)
         local rot = cf - cf.Position
+        if nat and nat.cap then speed = math.min(speed, nat.cap) end
         while true do
             local dt = math.min(RunService.Heartbeat:Wait(), 0.1)
             if not State.Active or not ok() then return "cancelled" end
             local c, r, h = GetChar()
             if c ~= char or not (r and r.Parent) or not h or h.Health <= 0 then return "interrupted" end
             local d = cf.Position - r.Position
-            local step = math.clamp(speed, 10, 2000) * dt
+            local sp = math.clamp(speed, 5, 2000)
+            if nat and nat.decel and d.Magnitude < 10 then sp = math.max(sp * (d.Magnitude / 10), 4) end
+            local step = sp * dt
             if d.Magnitude <= step then
                 State.Mount.Pivot(cf) -- moves your mount too when you are riding one
                 r.AssemblyLinearVelocity = Vector3.zero
@@ -3707,10 +3767,13 @@ do
     -- STRING TELEPORT: repeated fixed-length hops (W.HopDist studs, W.HopDelay s apart) straight toward cf; the last hop lands exactly on cf
     -- (saved facing kept). Same contract as glideTo: ok() = keep going; returns "done" | "cancelled" | "interrupted". Others see you appear at each hop point.
     -- hd / ht (optional) override the hop distance / delay for this one trip (block script "Go to" overrides)
-    local function hopTo(char, cf, ok, hd, ht)
-        local dist = math.clamp(hd or W.HopDist, 10, 200)
-        local delay = math.clamp(ht or W.HopDelay, 0, 0.5)
-        local lift = W.HopLift and 4 or 0
+    -- nat (optional, Waypoint TP): {cap = max studs/s, jitter = +-15% delay, decel = shorter hops for the last 10 studs, height = tiny height offset}.
+    -- With nat (or any call that passes one) every intermediate hop stands ON the ground (W.Ground); "noground" = no ground along the way.
+    -- A hop of L studs never comes sooner than L / cap seconds after the previous one. After each hop: velocity zeroed + one Heartbeat to settle.
+    local function hopTo(char, cf, ok, hd, ht, nat)
+        local dist = math.clamp(hd or W.HopDist, 2, 200)
+        local delay = math.clamp(ht or W.HopDelay, 0, 5)
+        local lift = (not nat and W.HopLift) and 4 or 0
         local rot = cf - cf.Position
         local hops = 0
         while true do
@@ -3718,21 +3781,40 @@ do
             local c, r, h = GetChar()
             if c ~= char or not (r and r.Parent) or not h or h.Health <= 0 then return "interrupted" end
             local d = cf.Position - r.Position
-            local last = d.Magnitude <= dist
+            local rem = d.Magnitude
+            local step = dist
+            if nat and nat.decel and rem <= dist + 10 then step = math.clamp(rem * 0.5, 2, dist) end
+            local last = rem <= step
+            local target
+            if last then
+                target = cf
+            elseif nat then
+                local dir = Vector3.new(d.X, 0, d.Z)
+                local gp = W.Ground(char, r.Position + d.Unit * step, r.Position.Y, d.Unit, step)
+                if not gp then return "noground" end
+                if nat.height then gp += Vector3.new(0, math.random() * 0.3, 0) end
+                target = (dir.Magnitude > 0.01) and CFrame.lookAt(gp, gp + dir) or (CFrame.new(gp) * rot)
+            else
+                target = CFrame.new(r.Position + d.Unit * step + Vector3.new(0, lift, 0)) * rot
+            end
+            local t0 = os.clock()
             local okP = pcall(function()
-                if last then
-                    State.Mount.Pivot(cf)
-                else
-                    State.Mount.Pivot(CFrame.new(r.Position + d.Unit * dist + Vector3.new(0, lift, 0)) * rot)
-                end
+                State.Mount.Pivot(target)
                 r.AssemblyLinearVelocity = Vector3.zero
                 r.AssemblyAngularVelocity = Vector3.zero
             end)
             if not okP then return "interrupted" end
             if last then return "done" end
             hops += 1
-            if hops > 400 then return "cancelled" end -- hard cap (400 x 10 studs)
-            task.wait(delay)
+            if hops > 2000 then return "cancelled" end -- hard cap
+            RunService.Heartbeat:Wait() -- let the character settle before the next hop
+            local wt = delay
+            if nat then
+                if nat.jitter then wt = wt * (0.85 + math.random() * 0.3) end
+                if nat.cap then wt = math.max(wt, step / nat.cap) end
+            end
+            wt -= os.clock() - t0
+            if wt > 0 then task.wait(wt) end
         end
     end
     -- move to a CFrame the configured way (hrp already checked by the caller); style = "Instant" | "Glide" | "Hops" (nil = the setting)
@@ -3751,11 +3833,12 @@ do
         W.Gliding = true
         task.spawn(function()
             local reason
-            if hop then reason = hopTo(char, cf, function() return W.Gen == gen end)
+            if hop then reason = hopTo(char, cf, function() return W.Gen == gen end, nil, nil, {height = false})
             else reason = glideTo(char, cf, W.Speed, function() return W.Gen == gen end) end
             if W.Gen == gen then W.Gliding = false end
             if reason == "done" then Notify((hop and "Hopped to " or "Glided to ") .. label, "success")
-            elseif reason == "interrupted" then Notify("Waypoints: " .. (hop and "hop" or "glide") .. " stopped (you died or respawned)") end
+            elseif reason == "interrupted" then Notify("Waypoints: " .. (hop and "hop" or "glide") .. " stopped (you died or respawned)")
+            elseif reason == "noground" then Notify("Waypoints: hop stopped, no ground along the way", "error") end
         end)
         if hop then Notify(("Hopping to %s: %d-stud hops (others see you appear at each hop point)"):format(label, W.HopDist))
         else Notify(("Gliding to %s at %d studs/s (everyone sees you move)"):format(label, W.Speed)) end
@@ -3857,1245 +3940,427 @@ do
         return false
     end
 
-    -- ===== ROUTE: play a list of waypoint steps one after another (3 named slots per game) =====
-    -- State.Store.routes[tostring(PlaceId)] = {cur = 1..3, slots = {{name=, steps = {{id=, wait=, style="Default"|"Instant"|"Glide"}}} x3},
-    -- loop, pingpong, random, nearest, resume (booleans), mult (0.25..4)}. Steps point at waypoint ids, so renaming never breaks a route.
-    -- One Gen-guarded loop (R.Gen) plays it; Panic / StopAll / unload / Stop end it. Your REAL character moves, so everyone sees it.
-    local MAXSTEPS = 100
-    local function routeData()
-        local s = State.Store
-        if type(s.routes) ~= "table" then s.routes = {} end
-        local key = tostring(game.PlaceId)
-        local rd = s.routes[key]
-        if type(rd) ~= "table" then rd = {} s.routes[key] = rd end
-        if type(rd.slots) ~= "table" then rd.slots = {} end
-        for i = 1, 3 do
-            local sl = rd.slots[i]
-            if type(sl) ~= "table" then sl = {} rd.slots[i] = sl end
-            if type(sl.name) ~= "string" or sl.name == "" then sl.name = "Route " .. i end
-            if type(sl.steps) ~= "table" then sl.steps = {} end
-        end
-        if type(rd.cur) ~= "number" or rd.cur < 1 or rd.cur > 3 then rd.cur = 1 end
-        rd.cur = math.floor(rd.cur)
-        for _, k in ipairs({"loop", "pingpong", "random", "nearest"}) do if type(rd[k]) ~= "boolean" then rd[k] = false end end
-        if type(rd.resume) ~= "boolean" then rd.resume = true end
-        if type(rd.mult) ~= "number" or rd.mult ~= rd.mult then rd.mult = 1 end
-        rd.mult = math.clamp(rd.mult, 0.25, 4)
-        return rd
-    end
-    local function curSteps()
-        local rd = routeData()
-        local st = rd.slots[rd.cur].steps
-        for i = #st, 1, -1 do
-            local s = st[i]
-            if type(s) ~= "table" or type(s.id) ~= "number" then
-                table.remove(st, i)
-            else
-                if type(s.wait) ~= "number" or s.wait ~= s.wait then s.wait = 2 end
-                s.wait = math.clamp(s.wait, 0, 300)
-                if s.style ~= "Instant" and s.style ~= "Glide" and s.style ~= "Hops" then s.style = "Default" end
-            end
-        end
-        return st, rd
-    end
-    local function findById(b, id)
-        if type(b) ~= "table" then return nil end
-        for i, e in ipairs(b) do if e.id == id then return e, i end end
-        return nil
-    end
-    W.RouteData = routeData
-    function W.RouteSteps() local st = curSteps() return st end
-
-    function W.RouteAdd(id)
-        local st = curSteps()
-        if type(id) ~= "number" then return false end
-        if #st >= MAXSTEPS then Notify("Route: max " .. MAXSTEPS .. " steps", "error") return false end
-        st[#st + 1] = {id = id, wait = 2, style = "Default"}
-        persist()
-        return true
-    end
-    function W.RouteAddAll()
-        local b = bucket(false)
-        local st = curSteps()
-        if not b or #b == 0 then Notify("Route: no waypoints saved in this game yet") return false end
-        for _, e in ipairs(b) do
-            if #st >= MAXSTEPS then break end
-            st[#st + 1] = {id = e.id, wait = 2, style = "Default"}
-        end
-        persist()
-        return true
-    end
-    function W.RouteMove(i, dir)
-        local st = curSteps()
-        local j = i + (dir < 0 and -1 or 1)
-        if not (st[i] and st[j]) then return false end
-        st[i], st[j] = st[j], st[i]
-        persist()
-        return true
-    end
-    function W.RouteRemove(i)
-        local st = curSteps()
-        if not st[i] then return false end
-        table.remove(st, i)
-        persist()
-        return true
-    end
-    function W.RouteClear()
-        local rd = routeData()
-        rd.slots[rd.cur].steps = {}
-        persist()
-        return true
-    end
-    function W.RouteWait(i, v)
-        local st = curSteps()
-        v = tonumber(v)
-        if not (st[i] and v and v == v) then return false end
-        st[i].wait = math.floor(math.clamp(v, 0, 300) * 10 + 0.5) / 10
-        persist()
-        return true
-    end
-    function W.RouteStyle(i)
-        local s = curSteps()[i]
-        if not s then return false end
-        s.style = (s.style == "Default") and "Instant" or ((s.style == "Instant") and "Glide" or ((s.style == "Glide") and "Hops" or "Default"))
-        persist()
-        return true
-    end
-    function W.RouteSet(k, v)
-        local rd = routeData()
-        if k == "mult" then
-            v = tonumber(v)
-            if not v or v ~= v then return false end
-            rd.mult = math.clamp(v, 0.25, 4)
-        elseif k == "loop" or k == "pingpong" or k == "random" or k == "nearest" or k == "resume" then
-            rd[k] = v and true or false
-        else
-            return false
-        end
-        persist()
-        return true
-    end
-    function W.RouteStop(quiet)
-        local was = R.Playing
-        R.Gen += 1
-        R.Playing = false
-        if was then
-            R.Status = "stopped"
-            if not quiet then Notify("Route stopped") end
-        end
-    end
-    function W.RouteSlot()
-        W.RouteStop(true)
-        local rd = routeData()
-        rd.cur = rd.cur % 3 + 1
-        persist()
-        return rd.slots[rd.cur].name
-    end
-    function W.RouteRename(name)
-        name = trim(name)
-        if name == "" then return false end
-        local rd = routeData()
-        rd.slots[rd.cur].name = name
-        persist()
-        return true
-    end
-
-    local function routeAlive(gen) return State.Active and R.Gen == gen end
-    local function liveNow()
-        local c, r, h = GetChar()
-        if c and r and r.Parent and h and h.Health > 0 then return c, r end
-        return nil
-    end
-    local function waitRespawn(gen)
-        local t0 = os.clock()
-        while routeAlive(gen) and os.clock() - t0 < 60 do
-            local c, r = liveNow()
-            if c then return c, r end
-            R.Status = "waiting for respawn"
-            task.wait(0.25)
-        end
-        return nil
-    end
-    -- go to one step and wait there; "ok" = done, "skip" = waypoint was deleted, "stop" = route ends
-    local function visit(gen, rd, step, k, n)
-        local b = bucket(false)
-        local e = findById(b, step.id)
-        if not e then return "skip" end
-        local name = tostring(e.name)
-        local cf = cfOf(e)
-        while routeAlive(gen) do
-            local char, hrp = liveNow()
-            if not char then
-                if not rd.resume then Notify("Route stopped: your character is gone", "error") return "stop" end
-                char, hrp = waitRespawn(gen)
-                if not char then
-                    if routeAlive(gen) then Notify("Route stopped: no character came back", "error") end
-                    return "stop"
-                end
-                task.wait(0.5)
-                char, hrp = liveNow()
-            end
-            if char then
-                local style = (step.style == "Glide" or step.style == "Instant" or step.style == "Hops") and step.style or W.Style
-                R.Status = ("step %d/%d -> %s (moving)"):format(k, n, name)
-                local res = "done"
-                if style == "Glide" then
-                    res = glideTo(char, cf, math.clamp(W.Speed * rd.mult, 10, 2000), function() return routeAlive(gen) end)
-                elseif style == "Hops" then
-                    res = hopTo(char, cf, function() return routeAlive(gen) end)
-                else
-                    State.Mount.Pivot(cf)
-                    hrp.AssemblyLinearVelocity = Vector3.zero
-                    hrp.AssemblyAngularVelocity = Vector3.zero
-                end
-                if res == "cancelled" then return "stop" end
-                if res == "done" then
-                    local died = false
-                    local t0 = os.clock()
-                    while routeAlive(gen) do
-                        local rem = step.wait / rd.mult - (os.clock() - t0)
-                        if rem <= 0 then break end
-                        R.Status = ("step %d/%d -> %s (waiting %.1fs)"):format(k, n, name, rem)
-                        if not liveNow() then died = true break end
-                        task.wait(0.1)
-                    end
-                    if not routeAlive(gen) then return "stop" end
-                    if not died then return "ok" end
-                end
-                if not rd.resume then Notify("Route stopped: you died or respawned", "error") return "stop" end
-            end
-        end
-        return "stop"
-    end
-    local function runRoute(gen, snap, rd)
-        local n = #snap
-        local startK = 1
-        if rd.nearest and not rd.random then
-            local _, r = liveNow()
-            local b = bucket(false)
-            if r and b then
-                local best
-                for k, s in ipairs(snap) do
-                    local e = findById(b, s.id)
-                    if e then
-                        local d = (Vector3.new(e.x, e.y, e.z) - r.Position).Magnitude
-                        if not best or d < best then best, startK = d, k end
-                    end
-                end
-            end
-        end
-        local first, reason = true, "finished"
-        while routeAlive(gen) do
-            local seq = {}
-            if rd.random then
-                for i = 1, n do seq[i] = i end
-                for i = n, 2, -1 do local j = math.random(i) seq[i], seq[j] = seq[j], seq[i] end
-            else
-                for i = first and startK or (rd.pingpong and 2 or 1), n do seq[#seq + 1] = i end
-                if rd.pingpong then for i = n - 1, 1, -1 do seq[#seq + 1] = i end end
-                if #seq == 0 then seq[1] = n end
-            end
-            first = false
-            local did = false
-            for _, k in ipairs(seq) do
-                local res = visit(gen, rd, snap[k], k, n)
-                if res == "stop" then reason = "stopped" break end
-                if res == "ok" then did = true end
-                task.wait() -- always yield at least once per step (no freeze with 0 s waits)
-            end
-            if reason == "stopped" then break end
-            if not did then reason = "no valid waypoints" break end
-            if not rd.loop then break end
-        end
-        if R.Gen == gen then
-            R.Playing = false
-            R.Status = reason
-            if reason == "finished" then Notify("Route finished", "success")
-            elseif reason ~= "stopped" then Notify("Route: " .. reason, "error") end
-        end
-    end
-    function W.RoutePlay()
-        if R.Playing then return true end
-        local st, rd = curSteps()
-        if #st == 0 then Notify("Route: add some steps first", "error") return false end
-        local char, hrp = liveChar()
-        if not char then return false end
-        local snap = {}
-        for i, s in ipairs(st) do snap[i] = {id = s.id, wait = s.wait, style = s.style} end
-        W.Cancel() -- also ends any glide
-        local gen = R.Gen
-        R.Playing = true
-        R.Status = "starting"
-        W.Prev = hrp.CFrame
-        Notify("Route playing (everyone sees you move along it)")
-        task.spawn(function()
-            local ok, err = pcall(runRoute, gen, snap, rd)
-            if not ok then
-                warn("[Judo Hub] route error: " .. tostring(err))
-                if R.Gen == gen then R.Playing = false R.Status = "error" end
-            end
-        end)
-        return true
-    end
-    function W.RouteToggle()
-        if R.Playing then W.RouteStop() return false end
-        return W.RoutePlay()
-    end
-
-    -- self-test helper: swaps in a 2-step route (0.5 s waits) over the "__test" / "__test2" waypoints, plays it; false restores everything
-    local routeBackup
-    function W.RouteTest(on)
-        if on then
-            local b = bucket(false)
-            local a, c
-            for _, e in ipairs(b or {}) do
-                if e.name == "__test" then a = e elseif e.name == "__test2" then c = e end
-            end
-            if not (a and c) then return false end
-            local rd = routeData()
-            local sl = rd.slots[rd.cur]
-            routeBackup = {steps = sl.steps, slot = rd.cur, loop = rd.loop, pingpong = rd.pingpong, random = rd.random, nearest = rd.nearest, mult = rd.mult}
-            sl.steps = {{id = a.id, wait = 0.5, style = "Instant"}, {id = c.id, wait = 0.5, style = "Instant"}}
-            rd.loop, rd.pingpong, rd.random, rd.nearest, rd.mult = false, false, false, false, 1
-            return W.RoutePlay()
-        end
-        W.RouteStop(true)
-        if routeBackup then
-            local rd = routeData()
-            local bk = routeBackup
-            routeBackup = nil
-            rd.slots[bk.slot].steps = bk.steps
-            rd.loop, rd.pingpong, rd.random, rd.nearest, rd.mult = bk.loop, bk.pingpong, bk.random, bk.nearest, bk.mult
-            persist()
-        end
-        return true
-    end
-
-    -- ===== BLOCK SCRIPT (Scratch-like): a stack of coloured blocks that runs top to bottom =====
-    -- State.Store.blockScripts[tostring(PlaceId)] = {slots = {{name=, blocks={...}} x3}, active = 1..3, runOnLoad = false, resume = true}.
-    -- Blocks are plain JSON-safe tables: {t="go", wp=id | pos={x,y,z,ry}, style, speed?, hopd?, hopt?, arrive}, {t="wait", a, b, rnd},
-    -- {t="repeat", n, inf, body}, {t="forever", body}, {t="if", cond="health"|"near", cmp="below"|"above", n, body, hasElse, ebody},
-    -- {t="toggle", name, mode}, {t="say", text}, {t="stop"}, {t="tpp", mode, name, style}, {t="alive"}; any block may carry note (label) and
-    -- containers collapsed. Max 120 blocks, nesting depth 4. The runner reads every value from the LIVE tree when a block starts, so edits
-    -- apply on the next iteration. One Gen-guarded interpreter (BR.Gen); Panic / StopAll (W.Cancel) / unload / Stop end it. Your REAL character
-    -- moves, so everyone sees it; SAY is only you. API: W.Blocks (BR) .Play/.Stop/.Toggle/.Add/.Remove/.Move/.Dup/.Set/.Step/.Cycle/.Flip/.Export/.Import
+    -- ===== WAYPOINT TP CHAIN: a row of boxes [Go to | How | fields] run one after another (panel UI: part 4, "Waypoint TP") =====
+    -- State.Store.wptp = {cfg = {max = 20..200 (safe speed cap studs/s), natural, land, resume (booleans), px, py (panel position)},
+    -- places = {[PlaceId] = {loop = bool, init = bool, boxes = {TP box {kind="tp", to = waypoint id, how = "TP"|"Hop"|"Glide", hop (studs), delay (s), speed (studs/s)}
+    -- or TIME box {kind="time", secs}} (max 20)}}}
+    -- Plain numbers / strings only. ONE Gen-guarded runner (W.Chain.Gen); Panic / StopAll (W.Cancel) / unload / death (unless resume) end it.
+    -- ANTI-KICK: Hop and Glide are clamped to cfg.max studs/s inside hopTo / glideTo (a hop of L studs never comes sooner than L / max seconds after the last
+    -- one, whatever the frame rate); "natural" adds +-15% delay jitter, a small height offset and slows down for the last 10 studs.
+    -- API: W.Chain .Start/.Stop/.Toggle/.Add/.Remove/.Move/.CycleTo/.CycleHow/.SetNum/.SetLoop/.SetCfg/.Eff/.Data/.StatusText/.SetHere/.SetClick/.CancelClick/.SetCoords
     ;(function()
-        local BR = {Gen = 0, Playing = false, Status = "idle", Cur = nil, Rev = 0, Hint = setmetatable({}, {__mode = "k"})}
-        W.Blocks = BR
-        W.BlockToggle = function() return BR.Toggle() end
-        local MAXB, MAXD, NSLOT = 120, 4, 3
-        local STYLES = {"Default", "Instant", "Glide", "Hops"}
-        local TYPES = {
-            go = {cat = "motion", label = "GO TO"}, tpp = {cat = "motion", label = "TELEPORT TO PLAYER"},
-            wait = {cat = "control", label = "WAIT"}, ["repeat"] = {cat = "control", c = true, label = "REPEAT"},
-            forever = {cat = "control", c = true, label = "FOREVER"}, ["if"] = {cat = "control", c = true, label = "IF"},
-            stop = {cat = "control", label = "STOP SCRIPT"}, say = {cat = "looks", label = "SAY"},
-            toggle = {cat = "events", label = "TURN"}, alive = {cat = "events", label = "WAIT UNTIL ALIVE"},
-        }
-        BR.Types = TYPES
-        BR.Order = {{"go", "GO TO waypoint"}, {"wait", "WAIT seconds"}, {"repeat", "REPEAT N times"}, {"forever", "FOREVER loop"},
-            {"ifhp", "IF health ..."}, {"ifnear", "IF player near ..."}, {"toggle", "TURN feature ON/OFF"}, {"say", "SAY / NOTIFY (only you)"},
-            {"stop", "STOP SCRIPT"}, {"tpp", "TELEPORT TO PLAYER"}, {"alive", "WAIT UNTIL alive"}}
-        BR.Styles = STYLES
-
+        local MAXB, FRAME = 20, 0.017
+        local HOWS = {"TP", "Hop", "Glide"}
+        local LIM = {hop = {5, 200}, delay = {0, 5}, speed = {5, 200}, secs = {0, 300}}
+        local P = {Gen = 0, Running = false, Status = "idle", Rev = 0, Clicking = false, Phase = "", Target = nil, Why = nil}
+        W.Chain = P
         local function num(v, lo, hi, def)
-            v = tonumber(v)
-            if not v or v ~= v then v = def end
+            if type(v) ~= "number" or v ~= v then v = def end
             return math.clamp(v, lo, hi)
         end
-        local function r2(v) return math.floor(v * 100 + 0.5) / 100 end
-        local function touch() persist() BR.Rev += 1 end
-        local function cleanPos(p)
-            if type(p) ~= "table" then return nil end
-            local x, y, z = tonumber(p.x), tonumber(p.y), tonumber(p.z)
-            if not (x and y and z and x == x and y == y and z == z) then return nil end
-            return {x = r2(math.clamp(x, -1e6, 1e6)), y = r2(math.clamp(y, -1e6, 1e6)), z = r2(math.clamp(z, -1e6, 1e6)), ry = r2(num(p.ry, -7, 7, 0))}
+        local function clean(b)
+            b.wait = nil -- old per-box "wait after" is gone: waiting is its own Time box now
+            if b.kind ~= "time" then b.kind = "tp" end
+            b.secs = num(b.secs, 0, 300, 2)
+            b.to = (type(b.to) == "number") and b.to or nil
+            local ok = false
+            for _, h in ipairs(HOWS) do if b.how == h then ok = true end end
+            if not ok then b.how = "Hop" end
+            b.hop = num(b.hop, 5, 200, 30)
+            b.delay = num(b.delay, 0, 5, 0.15)
+            b.speed = num(b.speed, 5, 200, 40)
         end
-        local function optNum(v, lo, hi, def, dec)
-            if v == nil then return nil end
-            local n = num(v, lo, hi, def)
-            return dec and r2(n) or math.floor(n + 0.5)
-        end
-        local function oneOf(v, arr, def)
-            for _, a in ipairs(arr) do if v == a then return v end end
-            return def
-        end
-
-        -- sanitising: clamps every number, rejects unknown block types (strict = import: return nil, why; else silently drop)
-        local cleanBlock
-        local function cleanList(list, depth, cnt, strict)
-            local out = {}
-            if type(list) ~= "table" then return out end
-            for i = 1, math.min(#list, MAXB + 20) do
-                local nb, err = cleanBlock(list[i], depth, cnt, strict)
-                if nb then out[#out + 1] = nb
-                elseif strict then return nil, err end
-            end
-            return out
-        end
-        cleanBlock = function(b, depth, cnt, strict)
-            if type(b) ~= "table" then return nil, "a block is not an object" end
-            local def = type(b.t) == "string" and TYPES[b.t]
-            if not def then return nil, "unknown block type: " .. tostring(b.t):sub(1, 20) end
-            if def.c and depth >= MAXD then return nil, "nesting too deep (max " .. MAXD .. ")" end
-            if cnt.n >= MAXB then return nil, "too many blocks (max " .. MAXB .. ")" end
-            cnt.n += 1
-            local t = b.t
-            local nb = {t = t}
-            if type(b.note) == "string" and b.note ~= "" then nb.note = b.note:sub(1, 40) end
-            if t == "go" then
-                nb.wp = math.floor(num(b.wp, 0, 1e9, 0))
-                nb.pos = cleanPos(b.pos)
-                if nb.pos and nb.wp > 0 then nb.pos = nil end
-                nb.style = oneOf(b.style, STYLES, "Default")
-                nb.speed = optNum(b.speed, 10, 2000, 150, false)
-                nb.hopd = optNum(b.hopd, 10, 200, 50, false)
-                nb.hopt = optNum(b.hopt, 0, 0.5, 0.05, true)
-                nb.arrive = b.arrive ~= false
-            elseif t == "wait" then
-                nb.a = r2(num(b.a, 0, 3600, 1))
-                nb.b = r2(num(b.b, 0, 3600, nb.a))
-                nb.rnd = b.rnd == true
-            elseif t == "repeat" then
-                nb.n = math.floor(num(b.n, 1, 10000, 2))
-                nb.inf = b.inf == true
-            elseif t == "if" then
-                nb.cond = (b.cond == "near") and "near" or "health"
-                nb.cmp = (b.cmp == "above") and "above" or "below"
-                if nb.cond == "near" then nb.n = math.floor(num(b.n, 1, 5000, 30)) else nb.n = math.floor(num(b.n, 0, 100, 50)) end
-                nb.hasElse = b.hasElse == true
-            elseif t == "toggle" then
-                nb.name = tostring(b.name or ""):sub(1, 40)
-                nb.mode = oneOf(b.mode, {"on", "off", "toggle"}, "on")
-            elseif t == "say" then
-                nb.text = tostring(b.text == nil and "Hello" or b.text):sub(1, 80)
-            elseif t == "tpp" then
-                nb.mode = oneOf(b.mode, {"nearest", "random", "name"}, "nearest")
-                nb.name = tostring(b.name or ""):sub(1, 40)
-                nb.style = oneOf(b.style, STYLES, "Default")
-            end
-            if def.c then
-                if b.collapsed == true then nb.collapsed = true end
-                local body, err = cleanList(b.body, depth + 1, cnt, strict)
-                if not body then return nil, err end
-                nb.body = body
-                if t == "if" then
-                    local eb, err2 = cleanList(nb.hasElse and b.ebody or nil, depth + 1, cnt, strict)
-                    if not eb then return nil, err2 end
-                    nb.ebody = eb
-                end
-            end
-            return nb
-        end
-
-        local cleaned = setmetatable({}, {__mode = "k"})
-        local function sdata()
+        local function data()
             local s = State.Store
-            if type(s.blockScripts) ~= "table" then s.blockScripts = {} end
+            if type(s.wptp) ~= "table" then s.wptp = {} end
+            local t = s.wptp
+            if type(t.cfg) ~= "table" then t.cfg = {} end
+            local c = t.cfg
+            c.max = math.floor(num(c.max, 20, 200, 60))
+            if type(c.natural) ~= "boolean" then c.natural = true end
+            if type(c.land) ~= "boolean" then c.land = true end
+            if type(c.resume) ~= "boolean" then c.resume = false end
+            if type(t.places) ~= "table" then t.places = {} end
             local key = tostring(game.PlaceId)
-            local d = s.blockScripts[key]
-            if type(d) ~= "table" then d = {} s.blockScripts[key] = d end
-            if type(d.slots) ~= "table" then d.slots = {} end
-            for i = 1, NSLOT do
-                local sl = d.slots[i]
-                if type(sl) ~= "table" then sl = {} d.slots[i] = sl end
-                if type(sl.name) ~= "string" or sl.name == "" then sl.name = "Script " .. i end
-                if type(sl.blocks) ~= "table" then sl.blocks = {} end
+            local pl = t.places[key]
+            if type(pl) ~= "table" then pl = {} t.places[key] = pl end
+            if type(pl.boxes) ~= "table" then pl.boxes = {} end
+            if type(pl.loop) ~= "boolean" then pl.loop = false end
+            if not pl.init then -- a fresh chain starts as: TP box, Time box (2 s), TP box
+                pl.init = true
+                if #pl.boxes == 0 then
+                    pl.boxes = {{kind = "tp"}, {kind = "time", secs = 2}, {kind = "tp"}}
+                    local list = W.List()
+                    if list[1] then pl.boxes[1].to = list[1].id pl.boxes[3].to = (list[2] or list[1]).id end
+                end
             end
-            if type(d.active) ~= "number" or d.active ~= d.active or d.active < 1 or d.active > NSLOT then d.active = 1 end
-            d.active = math.floor(d.active)
-            if type(d.runOnLoad) ~= "boolean" then d.runOnLoad = false end
-            if type(d.resume) ~= "boolean" then d.resume = true end
-            if not cleaned[d] then
-                cleaned[d] = true
-                for i = 1, NSLOT do d.slots[i].blocks = cleanList(d.slots[i].blocks, 1, {n = 0}, false) end
+            local bx = pl.boxes
+            for i = #bx, 1, -1 do
+                if type(bx[i]) ~= "table" then table.remove(bx, i) else clean(bx[i]) end
             end
-            return d, d.slots[d.active]
+            while #bx > MAXB do table.remove(bx) end
+            return pl, c
         end
-        BR.Data = sdata
+        P.Data = data
+        local function touch() P.Rev += 1 SaveStore() end
 
-        local function listAt(slot, lp) -- lp = {i, -j, ...}: i = body of block i, -i = else body of block i
-            local cur = slot.blocks
-            for _, i in ipairs(lp) do
-                local b = cur[math.abs(i)]
-                if not b then return nil end
-                cur = (i < 0) and b.ebody or b.body
-                if type(cur) ~= "table" then return nil end
+        -- ----- the boxes -----
+        function P.Add(kind)
+            local pl = data()
+            if #pl.boxes >= MAXB then Notify("Waypoint TP: max " .. MAXB .. " boxes", "error") return false end
+            kind = (kind == "time") and "time" or "tp"
+            local nb = {kind = kind, how = "Hop", hop = 30, delay = 0.15, speed = 40, secs = 2}
+            for i = #pl.boxes, 1, -1 do -- a new box copies the last box of the same kind
+                if pl.boxes[i].kind == kind then for k, v in pairs(pl.boxes[i]) do nb[k] = v end break end
             end
-            return cur
-        end
-        local function countAll(list)
-            local n = 0
-            for _, b in ipairs(list) do
-                n += 1
-                if type(b.body) == "table" then n += countAll(b.body) end
-                if b.hasElse and type(b.ebody) == "table" then n += countAll(b.ebody) end
-            end
-            return n
-        end
-        BR.CountAll = countAll
-        local function deepcopy(v)
-            if type(v) ~= "table" then return v end
-            local o = {}
-            for k, x in pairs(v) do o[k] = deepcopy(x) end
-            return o
-        end
-        local function nextOf(arr, cur)
-            for k, v in ipairs(arr) do if v == cur then return arr[k % #arr + 1] end end
-            return arr[1]
-        end
-        local function toggleNames()
-            local out = {}
-            for name, tg in pairs(State.Toggles) do
-                if type(name) == "string" and type(tg) == "table" and type(tg.Callback) == "function" then out[#out + 1] = name end
-            end
-            table.sort(out)
-            return out
-        end
-        BR.ToggleNames = toggleNames
-
-        -- ---------- editing ----------
-        local function newBlock(t, preset)
-            local seed = {t = t}
-            for k, v in pairs(preset or {}) do seed[k] = v end
-            if t == "go" then
-                local bk = bucket(false)
-                seed.wp = bk and bk[1] and bk[1].id or 0
-            end
-            return (cleanBlock(seed, 1, {n = 0}, false))
-        end
-        function BR.Add(t, lp, pos)
-            lp = lp or {}
-            local preset
-            if t == "ifhp" then t, preset = "if", {cond = "health"}
-            elseif t == "ifnear" then t, preset = "if", {cond = "near", n = 30} end
-            local def = TYPES[t]
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
-            if not (def and list) then return false end
-            if #lp + 1 > MAXD or (def.c and #lp + 1 >= MAXD) then Notify("Block script: containers can nest " .. (MAXD - 1) .. " deep at most", "error") return false end
-            if countAll(slot.blocks) >= MAXB then Notify("Block script: max " .. MAXB .. " blocks", "error") return false end
-            local b = newBlock(t, preset)
-            if not b then return false end
-            pos = math.clamp(math.floor(tonumber(pos) or (#list + 1)), 1, #list + 1)
-            table.insert(list, pos, b)
+            nb.kind = kind
+            pl.boxes[#pl.boxes + 1] = nb
             touch()
             return true
         end
-        function BR.Remove(lp, i)
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
-            if not (list and list[i]) then return false end
-            table.remove(list, i)
+        function P.Remove(i)
+            local pl = data()
+            if not pl.boxes[i] then return false end
+            table.remove(pl.boxes, i)
             touch()
             return true
         end
-        function BR.Move(lp, i, dir)
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
+        function P.Move(i, dir)
+            local bx = data().boxes
             local j = i + (dir < 0 and -1 or 1)
-            if not (list and list[i] and list[j]) then return false end
-            list[i], list[j] = list[j], list[i]
+            if not (bx[i] and bx[j]) then return false end
+            bx[i], bx[j] = bx[j], bx[i]
             touch()
             return true
         end
-        function BR.Dup(lp, i)
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
-            if not (list and list[i]) then return false end
-            local copy = deepcopy(list[i])
-            if countAll(slot.blocks) + countAll({copy}) > MAXB then Notify("Block script: max " .. MAXB .. " blocks", "error") return false end
-            table.insert(list, i + 1, copy)
+        function P.CycleHow(i)
+            local b = data().boxes[i]
+            if not b or b.kind ~= "tp" then return false end
+            for k, h in ipairs(HOWS) do if h == b.how then b.how = HOWS[k % #HOWS + 1] break end end
             touch()
             return true
         end
-        function BR.Flip(lp, i, key)
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
-            local b = list and list[i]
-            if not b then return false end
-            if key == "arrive" and b.t == "go" then b.arrive = (b.arrive == false)
-            elseif (key == "rnd" and b.t == "wait") or (key == "inf" and b.t == "repeat") or (key == "hasElse" and b.t == "if")
-                or (key == "collapsed" and TYPES[b.t].c) then
-                b[key] = not (b[key] == true)
-                if key == "hasElse" and b.hasElse and type(b.ebody) ~= "table" then b.ebody = {} end
+        function P.CycleTo(i, dir)
+            local b = data().boxes[i]
+            local list = W.List()
+            if not b or b.kind ~= "tp" then return false end
+            if #list == 0 then Notify("Waypoint TP: save a location first") return false end
+            local idx = 0
+            for k, e in ipairs(list) do if e.id == b.to then idx = k end end
+            idx = (idx - 1 + ((dir or 1) < 0 and -1 or 1)) % #list + 1
+            b.to = list[idx].id
+            touch()
+            return true
+        end
+        function P.SetNum(i, key, v)
+            local b, lim = data().boxes[i], LIM[key]
+            v = tonumber(v)
+            if not (b and lim and v and v == v) then return false end
+            b[key] = round2(math.clamp(v, lim[1], lim[2]))
+            SaveStore() -- (no rebuild: the panel updates the box text itself)
+            return true
+        end
+        function P.SetLoop(v) local pl = data() pl.loop = v and true or false SaveStore() end
+        function P.SetCfg(k, v)
+            local _, c = data()
+            if k == "max" then
+                v = tonumber(v)
+                if not v or v ~= v then return false end
+                c.max = math.floor(math.clamp(v, 20, 200))
+            elseif k == "natural" or k == "land" or k == "resume" then
+                c[k] = v and true or false
             else
                 return false
             end
-            BR.Hint[b] = nil
-            touch()
+            SaveStore()
             return true
         end
-        function BR.Cycle(lp, i, key)
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
-            local b = list and list[i]
-            if not b then return false end
-            local t = b.t
-            if key == "style" and (t == "go" or t == "tpp") then b.style = nextOf(STYLES, b.style)
-            elseif key == "mode" and t == "toggle" then b.mode = nextOf({"on", "off", "toggle"}, b.mode)
-            elseif key == "mode" and t == "tpp" then b.mode = nextOf({"nearest", "random", "name"}, b.mode)
-            elseif key == "cond" and t == "if" then
-                b.cond = (b.cond == "near") and "health" or "near"
-                if b.cond == "near" then b.n = math.clamp(b.n or 30, 1, 5000) else b.n = math.clamp(b.n or 50, 0, 100) end
-            elseif key == "cmp" and t == "if" then b.cmp = (b.cmp == "above") and "below" or "above"
-            elseif key == "name" and t == "toggle" then
-                local names = toggleNames()
-                if #names == 0 then return false end
-                b.name = nextOf(names, b.name)
-            elseif key == "wp" and t == "go" then
-                local ids = {}
-                for _, e in ipairs(W.List()) do ids[#ids + 1] = e.id end
-                local cur = 0
-                if (b.wp or 0) > 0 then
-                    for k, id in ipairs(ids) do if id == b.wp then cur = k end end
-                elseif b.pos then
-                    cur = #ids + 1
-                end
-                local nxt = cur % (#ids + 1) + 1
-                if nxt <= #ids then
-                    b.wp, b.pos = ids[nxt], nil
-                else
-                    local _, hrp = GetChar()
-                    if not (hrp and hrp.Parent) then Notify("Block script: no character to capture a position from", "error") return false end
-                    local p = hrp.CFrame.Position
-                    local _, ry = hrp.CFrame:ToOrientation()
-                    b.wp, b.pos = 0, {x = r2(p.X), y = r2(p.Y), z = r2(p.Z), ry = r2(ry)}
-                end
-            else
-                return false
+        -- is this box faster than the safe cap? -> slowed, cap, requested studs/s
+        function P.Eff(b)
+            local _, c = data()
+            if b.kind == "time" then return false, c.max, 0 end
+            if b.how == "Hop" then
+                local sp = b.hop / (b.delay + FRAME)
+                return sp > c.max + 0.5, c.max, sp
+            elseif b.how == "Glide" then
+                return b.speed > c.max + 0.5, c.max, b.speed
             end
-            BR.Hint[b] = nil
-            touch()
-            return true
-        end
-        function BR.Recapture(lp, i)
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
-            local b = list and list[i]
-            local _, hrp = GetChar()
-            if not (b and b.t == "go" and hrp and hrp.Parent) then return false end
-            local p = hrp.CFrame.Position
-            local _, ry = hrp.CFrame:ToOrientation()
-            b.wp, b.pos = 0, {x = r2(p.X), y = r2(p.Y), z = r2(p.Z), ry = r2(ry)}
-            BR.Hint[b] = nil
-            touch()
-            return true
-        end
-        -- limits for the editable number fields
-        local function limFor(b, key)
-            if key == "a" or key == "b" then return 0, 3600
-            elseif key == "n" then
-                if b.t == "repeat" then return 1, 10000 elseif b.cond == "near" then return 1, 5000 else return 0, 100 end
-            elseif key == "speed" then return 10, 2000
-            elseif key == "hopd" then return 10, 200
-            elseif key == "hopt" then return 0, 0.5 end
-            return nil
-        end
-        local OPTIONAL = {speed = true, hopd = true, hopt = true}
-        local DECIMAL = {a = true, b = true, hopt = true}
-        -- set one field from typed text / a number; returns ok, hint (hint shown in red on the row; nothing here ever throws)
-        function BR.Set(lp, i, key, v)
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
-            local b = list and list[i]
-            if not b then return false end
-            local msg
-            if key == "note" then
-                b.note = tostring(v or ""):sub(1, 40)
-                if b.note == "" then b.note = nil end
-            elseif key == "text" and b.t == "say" then
-                b.text = tostring(v or ""):sub(1, 80)
-            elseif key == "name" and b.t == "tpp" then
-                b.name = tostring(v or ""):sub(1, 40)
-            elseif key == "name" and b.t == "toggle" then
-                local q = tostring(v or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
-                if q == "" then BR.Hint[b] = "type part of a feature name" BR.Rev += 1 return false, "type part of a feature name" end
-                local hit
-                local names = toggleNames()
-                for _, nme in ipairs(names) do if nme:lower() == q then hit = nme break end end
-                if not hit then for _, nme in ipairs(names) do if nme:lower():find(q, 1, true) then hit = nme break end end end
-                if not hit then
-                    msg = "no feature matches '" .. q:sub(1, 20) .. "'"
-                    BR.Hint[b] = msg BR.Rev += 1
-                    return false, msg
-                end
-                b.name = hit
-            else
-                local lo, hi = limFor(b, key)
-                if not lo then return false end
-                local s = tostring(v == nil and "" or v):gsub("^%s+", ""):gsub("%s+$", "")
-                if OPTIONAL[key] and (s == "" or s:lower() == "auto") then
-                    b[key] = nil
-                else
-                    local n = tonumber(s)
-                    if not n or n ~= n then
-                        msg = "'" .. s:sub(1, 12) .. "' is not a number (kept the old value)"
-                        BR.Hint[b] = msg BR.Rev += 1
-                        return false, msg
-                    end
-                    local c = math.clamp(n, lo, hi)
-                    if c ~= n then msg = "clamped to " .. c end
-                    b[key] = DECIMAL[key] and r2(c) or math.floor(c + 0.5)
-                end
-            end
-            BR.Hint[b] = msg
-            touch()
-            return true, msg
-        end
-        -- - / + buttons: seconds step 0.1 under 5 (else 1), percent / studs 5, repeat 1, speed 10, hop distance 5, hop delay 0.05
-        function BR.Step(lp, i, key, dir)
-            local _, slot = sdata()
-            local list = listAt(slot, lp)
-            local b = list and list[i]
-            if not b then return false end
-            local cur = b[key]
-            if cur == nil then
-                cur = (key == "speed" and W.Speed) or (key == "hopd" and W.HopDist) or (key == "hopt" and W.HopDelay) or 0
-            end
-            local step
-            if key == "a" or key == "b" then step = (cur < 5 or (dir < 0 and cur <= 5)) and 0.1 or 1
-            elseif key == "n" then step = (b.t == "repeat") and 1 or 5
-            elseif key == "speed" then step = 10
-            elseif key == "hopd" then step = 5
-            elseif key == "hopt" then step = 0.05
-            else return false end
-            return BR.Set(lp, i, key, r2(cur + (dir < 0 and -step or step)))
+            return false, c.max, 0
         end
 
-        -- ---------- checking ----------
-        local function hasWait(list)
-            for _, b in ipairs(list) do
-                if b.t == "wait" or b.t == "alive" or (b.t == "go" and b.arrive ~= false and (b.style == "Glide" or b.style == "Hops")) then return true end
-                if type(b.body) == "table" and hasWait(b.body) then return true end
-                if b.hasElse and type(b.ebody) == "table" and hasWait(b.ebody) then return true end
+        -- ----- setting locations (they are normal saved waypoints, same list as everywhere) -----
+        local function addAt(cf, name)
+            local b = bucket(true)
+            if #b >= MAXN then Notify("Waypoint TP: this game already has " .. MAXN .. " locations (delete one first)", "error") return nil end
+            local nm = trim(name)
+            if nm == "" then nm = nextName(b) end
+            b[#b + 1] = entryFor(cf, nm, false)
+            persist()
+            Notify("Saved location: " .. nm, "success")
+            return #b
+        end
+        function P.SetHere() return W.Save() end
+        function P.SetCoords(x, y, z)
+            x, y, z = tonumber(x), tonumber(y), tonumber(z)
+            if not (x and y and z and finite(x) and finite(y) and finite(z)) then Notify("Waypoint TP: type three numbers (X Y Z)", "error") return false end
+            return addAt(CFrame.new(x, y, z)) ~= nil
+        end
+        local function overGui(loc)
+            local gui = State.Gui
+            if not gui then return false end
+            local pt = loc
+            if not gui.IgnoreGuiInset then pt = loc - game:GetService("GuiService"):GetGuiInset() end
+            for _, nm in ipairs({"Main", "WaypointTPPanel"}) do
+                local f = gui:FindFirstChild(nm)
+                if f and f.Visible then
+                    local a, s = f.AbsolutePosition, f.AbsoluteSize
+                    if pt.X >= a.X and pt.X <= a.X + s.X and pt.Y >= a.Y and pt.Y <= a.Y + s.Y then return true end
+                end
             end
             return false
         end
-        -- returns message, severity ("err" = red, "note" = grey) or nil
-        function BR.Warn(b)
-            local h = BR.Hint[b]
-            if h then return h, "err" end
-            local t = b.t
-            if t == "go" then
-                if (b.wp or 0) > 0 then
-                    if not findById(bucket(false), b.wp) then return "Go to: waypoint was deleted", "err" end
-                elseif not valid(b.pos) then
-                    return "Go to: no destination chosen", "err"
-                end
-            elseif t == "toggle" then
-                if (b.name or "") == "" then return "Turn: pick a feature", "err" end
-                if not State.Toggles[b.name] then return "Turn: feature '" .. tostring(b.name) .. "' not found", "err" end
-            elseif t == "tpp" and b.mode == "name" and (b.name or "") == "" then
-                return "Teleport: type a player name", "err"
-            elseif t == "say" and (b.text or "") == "" then
-                return "Say: empty text", "err"
-            elseif (t == "forever" or (t == "repeat" and b.inf)) and type(b.body) == "table" then
-                if #b.body == 0 then return "Loop is empty", "err" end
-                if not hasWait(b.body) then return "note: no wait inside - 0.05 s yield added per loop", "note" end
-            elseif TYPES[t].c and type(b.body) == "table" and #b.body == 0 and not (t == "if" and b.hasElse and #(b.ebody or {}) > 0) then
-                return "note: nothing inside", "note"
+        function P.CancelClick(quiet)
+            if P.Clicking then
+                P.Clicking = false
+                if not quiet then Notify("Click to set a location: cancelled") end
             end
-            return nil
         end
-        function BR.Check()
-            local _, slot = sdata()
-            local n, msgs, k = 0, {}, 0
-            local function walk(list)
-                for _, b in ipairs(list) do
-                    k += 1
-                    local w, sev = BR.Warn(b)
-                    if w and sev == "err" then n += 1 if #msgs < 3 then msgs[#msgs + 1] = "#" .. k .. " " .. w end end
-                    if type(b.body) == "table" then walk(b.body) end
-                    if b.hasElse and type(b.ebody) == "table" then walk(b.ebody) end
-                end
+        function P.SetClick()
+            if P.Clicking then P.CancelClick() return end
+            P.Clicking = true
+            P.ClickAt = os.clock()
+            Notify("Click the spot in the world (ESC cancels)")
+        end
+        local function placeClick(loc)
+            local cam = workspace.CurrentCamera
+            if not cam then return end
+            local r = cam:ViewportPointToRay(loc.X, loc.Y)
+            local ch = Players.LocalPlayer.Character
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.FilterDescendantsInstances = ch and {ch} or {}
+            local res = workspace:Raycast(r.Origin, r.Direction.Unit * 2000, rp)
+            if not res then Notify("Waypoint TP: nothing under the mouse there, click again") P.Clicking = true P.ClickAt = os.clock() return end
+            local _, ry = cam.CFrame:ToOrientation()
+            local gp = W.Ground(ch, res.Position + Vector3.new(0, 1, 0), res.Position.Y + 3, nil, nil, 2000) -- stand ON the ground there
+            addAt(CFrame.new(gp or (res.Position + Vector3.new(0, 3, 0))) * CFrame.Angles(0, ry, 0))
+        end
+        table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input, gpe)
+            if not (P.Clicking and State.Active) then return end
+            if os.clock() - (P.ClickAt or 0) > 120 then P.Clicking = false return end
+            local t = input.UserInputType
+            if t == Enum.UserInputType.Keyboard then
+                if input.KeyCode == Enum.KeyCode.Escape then P.CancelClick() end
+                return
             end
-            walk(slot.blocks)
-            return n, msgs
-        end
+            if t ~= Enum.UserInputType.MouseButton1 or gpe then return end
+            local loc = UserInputService:GetMouseLocation()
+            if overGui(loc) then return end
+            P.Clicking = false
+            pcall(placeClick, loc)
+        end))
 
-        -- ---------- running ----------
-        local EX = {}
-        local runBlock
-        local function alive(gen) return State.Active and BR.Gen == gen end
-        local function liveCtx(ctx) local c = liveNow() return c ~= nil and c == ctx.char end
-        -- sliced wait (<= 0.1 s per slice): returns nil, "stop" or "died"
-        local function sleepc(ctx, secs)
-            ctx.waits += 1
+        -- ----- the runner -----
+        local function alive(gen) return State.Active and P.Gen == gen end
+        local function liveNow()
+            local c, r, h = GetChar()
+            if c and r and r.Parent and h and h.Health > 0 then return c, r end
+            return nil
+        end
+        local function waitRespawn(gen)
             local t0 = os.clock()
-            while true do
-                if not alive(ctx.gen) then return "stop" end
-                local rem = secs - (os.clock() - t0)
-                if rem <= 0 then return nil end
-                task.wait(math.min(0.1, rem))
-                if not liveCtx(ctx) then return alive(ctx.gen) and "died" or "stop" end
-            end
-        end
-        local function runList(ctx, list)
-            if type(list) ~= "table" then return nil end
-            local i = 1
-            while true do
-                local b = list[i]
-                if b == nil then return nil end
-                if not alive(ctx.gen) then return "stop" end
-                local r = runBlock(ctx, b)
-                if r then return r end
-                i += 1
-            end
-        end
-        -- an iteration with no wait inside gets an automatic 0.05 s yield (no freeze)
-        local function iterYield(ctx, before)
-            if ctx.waits == before then return sleepc(ctx, 0.05) end
-            return nil
-        end
-        local function moveTo(ctx, char, hrp, cf, style, spd, hd, ht, arrive)
-            if style ~= "Glide" and style ~= "Hops" then
-                State.Mount.Pivot(cf)
-                hrp.AssemblyLinearVelocity = Vector3.zero
-                hrp.AssemblyAngularVelocity = Vector3.zero
-                return nil
-            end
-            ctx.mv = (ctx.mv or 0) + 1
-            local tok, gen = ctx.mv, ctx.gen
-            local function ok() return alive(gen) and ctx.mv == tok end
-            local function run()
-                if style == "Hops" then return hopTo(char, cf, ok, hd, ht) end
-                return glideTo(char, cf, spd, ok)
-            end
-            if not arrive then
-                task.spawn(function() pcall(run) end)
-                return nil
-            end
-            ctx.waits += 1
-            local res = run()
-            if res == "cancelled" then return "stop" end
-            if res == "interrupted" then return "died" end
-            return nil
-        end
-        local function pickPlayer(mode, name, from)
-            local me = Players.LocalPlayer
-            local cands = {}
-            for _, p in ipairs(Players:GetPlayers()) do
-                if p ~= me and not (State.WLHas and State.WLHas(p)) then
-                    local ch = p.Character
-                    local r = ch and ch:FindFirstChild("HumanoidRootPart")
-                    local h = ch and ch:FindFirstChildOfClass("Humanoid")
-                    if r and h and h.Health > 0 then cands[#cands + 1] = {p = p, r = r} end
-                end
-            end
-            if mode == "name" then
-                local q = tostring(name or ""):lower()
-                if q == "" then return nil end
-                for _, c in ipairs(cands) do if c.p.Name:lower() == q or c.p.DisplayName:lower() == q then return c.p end end
-                for _, c in ipairs(cands) do
-                    if c.p.Name:lower():find(q, 1, true) or c.p.DisplayName:lower():find(q, 1, true) then return c.p end
-                end
-                return nil
-            elseif mode == "random" then
-                return #cands > 0 and cands[math.random(#cands)].p or nil
-            end
-            local best, bd
-            for _, c in ipairs(cands) do
-                local d = (c.r.Position - from).Magnitude
-                if not bd or d < bd then best, bd = c.p, d end
-            end
-            return best
-        end
-        local function warnOnce(ctx, b, text)
-            if not ctx.warned[b] then ctx.warned[b] = true Notify("Block script: " .. text) end
-        end
-
-        EX.go = function(ctx, b)
-            local cf
-            if (b.wp or 0) > 0 then
-                local e = findById(bucket(false), b.wp)
-                if not e then warnOnce(ctx, b, "go to - waypoint was deleted (skipped)") return nil end
-                cf = cfOf(e)
-            elseif valid(b.pos) then
-                cf = cfOf(b.pos)
-            else
-                warnOnce(ctx, b, "go to - no destination chosen (skipped)")
-                return nil
-            end
-            local char, hrp = liveNow()
-            if not char then return "died" end
-            local style = b.style
-            if style ~= "Instant" and style ~= "Glide" and style ~= "Hops" then style = W.Style end
-            W.Prev = hrp.CFrame
-            local hd = b.hopd ~= nil and num(b.hopd, 10, 200, W.HopDist) or nil
-            local ht = b.hopt ~= nil and num(b.hopt, 0, 0.5, W.HopDelay) or nil
-            return moveTo(ctx, char, hrp, cf, style, num(b.speed, 10, 2000, W.Speed), hd, ht, b.arrive ~= false)
-        end
-        EX.tpp = function(ctx, b)
-            local char, hrp = liveNow()
-            if not char then return "died" end
-            local p = pickPlayer(b.mode, b.name, hrp.Position)
-            local tHrp = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-            if not tHrp then warnOnce(ctx, b, "teleport to player - nobody to go to (skipped)") return nil end
-            local style = b.style
-            if style ~= "Instant" and style ~= "Glide" and style ~= "Hops" then style = W.Style end
-            W.Prev = hrp.CFrame
-            if style == "Instant" then
-                if type(TeleportTo) == "function" then TeleportTo(p) else State.Mount.Pivot(tHrp.CFrame * CFrame.new(0, 0, 3)) end
-                return nil
-            end
-            return moveTo(ctx, char, hrp, tHrp.CFrame * CFrame.new(0, 0, 3), style, W.Speed, nil, nil, true)
-        end
-        EX.wait = function(ctx, b)
-            local a = num(b.a, 0, 3600, 1)
-            local secs = a
-            if b.rnd then
-                local c = num(b.b, 0, 3600, a)
-                secs = math.min(a, c) + math.random() * math.abs(c - a)
-            end
-            return sleepc(ctx, secs)
-        end
-        EX["repeat"] = function(ctx, b)
-            local i = 0
-            while true do
-                local n = math.floor(num(b.n, 1, 10000, 2)) -- read live each iteration
-                if b.inf ~= true and i >= n then break end
-                i += 1
-                local before = ctx.waits
-                local r = runList(ctx, b.body)
-                if r then return r end
-                r = iterYield(ctx, before)
-                if r then return r end
-            end
-            return nil
-        end
-        EX.forever = function(ctx, b)
-            while true do
-                local before = ctx.waits
-                local r = runList(ctx, b.body)
-                if r then return r end
-                r = iterYield(ctx, before)
-                if r then return r end
-            end
-        end
-        EX["if"] = function(ctx, b)
-            local hit = false
-            local val
-            if b.cond == "near" then
-                val = num(b.n, 1, 5000, 30)
-                local _, hrp = liveNow()
-                local nd
-                if hrp then
-                    for _, p in ipairs(Players:GetPlayers()) do
-                        local r = p ~= Players.LocalPlayer and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-                        if r then
-                            local d = (r.Position - hrp.Position).Magnitude
-                            if not nd or d < nd then nd = d end
-                        end
-                    end
-                end
-                if b.cmp == "above" then hit = (nd == nil) or nd > val else hit = (nd ~= nil) and nd <= val end
-            else
-                val = num(b.n, 0, 100, 50)
-                local _, _, hum = GetChar()
-                if hum then
-                    local pct = hum.Health / math.max(hum.MaxHealth, 1) * 100
-                    if b.cmp == "above" then hit = pct > val else hit = pct < val end
-                end
-            end
-            if hit then return runList(ctx, b.body) end
-            if b.hasElse then return runList(ctx, b.ebody) end
-            return nil
-        end
-        EX.toggle = function(ctx, b)
-            local tg = State.Toggles[tostring(b.name or "")]
-            if not (tg and type(tg.Callback) == "function") then
-                warnOnce(ctx, b, "feature '" .. tostring(b.name) .. "' not found (skipped)")
-                return nil
-            end
-            local want
-            if b.mode == "off" then want = false elseif b.mode == "toggle" then want = not (tg.Active == true) else want = true end
-            if (tg.Active == true) ~= want then State.SafeCall("script toggle " .. tostring(b.name), tg.Callback, want) end -- same click path as the restore
-            return nil
-        end
-        EX.say = function(ctx, b)
-            local s = tostring(b.text or ""):sub(1, 80)
-            if s ~= "" then Notify(s) end
-            return nil
-        end
-        EX.stop = function(ctx, b)
-            ctx.reason = "stopped by a STOP SCRIPT block"
-            return "stop"
-        end
-        EX.alive = function(ctx, b)
-            ctx.waits += 1
-            local t0 = os.clock()
-            while alive(ctx.gen) do
-                if liveNow() then
-                    task.wait(0.2)
-                    if liveNow() then ctx.char = (liveNow()) return nil end
-                end
-                if os.clock() - t0 > 60 then ctx.reason = "waited 60 s for you to be alive" return "stop" end
+            while alive(gen) and os.clock() - t0 < 60 do
+                local c, r = liveNow()
+                if c then return c, r end
+                P.Status = "waiting for respawn"
                 task.wait(0.25)
             end
+            return nil
+        end
+        function P.Stop(quiet)
+            local was = P.Running
+            P.Gen += 1
+            P.Running, P.Target, P.Phase = false, nil, ""
+            if was then
+                P.Status = "stopped"
+                if not quiet then Notify("Waypoint TP stopped") end
+            end
+        end
+        W.ChainStop = P.Stop
+        -- one box; "ok" = done, "skip" = no location, "stop" = chain ends
+        local function doBox(gen, k, n)
+            local pl, cfg = data()
+            local b = pl.boxes[k]
+            if not b then return "skip" end
+            if b.kind == "time" then -- TIME box: just wait
+                local t0 = os.clock()
+                while alive(gen) do
+                    local rem = b.secs - (os.clock() - t0)
+                    if rem <= 0 then break end
+                    P.Status = ("box %d of %d: waiting %.1f s"):format(k, n, rem)
+                    if not liveNow() and not cfg.resume then Notify("Waypoint TP stopped: you died or respawned", "error") return "stop" end
+                    task.wait(0.1)
+                end
+                return alive(gen) and "time" or "stop"
+            end
+            local e
+            for _, x in ipairs(bucket(false) or {}) do if x.id == b.to then e = x end end
+            if not e then
+                P.Status = ("box %d of %d: no location chosen (skipped)"):format(k, n)
+                task.wait(0.5)
+                return "skip"
+            end
+            local function okf() return alive(gen) end
+            while alive(gen) do
+                local char, hrp = liveNow()
+                if not char then
+                    if not cfg.resume then Notify("Waypoint TP stopped: you died or respawned", "error") return "stop" end
+                    char = waitRespawn(gen)
+                    if not char then
+                        if alive(gen) then Notify("Waypoint TP stopped: no character came back", "error") end
+                        return "stop"
+                    end
+                    task.wait(0.5)
+                    char, hrp = liveNow()
+                end
+                if char then
+                    local cf = cfOf(e)
+                    if cfg.land then cf = W.LandCF(cf) end
+                    local nat = {cap = cfg.max, jitter = cfg.natural, decel = cfg.natural, height = cfg.natural}
+                    local res = "done"
+                    P.Target = cf
+                    if b.how == "Hop" then
+                        P.Phase, P.Status = "hopping", ("box %d of %d: hopping"):format(k, n)
+                        res = hopTo(char, cf, okf, b.hop, b.delay, nat)
+                    elseif b.how == "Glide" then
+                        P.Phase, P.Status = "gliding", ("box %d of %d: gliding"):format(k, n)
+                        res = glideTo(char, cf, b.speed, okf, nat)
+                    else
+                        P.Phase, P.Status = "tp", ("box %d of %d: teleporting"):format(k, n)
+                        local okp = pcall(function()
+                            State.Mount.Pivot(cf)
+                            hrp.AssemblyLinearVelocity = Vector3.zero
+                            hrp.AssemblyAngularVelocity = Vector3.zero
+                        end)
+                        if not okp then res = "interrupted" end
+                    end
+                    P.Target, P.Phase = nil, ""
+                    if res == "cancelled" then return "stop" end
+                    if res == "noground" then
+                        P.Why = "no ground along the way"
+                        Notify("Waypoint TP stopped: no ground along the way", "error")
+                        return "stop"
+                    end
+                    if res == "done" then return "ok" end
+                    if not cfg.resume then Notify("Waypoint TP stopped: you died or respawned", "error") return "stop" end
+                end
+            end
             return "stop"
         end
-
-        local function describe(b)
-            local t = b.t
-            if t == "go" then
-                local e = (b.wp or 0) > 0 and findById(bucket(false), b.wp)
-                return "go to " .. (e and tostring(e.name) or (b.pos and "fixed position" or "?"))
-            elseif t == "wait" then
-                return b.rnd and ("wait %.1f-%.1fs"):format(tonumber(b.a) or 0, tonumber(b.b) or 0) or ("wait %.1fs"):format(tonumber(b.a) or 0)
-            elseif t == "toggle" then return "turn " .. tostring(b.name) .. " " .. tostring(b.mode)
-            elseif t == "say" then return "say"
-            end
-            return TYPES[t] and TYPES[t].label:lower() or tostring(t)
-        end
-        BR.Describe = describe
-
-        runBlock = function(ctx, b)
-            local t = b.t
-            local fn = EX[t]
-            if not fn then return nil end
-            local now = os.clock()
-            if now - ctx.sec >= 1 then ctx.sec, ctx.steps = now, 0 end
-            ctx.steps += 1
-            if ctx.steps > 200 then -- step cap: at most ~200 blocks per second
-                ctx.steps, ctx.sec = 0, os.clock()
-                local r = sleepc(ctx, 0.1)
-                if r then return r end
-            end
-            if t ~= "alive" and not liveCtx(ctx) then return "died" end
-            BR.Cur = b
-            BR.Status = "running: " .. describe(b)
-            local ok, res = pcall(fn, ctx, b)
-            if not ok then
-                warn("[Judo Hub] block script error: " .. tostring(res))
-                BR.Hint[b] = "error: " .. tostring(res):sub(1, 60)
-                BR.Rev += 1
-                return nil
-            end
-            return res
-        end
-
-        local function runScript(gen)
-            local reason = "finished"
-            local _, slot = sdata()
-            local ctx = {gen = gen, waits = 0, steps = 0, sec = os.clock(), warned = setmetatable({}, {__mode = "k"})}
+        local function run(gen)
+            local reason, k, did = "finished", 1, false
             while alive(gen) do
-                ctx.char = (liveNow())
-                local res = "died"
-                if ctx.char then res = runList(ctx, slot.blocks) end
-                if res == "died" then
-                    local d = sdata()
-                    if not d.resume then reason = "you died or respawned" break end
-                    BR.Status, BR.Cur = "waiting for respawn", nil
-                    local t0 = os.clock()
-                    while alive(gen) and not liveNow() and os.clock() - t0 < 60 do task.wait(0.25) end
-                    if not alive(gen) then break end
-                    if not liveNow() then reason = "no character came back" break end
-                    task.wait(0.5)
-                    Notify("Block script: restarting after respawn")
-                else
-                    reason = (res == "stop") and (ctx.reason or "stopped") or "finished"
-                    break
+                local pl = data()
+                local n = #pl.boxes
+                if n == 0 then reason = "no boxes" break end
+                if k > n then
+                    if not pl.loop then break end
+                    if not did then reason = "no valid locations" break end
+                    k, did = 1, false
                 end
+                local res = doBox(gen, k, n)
+                if res == "stop" then reason = "stopped" break end
+                if res == "ok" then did = true end
+                k += 1
+                task.wait() -- always yield once per box
             end
-            if BR.Gen == gen then
-                BR.Playing, BR.Cur, BR.Status = false, nil, reason
-                if reason == "finished" then Notify("Block script finished", "success")
-                elseif reason ~= "stopped" then Notify("Block script: " .. reason) end
-            end
-        end
-
-        function BR.Stop(quiet)
-            local was = BR.Playing
-            BR.Gen += 1
-            BR.Playing, BR.Cur = false, nil
-            if was then
-                BR.Status = "stopped"
-                if not quiet then Notify("Block script stopped") end
+            if P.Gen == gen then
+                P.Running, P.Target, P.Phase = false, nil, ""
+                P.Status = (reason == "stopped") and (P.Why or "stopped") or reason
+                if reason == "finished" then Notify("Waypoint TP finished", "success")
+                elseif reason ~= "stopped" then Notify("Waypoint TP: " .. reason, "error") end
             end
         end
-        W.BlockStop = BR.Stop
-        function BR.Play()
-            if BR.Playing then return true end
-            local _, slot = sdata()
-            if #slot.blocks == 0 then Notify("Block script: add some blocks first", "error") return false end
-            if not liveChar() then return false end
-            W.Cancel() -- one mover at a time (also ends a glide / route)
-            BR.Gen += 1
-            local gen = BR.Gen
-            BR.Playing, BR.Status = true, "starting"
-            Notify("Block script playing (moves are seen by everyone; SAY is only you)")
+        function P.Start()
+            if P.Running then return true end
+            local pl = data()
+            if #pl.boxes < 1 then Notify("Waypoint TP: add at least one box first (press + in the panel)", "error") return false end
+            local char, hrp = liveChar()
+            if not char then return false end
+            P.CancelClick(true)
+            W.Cancel() -- one mover at a time (also ends a glide / hop trip)
+            P.Gen += 1
+            local gen = P.Gen
+            P.Running, P.Why, P.Status = true, nil, "starting"
+            W.Prev = hrp.CFrame
+            Notify("Waypoint TP started (everyone sees you move)")
             task.spawn(function()
-                local ok, err = pcall(runScript, gen)
+                local ok, err = pcall(run, gen)
                 if not ok then
-                    warn("[Judo Hub] block script error: " .. tostring(err))
-                    if BR.Gen == gen then BR.Playing, BR.Cur, BR.Status = false, nil, "error" end
+                    warn("[Judo Hub] waypoint TP error: " .. tostring(err))
+                    if P.Gen == gen then P.Running, P.Status = false, "error" end
                 end
             end)
             return true
         end
-        function BR.Toggle()
-            if BR.Playing then BR.Stop() return false end
-            return BR.Play()
+        function P.Toggle()
+            if P.Running then P.Stop() return false end
+            return P.Start()
         end
-
-        -- ---------- slots, options, import / export ----------
-        function BR.Slot()
-            BR.Stop(true)
-            local d = sdata()
-            d.active = d.active % NSLOT + 1
-            touch()
-        end
-        function BR.Rename(name)
-            name = trim(name)
-            if name == "" then return false end
-            local _, slot = sdata()
-            slot.name = name
-            touch()
-            return true
-        end
-        function BR.Opt(k, v)
-            local d = sdata()
-            if k ~= "runOnLoad" and k ~= "resume" then return false end
-            d[k] = v and true or false
-            touch()
-            return true
-        end
-        function BR.Clear()
-            BR.Stop(true)
-            local _, slot = sdata()
-            slot.blocks = {}
-            touch()
-        end
-        function BR.Export()
-            local _, slot = sdata()
-            local ok, s = pcall(function() return game:GetService("HttpService"):JSONEncode({v = 1, name = slot.name, blocks = slot.blocks}) end)
-            return ok and s or nil
-        end
-        function BR.Import(text)
-            text = tostring(text or "")
-            if #text < 2 then return false, "paste the script text first" end
-            if #text > 60000 then return false, "text too long (max 60000 characters)" end
-            local ok, data = pcall(function() return game:GetService("HttpService"):JSONDecode(text) end)
-            if not ok or type(data) ~= "table" then return false, "not valid JSON" end
-            local blocks = data.blocks
-            if blocks == nil and data[1] ~= nil then blocks = data end
-            if type(blocks) ~= "table" then return false, "no blocks list found" end
-            local clean, err = cleanList(blocks, 1, {n = 0}, true)
-            if not clean then return false, err end
-            BR.Stop(true)
-            local _, slot = sdata()
-            slot.blocks = clean
-            if type(data.name) == "string" then
-                local nm = trim(data.name)
-                if nm ~= "" then slot.name = nm end
+        function P.StatusText()
+            if not P.Running then return P.Status end
+            local s = P.Status
+            if P.Target and (P.Phase == "hopping" or P.Phase == "gliding") then
+                local _, r = GetChar()
+                if r and r.Parent then s = s .. " " .. math.floor((P.Target.Position - r.Position).Magnitude + 0.5) .. " studs left" end
             end
-            touch()
-            return true, countAll(clean)
+            return s
         end
 
-        -- self-test helper: swaps the current slot for "repeat 2 [ wait 0.2 ]" and plays it; false stops and restores
-        local testBackup, testSlot
-        function BR.Test(on)
+        -- self-test helper: 2 temp locations (6 and 14 studs ahead), chain TP -> Hop between them, plays it; false restores everything
+        local backup, baseCF
+        function W.ChainTest(on)
             if on then
-                local d, slot = sdata()
-                if not testBackup then testBackup, testSlot = slot.blocks, d.active end
-                local rep = newBlock("repeat")
-                local w = newBlock("wait")
-                if not (rep and w) then return false end
-                rep.n, w.a, w.b = 2, 0.2, 0.2
-                rep.body = {w}
-                slot.blocks = {rep}
-                return BR.Play()
+                local _, hrp = GetChar()
+                if not (hrp and hrp.Parent) then return false end
+                local pl = data()
+                baseCF = hrp.CFrame
+                local b = bucket(true)
+                local ia = addAt(baseCF * CFrame.new(0, 0, -6), "__wt1")
+                local ib = addAt(baseCF * CFrame.new(0, 0, -14), "__wt2")
+                if not (ia and ib) then return false end
+                backup = {boxes = pl.boxes, loop = pl.loop}
+                pl.boxes = {{kind = "tp", to = b[ia].id, how = "TP"}, {kind = "time", secs = 0.3}, {kind = "tp", to = b[ib].id, how = "Hop", hop = 5, delay = 0.1}}
+                pl.loop = false
+                touch()
+                return P.Start()
             end
-            BR.Stop(true)
-            if testBackup then
-                local d = sdata()
-                d.slots[testSlot].blocks = testBackup
-                testBackup = nil
+            P.Stop(true)
+            if backup then
+                local pl = data()
+                pl.boxes, pl.loop = backup.boxes, backup.loop
+                backup = nil
                 touch()
             end
-            return true
-        end
-
-        -- optional: run on load (default OFF): waits for your character, then plays the active slot
-        task.delay(5, function()
-            pcall(function()
-                if not State.Active then return end
-                local d = sdata()
-                if not d.runOnLoad or BR.Playing then return end
-                local t0 = os.clock()
-                while State.Active and os.clock() - t0 < 20 and not liveNow() do task.wait(0.5) end
-                if State.Active and liveNow() and not BR.Playing then BR.Play() end
-            end)
-        end)
-    end)()
-
-    -- ===== WEB EDITOR LINK (no server): copy / paste codes between the hub and the out-of-Roblox block editor (blocks.html) =====
-    -- W.Blocks.Bridge.WaypointsCode() -> "JUDO1W:" .. base64(JSON {v, place, wps = {{id, name, x, y, z}}}) , count
-    -- W.Blocks.Bridge.ImportCode(text) -> ok, info : accepts "JUDO1:" .. base64(script JSON) (or raw JSON) and goes through BR.Import
-    -- (the existing strict validation: unknown types rejected, numbers clamped, max 120 blocks, depth 4). Own scope: no new top-level locals.
-    ;(function()
-        local BR = W.Blocks
-        if not BR then return end
-        local ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        local REV = {}
-        for i = 1, 64 do REV[ALPHA:byte(i)] = i - 1 end
-        local function b64enc(s)
-            local out = {}
-            for i = 1, #s, 3 do
-                local a, b, c = s:byte(i, i + 2)
-                local n = a * 65536 + (b or 0) * 256 + (c or 0)
-                local c1, c2, c3, c4 = math.floor(n / 262144) % 64, math.floor(n / 4096) % 64, math.floor(n / 64) % 64, n % 64
-                out[#out + 1] = ALPHA:sub(c1 + 1, c1 + 1) .. ALPHA:sub(c2 + 1, c2 + 1) .. (b and ALPHA:sub(c3 + 1, c3 + 1) or "=") .. (c and ALPHA:sub(c4 + 1, c4 + 1) or "=")
+            local b = bucket(false)
+            if b then
+                for i = #b, 1, -1 do if b[i].name == "__wt1" or b[i].name == "__wt2" then table.remove(b, i) end end
+                persist()
             end
-            return table.concat(out)
-        end
-        local function b64dec(s)
-            s = s:gsub("[^%w%+/]", "")
-            local out, acc, bits = {}, 0, 0
-            for i = 1, #s do
-                acc = acc * 64 + (REV[s:byte(i)] or 0)
-                bits += 6
-                if bits >= 8 then
-                    bits -= 8
-                    local p = 2 ^ bits
-                    out[#out + 1] = string.char(math.floor(acc / p))
-                    acc = acc % p
+            if baseCF then
+                local back = baseCF
+                baseCF = nil
+                local _, hrp = GetChar()
+                if hrp and hrp.Parent then
+                    if State.SNCNote then State.SNCNote(1.5) end
+                    pcall(State.Mount.Pivot, back)
+                    hrp.AssemblyLinearVelocity = Vector3.zero
                 end
             end
-            return table.concat(out)
-        end
-        local function r2(v) return math.floor((tonumber(v) or 0) * 100 + 0.5) / 100 end
-        local Bridge = {}
-        BR.Bridge = Bridge
-        function Bridge.WaypointsCode()
-            local list = {}
-            for _, e in ipairs(W.List()) do
-                list[#list + 1] = {id = e.id, name = tostring(e.name), x = r2(e.x), y = r2(e.y), z = r2(e.z)}
-            end
-            local ok, js = pcall(function() return game:GetService("HttpService"):JSONEncode({v = 1, place = game.PlaceId, wps = list}) end)
-            if not ok or type(js) ~= "string" then return nil end
-            return "JUDO1W:" .. b64enc(js), #list
-        end
-        function Bridge.ImportCode(text)
-            text = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
-            if #text < 8 then return false, "nothing to paste: copy the script code from the web editor first" end
-            if #text > 90000 then return false, "code too long" end
-            if text:sub(1, 7) == "JUDO1W:" then return false, "that is a waypoints code: copy the SCRIPT code from the editor" end
-            local json
-            if text:sub(1, 6) == "JUDO1:" then
-                local ok, d = pcall(b64dec, text:sub(7))
-                if not ok or type(d) ~= "string" or d == "" then return false, "the code is damaged (not base64)" end
-                json = d
-            elseif text:sub(1, 1) == "{" or text:sub(1, 1) == "[" then
-                json = text
-            else
-                return false, "not a Judo script code (it should start with JUDO1:)"
-            end
-            return BR.Import(json)
+            return true
         end
     end)()
+
 
     -- auto-save on death (default off): the root is still there when Died fires
     local function hookChar(char)
@@ -5126,8 +4391,8 @@ do
         elseif k == K.Next then pcall(W.Step, 1)
         elseif k == K.Prev then pcall(W.Step, -1)
         elseif k == K.Back then pcall(W.Back)
-        elseif k == K.Route then pcall(W.RouteToggle)
-        elseif k == K.Block and W.BlockToggle then pcall(W.BlockToggle) end
+        elseif k == K.Panel then pcall(function() if W.Panel then W.Panel.Toggle() end end)
+        elseif k == K.Chain then pcall(function() if W.Chain then W.Chain.Toggle() end end) end
     end))
 end
 
@@ -5356,7 +4621,12 @@ do
             if down then p = down.Position end
         end
         local _, ry = cam.CFrame:ToOrientation()
-        return CFrame.new(p + Vector3.new(0, charHeight(), 0)) * CFrame.Angles(0, ry, 0), hit
+        local cf = CFrame.new(p + Vector3.new(0, charHeight(), 0)) * CFrame.Angles(0, ry, 0)
+        if FT.Snap and State.Waypoints and State.Waypoints.Ground then -- stand ON the ground there (same ground check as the Waypoint TP hops)
+            local gp = State.Waypoints.Ground(Players.LocalPlayer.Character, cf.Position, cf.Position.Y, nil, nil, 3000)
+            if gp then cf = CFrame.new(gp) * (cf - cf.Position) end
+        end
+        return cf, hit
     end
     local function nextName()
         local mx = 0
@@ -5526,34 +4796,20 @@ do
             local i = W.Save("__test", true)
             W.Save("__test2", true)
             if i then local st = W.Style W.Style = "Instant" W.Tp(i) W.Style = st end
-            -- one hop trip (> 120 studs) when a far saved waypoint exists (then the route test runs after it); skips safely otherwise
-            State.HopTestGen = (State.HopTestGen or 0) + 1
-            local tg = State.HopTestGen
-            local started = false
-            pcall(function() started = W.HopTest(true) end)
-            if started then
-                task.spawn(function()
-                    local t0 = os.clock()
-                    while State.HopTestGen == tg and W.Gliding and os.clock() - t0 < 20 do task.wait(0.1) end
-                    if State.HopTestGen == tg then pcall(W.RouteTest, true) end
-                end)
-            else
-                W.RouteTest(true)
-            end
+            -- one hop trip (> 120 studs) when a far saved waypoint exists; skips safely otherwise
+            pcall(W.HopTest, true)
         end, function()
             local W = State.Waypoints
-            State.HopTestGen = (State.HopTestGen or 0) + 1
             pcall(W.HopTest, false)
-            W.RouteTest(false)
             local list = W.List()
             for i = #list, 1, -1 do if list[i].name == "__test" or list[i].name == "__test2" then W.Delete(i) end end
         end},
-        {"BlockScript", function()
-            local B = State.Waypoints and State.Waypoints.Blocks
-            if B then B.Test(true) end -- builds "repeat 2 [ wait 0.2 ]" in the active slot and plays it
+        {"WaypointTP", function()
+            local W = State.Waypoints
+            if W and W.ChainTest then W.ChainTest(true) end -- 2 temp locations, TP -> wait -> Hop chain, played
         end, function()
-            local B = State.Waypoints and State.Waypoints.Blocks
-            if B then B.Test(false) end
+            local W = State.Waypoints
+            if W and W.ChainTest then W.ChainTest(false) end
         end},
         {"Invisibility", flip(ToggleInvis), flip(ToggleInvis)},
         {"TornadoSpin", flip(ToggleSpin), flip(ToggleSpin)},

@@ -2686,6 +2686,179 @@ do
     end
 end
 
+-- WALL NOCLIP (toggle "WallNoclip", Features:ToggleWallNoclip, settings in State.Features.WallNoclip).
+-- Walk / run through WALLS only: every Stepped frame, solid parts inside 'Range' studs of you are classified. FLOOR-level parts stay solid (the part you
+-- stand on, anything whose top is within 'Floor tolerance' of your feet, steps / thin platforms unless 'Pass thin floors'), CEILINGS stay solid unless
+-- 'Pass ceilings', Terrain is never touched, other players' bodies are never touched. Everything else (walls) gets CanCollide=false and is put back
+-- exactly when you move away, toggle off, die / respawn, Panic, or the hub unloads. Own scope (own local budget); no new top-level locals.
+-- HONEST: CanCollide changes are client-side only; other players simply see you walk through the wall (your position replicates) and the game's
+-- anti-cheat may notice. Cannot be combined with Noclip / Safe noclip (turning one on turns the others off).
+;(function()
+    local RS = game:GetService("RunService")
+    local W = {On = false, Gen = 0, Range = 6, FloorTol = 1.5, PassCeilings = false, PassThinFloors = false, Status = "off"}
+    State.Features.WallNoclip = W
+    local saved = {}   -- part -> its original CanCollide
+    local conn, lastChar
+    local op = OverlapParams.new()
+    op.FilterType = Enum.RaycastFilterType.Exclude
+    op.MaxParts = 150
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.IgnoreWater = true
+
+    local function restoreAll()
+        for p, was in pairs(saved) do
+            if p.Parent then pcall(function() p.CanCollide = was end) end
+        end
+        saved = {}
+    end
+
+    local function step()
+        local char, hrp, hum = GetChar()
+        if not (char and hrp and hum and hrp.Parent) or hum.Health <= 0 then
+            restoreAll() lastChar = nil W.Status = "waiting for character"
+            return
+        end
+        if char ~= lastChar then restoreAll() lastChar = char end
+        local pos = hrp.Position
+        local feetOff = (hum.RigType == Enum.HumanoidRigType.R6) and 3 or (hum.HipHeight + hrp.Size.Y / 2)
+        local feetY = pos.Y - feetOff
+        local tol = math.clamp(tonumber(W.FloorTol) or 1.5, 0.2, 6)
+        local range = math.clamp(tonumber(W.Range) or 6, 2, 20)
+        -- the part under your feet (always stays solid)
+        rp.FilterDescendantsInstances = {char}
+        local standing
+        local okR, r = pcall(function() return workspace:Raycast(pos, Vector3.new(0, -(feetOff + 2.5), 0), rp) end)
+        if okR and r then standing = r.Instance end
+        op.FilterDescendantsInstances = {char}
+        local okP, found = pcall(function() return workspace:GetPartBoundsInRadius(pos, range, op) end)
+        if not okP or type(found) ~= "table" then return end
+        local seen, nWall = {}, 0
+        for _, p in ipairs(found) do
+            if p:IsA("BasePart") and not p:IsA("Terrain") then
+                seen[p] = true
+                local already = saved[p] ~= nil
+                if already or p.CanCollide then
+                    local solid = false
+                    if p == standing then
+                        solid = true
+                    else
+                        local cf, sz = p.CFrame, p.Size
+                        local rx, ry, rz = cf.RightVector, cf.UpVector, cf.LookVector
+                        local hy = (math.abs(rx.Y) * sz.X + math.abs(ry.Y) * sz.Y + math.abs(rz.Y) * sz.Z) / 2
+                        local hx = (math.abs(rx.X) * sz.X + math.abs(ry.X) * sz.Y + math.abs(rz.X) * sz.Z) / 2
+                        local hz = (math.abs(rx.Z) * sz.X + math.abs(ry.Z) * sz.Y + math.abs(rz.Z) * sz.Z) / 2
+                        local top, bottom = cf.Position.Y + hy, cf.Position.Y - hy
+                        if top - feetY <= tol then
+                            solid = true -- ground level or lower = floor
+                        else
+                            local flat = hy * 2 <= 3 and math.min(hx, hz) * 2 >= 4
+                            if flat then
+                                if bottom >= pos.Y then
+                                    solid = not W.PassCeilings -- ceiling
+                                else
+                                    solid = not W.PassThinFloors -- step / thin platform
+                                end
+                            end
+                        end
+                        if not solid and not already then
+                            local m = p:FindFirstAncestorOfClass("Model")
+                            if m and m:FindFirstChildOfClass("Humanoid") then solid = true end -- never other players / NPC bodies
+                        end
+                    end
+                    if solid then
+                        if already then pcall(function() p.CanCollide = saved[p] end) saved[p] = nil end
+                    else
+                        if not already then saved[p] = p.CanCollide end
+                        p.CanCollide = false
+                        nWall += 1
+                    end
+                end
+            end
+        end
+        for p, was in pairs(saved) do
+            if not seen[p] or not p.Parent then
+                if p.Parent then pcall(function() p.CanCollide = was end) end
+                saved[p] = nil
+            end
+        end
+        local n = 0
+        for _ in pairs(saved) do n += 1 end
+        W.Status = ("%d part(s) passable | range %.0f | floors solid"):format(n, range)
+    end
+
+    function Features:ToggleWallNoclip(val)
+        val = val and true or false
+        if val == W.On then SyncToggle("WallNoclip", val) return end
+        W.Gen += 1
+        local gen = W.Gen
+        if conn then conn:Disconnect() conn = nil end
+        if val then
+            local char, hrp, hum = GetChar()
+            if not (char and hrp and hum and hum.Health > 0) then
+                SyncToggle("WallNoclip", false)
+                Notify("Wall noclip: no living character yet", "error")
+                return
+            end
+            if State.Features.Noclip.Enabled then Features:ToggleNoclip(false) end
+            local SX = State.Features.SafeNoclip
+            if SX and SX.On and Features.ToggleSafeNoclip then Features:ToggleSafeNoclip(false) end
+            W.On = true
+            W.Status = "starting"
+            lastChar = char
+            local errs = 0
+            conn = RS.Stepped:Connect(function()
+                if W.Gen ~= gen or not W.On then return end
+                if not State.Active then Features:ToggleWallNoclip(false) return end
+                local ok, err = pcall(step)
+                if ok then
+                    errs = 0
+                else
+                    errs += 1
+                    if errs == 1 then warn("[Judo Hub] Wall noclip error: " .. tostring(err)) end
+                    if errs >= 30 then
+                        Notify("Wall noclip turned off (internal error, see F9)", "error")
+                        Features:ToggleWallNoclip(false)
+                    end
+                end
+            end)
+            Notify("Wall noclip ON (floors stay solid; others see you walk through walls)")
+            SyncToggle("WallNoclip", true)
+        else
+            W.On = false
+            restoreAll()
+            lastChar = nil
+            pcall(function()
+                local char, hrp = GetChar()
+                if char and hrp and hrp.Parent and State.HrpBlocked(char, hrp.CFrame) then
+                    for i = 1, 40 do
+                        local cf = hrp.CFrame + Vector3.new(0, i * 3, 0)
+                        if not State.HrpBlocked(char, cf) then
+                            hrp.CFrame = cf
+                            hrp.AssemblyLinearVelocity = Vector3.zero
+                            break
+                        end
+                    end
+                end
+            end)
+            W.Status = "off"
+            Notify("Wall noclip off")
+            SyncToggle("WallNoclip", false)
+        end
+    end
+
+    -- one noclip at a time: turning the old Noclip or Safe noclip on turns this one off
+    for _, nm in ipairs({"ToggleNoclip", "ToggleSafeNoclip"}) do
+        local base = Features[nm]
+        if type(base) == "function" then
+            Features[nm] = function(self, val, ...)
+                if val and W.On then Features:ToggleWallNoclip(false) end
+                return base(self, val, ...)
+            end
+        end
+    end
+end)()
+
 -- PANIC: force every troll loop off at once. Each loop is Gen-guarded, so bumping the Gen (and clearing
 -- the flags) makes them all exit on their next frame, and each loop puts back what it changed (AutoRotate, HipHeight,
 -- sim radius, camera). Every step runs on its own so one failing step can't stop the rest.
@@ -2721,6 +2894,7 @@ local function StopAll()
     stop(function() F.BlackHole.On = false F.BlackHole.Gen += 1 end)
     stop(function() FollowX.On = false FollowX.Gen += 1 FollowX.Status = "off" end)
     stop(function() Stabilizer.On = false Stabilizer.Gen += 1 end)
+    stop(function() if Features.ToggleWallNoclip then Features:ToggleWallNoclip(false) end end) -- wall noclip: parts solid again
     stop(function() if Features.ToggleSafeNoclip then Features:ToggleSafeNoclip(false) end end) -- safe noclip: collisions back, HUD removed
     stop(function() local ft = State.FreecamTP if ft and ft.On then ft.Stop(true) end end) -- Freecam TP mode (markers + HUD)
     stop(function() if State.DodgeTrainerStop then State.DodgeTrainerStop() end end) -- fake test shots and their panel
@@ -5247,6 +5421,7 @@ do
             F:ToggleMountFly(true)
         end, function() F:ToggleMountFly(false) end},
         {"Noclip", function() F:ToggleNoclip(true) end, function() F:ToggleNoclip(false) end},
+        {"WallNoclip", function() F:ToggleWallNoclip(true) end, function() F:ToggleWallNoclip(false) end},
         {"SafeNoclip", function() F:ToggleSafeNoclip(true) end, function() F:ToggleSafeNoclip(false) end},
         {"SafeNoclipLevels", function()
             local api = State.SafeNoclipAPI

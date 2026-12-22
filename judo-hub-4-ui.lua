@@ -290,7 +290,8 @@ local function BuildUI()
         waypoint = "waypoints teleport save spot bookmark checkpoint", waypoints = "waypoint teleport tp save spot glide", bookmark = "waypoint save spot", checkpoint = "waypoint save spot", tp = "teleport waypoint", teleport = "waypoint tp glide teleport style", glide = "waypoint teleport glide speed", death = "death spot waypoint",
         dodge = "dodge projectile sidestep", evade = "dodge projectile", projectile = "dodge projectile bullets", reload = "reload hub", smooth = "smoothing", prediction = "lead predict",
     }
-    ALIASES.safe = "safe noclip level anti void" ALIASES.void = "safe noclip anti void" ALIASES.wall = "safe noclip noclip wall walk" ALIASES.level = "safe noclip level safety"
+    ALIASES.safe = "safe noclip level anti void" ALIASES.void = "safe noclip anti void" ALIASES.wall = "safe noclip noclip wall walk wall noclip walk through walls wall only" ALIASES.level = "safe noclip level safety"
+    ALIASES.walls = "wall noclip walk through walls wall only" ALIASES.through = "wall noclip walk through walls" ALIASES.only = "wall noclip wall only"
     ALIASES.horse = "mount fly ride seat vehicle" ALIASES.mount = "mount fly ride horse seat vehicle" ALIASES.ride = "mount fly horse vehicle seat"
     ALIASES.vehicle = "mount fly vehicle seat ride" ALIASES.seat = "mount fly seat ride" ALIASES.horsefly = "mount fly horse"
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
@@ -604,6 +605,19 @@ local function BuildUI()
         task.spawn(function()
             while State.Active and ping.Parent do
                 pcall(function() ping.Text = "Safety ping: " .. (SX.On and tostring(SX.Status) or (State.SafeNoclipAPI.LevelTag() .. " | off")) end)
+                task.wait(0.3)
+            end
+        end)
+    end)
+    safe("Wall noclip toggle", function() -- WALL NOCLIP: engine = Features:ToggleWallNoclip / State.Features.WallNoclip in part 3; settings in the Wall noclip section below
+        local WX = State.Features.WallNoclip
+        if type(WX) ~= "table" or not Features.ToggleWallNoclip then return end
+        UI:CreateToggle(movePage, "WallNoclip", "Wall noclip  (walk through walls only, floors stay solid)", WX.On, function(v) Features:ToggleWallNoclip(v) end)
+        local wping = UI:CreateInfo(movePage, "Wall noclip: off")
+        UI:CreateInfo(movePage, "Wall noclip = walk or run through walls but never fall through floors (ceilings stay solid unless you allow them). Your collision changes are client-side only: other players just see you walk through the wall, and the game's anti-cheat may notice. Turning it on turns Noclip / Safe noclip off.")
+        task.spawn(function()
+            while State.Active and wping.Parent do
+                pcall(function() wping.Text = "Wall noclip: " .. (WX.On and tostring(WX.Status) or "off") end)
                 task.wait(0.3)
             end
         end)
@@ -1363,6 +1377,9 @@ local function BuildUI()
         FEATS[#FEATS + 1] = {"MountFly", "Mount fly"}
         ONLY.MountFly = {Speed = 1, VSpeed = 1, Smooth = 1, KeepUpright = 1, Hover = 1, DismountStops = 1, Arm = 1, MoveWith = 1}
         RANGES["MountFly.Speed"] = {10, 300, 5} RANGES["MountFly.VSpeed"] = {5, 200, 5} RANGES["MountFly.Smooth"] = {0, 0.95, 0.05}
+        FEATS[#FEATS + 1] = {"WallNoclip", "Wall noclip"}
+        ONLY.WallNoclip = {Range = 1, FloorTol = 1, PassCeilings = 1, PassThinFloors = 1}
+        RANGES["WallNoclip.Range"] = {2, 20, 1} RANGES["WallNoclip.FloorTol"] = {0.3, 5, 0.1}
         FEATS[#FEATS + 1] = {"SafeNoclip", "Safe noclip"} -- engine = State.Features.SafeNoclip in part 3; Level + every threshold are saved here
         ONLY.SafeNoclip = {Level = 1, VoidDepth = 1, Grace = 1, HoverHeight = 1, StayOnGround = 1, FlyThroughWalls = 1, DetSpeed = 1, MaxSpeed = 1, DetJump = 1, MaxJump = 1, DetFall = 1, FallBrake = 1, DetStuck = 1, DetRange = 1, MaxRange = 1, DetDamage = 1, AutoOff = 1, OffOnRespawn = 1, NeedGround = 1, ReturnAll = 1, Hud = 1}
         RANGES["SafeNoclip.Level"] = {1, 5, 1} RANGES["SafeNoclip.VoidDepth"] = {10, 300, 5} RANGES["SafeNoclip.Grace"] = {0.2, 3, 0.1} RANGES["SafeNoclip.HoverHeight"] = {3, 8, 0.5}
@@ -1872,6 +1889,18 @@ local function BuildUI()
                 C.bool(sec, "MountFly", "DismountStops", "Dismount stops fly (auto off when you leave the seat)", tg("MF_DismountStops"))
                 C.bool(sec, "MountFly", "Arm", "Arm until mounted (stay on and start when you mount)", tg("MF_Arm"))
                 C.bool(sec, "MountFly", "MoveWith", "Move mount with me (teleports / glides take the mount too)", tg("MF_MoveWith"))
+            end
+        end
+
+        do -- WALL NOCLIP settings (also listed in Settings > Advanced and remembered)
+            local WX = F.WallNoclip
+            if type(WX) == "table" then
+                local wsec = UI:CreateSection(movePage, "Wall noclip settings", false)
+                UI:CreateInfo(wsec, "Wall noclip lets you through walls only. Floors you stand on, steps and (by default) ceilings stay solid, and Terrain is never touched. Client-side: others just see you walk through the wall.")
+                C.number(wsec, "WallNoclip", "Range", "Range (parts this close to you can be walked through)", 2, 20, 1, " studs")
+                C.number(wsec, "WallNoclip", "FloorTol", "Floor tolerance (surfaces this close to your feet count as floor)", 0.3, 5, 0.1, " studs")
+                C.bool(wsec, "WallNoclip", "PassCeilings", "Pass ceilings too (walk up through roofs)", tg("WN_PassCeilings"))
+                C.bool(wsec, "WallNoclip", "PassThinFloors", "Pass thin floors you are not standing on (steps, platforms)", tg("WN_PassThinFloors"))
             end
         end
 

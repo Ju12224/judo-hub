@@ -44,6 +44,7 @@ local function SafeStuck(cf)
 end
 local function SafeUnstick(char, hrp, fallback)
     local moved = false
+    if State.SNCNote then State.SNCNote(1.5) end
     pcall(function()
         SafeOverlap.FilterDescendantsInstances = {char}
         local cf = hrp.CFrame
@@ -1265,12 +1266,13 @@ local function ToggleStabilizer()
                 if not rescueCF then local sp = workspace:FindFirstChildWhichIsA("SpawnLocation", true) rescueCF = sp and sp.CFrame end -- no remembered ground yet: use a spawn pad
                 if Z.AntiVoid and pos.Y < voidY and rescueCF then
                     hrp.AssemblyLinearVelocity = Vector3.zero
+                    if State.SNCNote then State.SNCNote(1.5) end
                     hrp.CFrame = rescueCF + Vector3.new(0, 4, 0)
                     Z.Saves += 1
                     Notify("Stabilizer: pulled you out of the void")
                     return
                 end
-                local busy = seatedNow or F.Fling.Enabled or F.Fling.Busy or F.Fly.Enabled or F.Spin.On or F.Dodge.On or F.Noclip.Enabled
+                local busy = seatedNow or F.Fling.Enabled or F.Fling.Busy or F.Fly.Enabled or F.Spin.On or F.Dodge.On or F.Noclip.Enabled or (F.SafeNoclip and F.SafeNoclip.On)
                     or F.Telekinesis.On or F.Vehicle.On or (State.FollowAPI and State.FollowAPI.State.On) or (F.Copycat and F.Copycat.On)
                     or (F.Pogo and F.Pogo.On) or (F.Stilts and F.Stilts.On) or (F.Moonwalk and F.Moonwalk.On)
                     or F.WalkSpeed.Enabled or F.JumpPower.Enabled or F.Troll.Raining
@@ -1288,7 +1290,7 @@ local function ToggleStabilizer()
                 else
                     Z.Strikes = 0
                 end
-                if Z.Rescue and not F.Noclip.Enabled and not next(DodgeNC.Parts) and now - lastStuckCheck > 1 then
+                if Z.Rescue and not F.Noclip.Enabled and not (F.SafeNoclip and F.SafeNoclip.On) and not next(DodgeNC.Parts) and now - lastStuckCheck > 1 then
                     lastStuckCheck = now
                     SafeOverlap.FilterDescendantsInstances = {char}
                     if not seatedNow and SafeStuck(hrp.CFrame) and hum.FloorMaterial == Enum.Material.Air then
@@ -1526,7 +1528,7 @@ do
     end
     -- no movement feature that can leave you somewhere odd is running right now
     local function quiet(F)
-        return not (F.Fly.Enabled or F.Noclip.Enabled or F.Fling.Enabled or F.Fling.Busy or F.Spin.On or FollowX.On
+        return not (F.Fly.Enabled or F.Noclip.Enabled or (F.SafeNoclip and F.SafeNoclip.On) or F.Fling.Enabled or F.Fling.Busy or F.Spin.On or FollowX.On
             or tick() < DodgeNC.Until or next(DodgeNC.Parts) ~= nil)
     end
     local function record(char, hrp, hum, F)
@@ -1582,6 +1584,7 @@ do
         if SN.StopMoves then
             pcall(function() if F.Fly.Enabled then Features:ToggleFly(false) end end)
             pcall(function() if F.Noclip.Enabled then Features:ToggleNoclip(false) end end)
+            pcall(function() if F.SafeNoclip and F.SafeNoclip.On then Features:ToggleSafeNoclip(false) end end)
             pcall(function() if F.Fling.Enabled or F.Fling.Busy then Features:ToggleFling(false) end end)
             pcall(function() F.Spin.On = false F.Spin.Gen += 1 end)
             pcall(function() FollowX.On = false FollowX.Gen += 1 FollowX.Status = "off" end)
@@ -1590,6 +1593,7 @@ do
             local c2, h2, m2 = GetChar()
             if not (c2 and h2 and m2) then return end
             pcall(function()
+                if State.SNCNote then State.SNCNote(1.5) end
                 if h2.Anchored then h2.Anchored = false end
                 m2.PlatformStand = false
                 h2.AssemblyLinearVelocity = Vector3.zero
@@ -1629,7 +1633,7 @@ do
         if not reason then
             local swimming = false
             pcall(function() swimming = hum:GetState() == Enum.HumanoidStateType.Swimming end) -- water counts as terrain: not "stuck"
-            if not (F.Noclip.Enabled or F.Fly.Enabled or F.Fling.Enabled or F.Fling.Busy or now < DodgeNC.Until or next(DodgeNC.Parts) ~= nil or seated or swimming) then
+            if not (F.Noclip.Enabled or (F.SafeNoclip and F.SafeNoclip.On) or F.Fly.Enabled or F.Fling.Enabled or F.Fling.Busy or now < DodgeNC.Until or next(DodgeNC.Parts) ~= nil or seated or swimming) then
                 SafeOverlap.FilterDescendantsInstances = {char}
                 if SafeStuck(hrp.CFrame) then stuckN += 1 else stuckN = 0 end
                 if stuckN >= (immediate and 1 or 3) then reason = "stuck inside a wall" end
@@ -2147,6 +2151,541 @@ do
     end
 end
 
+-- SAFE NOCLIP (toggle "SafeNoclip", Features:ToggleSafeNoclip, settings in State.Features.SafeNoclip, API State.SafeNoclipAPI).
+-- Noclip like the plain one (CanCollide off on your character parts, restored exactly on off) PLUS safety checks every Heartbeat (Gen-guarded, pcall'd):
+--   GROUND: a downward ray (ignores your body, non-solid and >90% transparent parts, players, roofs above your chest) + a ground memory (last spot you
+--     stood on solid, non-hazard ground, not inside a wall). No ground within 'Void depth' for longer than 'Grace', or below the lowest ground seen
+--     (minus 60) and below the kill height + 50 -> PivotTo the ground memory (mount-aware), velocity zeroed, toast. Fly / Mount fly / seats only count
+--     as 'ground lost' while you are also falling. Stabilizer ON with a remembered spot handles its own void zone, so the two never both pull you.
+--   SOFT GROUND (Stay on ground, off while 'Fly through walls' is on): within Hover height of the floor and not rising (Space / jump / upward speed) you
+--     are eased back up instead of sinking in. You walk through walls at floor level but cannot drop below the floor.
+--   UNREALISTIC SCENARIOS (each its own toggle): speed spike (clamped), position jump in one frame (undone; 3 in 5 s = the game is moving you, accepted),
+--     rapid fall with no ground (braked), stuck inside terrain / a big solid (pushed to the nearest open spot, then ground memory), leaving the
+--     map range or a NaN position (returned), 3 damage ticks in 3 s while inside walls (noclip turned off). Your own teleports (waypoints, TeleportTo,
+--     safe returns, stabilizer) open a short immunity window through State.SNCNote(secs); fly / seat / vehicle / fling / spin speeds are never clamped.
+--   LEVELS (setting 'Level' 1-5, default 3; API.SetLevel(n), API.Levels[n] = {name, desc, f = fields}): each level is a preset of the individual settings
+--     below; every setting stays adjustable afterwards and API.LevelTag() then says 'Custom'. 5 = Paranoid also pauses noclip (collisions back on) while no
+--     ground is within 12 studs, returns you to the ground memory on any anomaly, and shows a small on-screen status label (removed on off / Panic / unload).
+--   Options: AutoOff seconds (0 = never), OffOnRespawn. Status line: 'L3 Balanced | ground OK | last good spot 3.2s ago | returns 0'.
+-- HONEST: your noclip and every return are REAL moves of your own character - other players see you walk through walls and see the returns as teleports;
+-- the game can still kill or kick you for illegal movement. 'Safe' = safe against falling out of the map, not undetectable. The stuck check runs 5x/s.
+do
+    local RS = game:GetService("RunService")
+    local LV_NAMES = {"Light", "Basic", "Balanced", "Strict", "Paranoid"}
+    local LV_DESC = {
+        "Void rescue and NaN / out-of-map return only (very loose speed and jump limits).",
+        "Light + pushes you out of solid terrain and brakes rapid falls.",
+        "Basic + stays on the floor (soft ground), speed clamp 120, jump limit 150.",
+        "Balanced + damage-in-walls auto-off, tighter limits, shorter grace, auto-off after 120 s.",
+        "Strict + noclip pauses without ground within 12 studs, returns on any anomaly, HUD label, auto-off after 60 s.",
+    }
+    local LV_DIFF = {
+        {VoidDepth = 120, Grace = 0.8, StayOnGround = false, HoverHeight = 4.5, DetSpeed = true, MaxSpeed = 400, DetJump = true, MaxJump = 500,
+            DetFall = false, FallBrake = 60, DetStuck = false, DetRange = true, MaxRange = 3000, DetDamage = false, AutoOff = 0, OffOnRespawn = true,
+            NeedGround = false, ReturnAll = false, Hud = false},
+        {DetStuck = true, DetFall = true, FallBrake = 100, MaxSpeed = 250, MaxJump = 300},
+        {StayOnGround = true, MaxSpeed = 120, MaxJump = 150, VoidDepth = 60, FallBrake = 60},
+        {DetDamage = true, MaxSpeed = 80, MaxJump = 80, VoidDepth = 35, FallBrake = 60, Grace = 0.5, OffOnRespawn = true, AutoOff = 120},
+        {NeedGround = true, ReturnAll = true, Hud = true, MaxSpeed = 50, MaxJump = 40, VoidDepth = 20, FallBrake = 40, Grace = 0.4, AutoOff = 60},
+    }
+    local LV = {}
+    do
+        local acc = {}
+        for i = 1, 5 do
+            for k, v in pairs(LV_DIFF[i]) do acc[k] = v end
+            local c = {}
+            for k, v in pairs(acc) do c[k] = v end
+            LV[i] = {name = LV_NAMES[i], desc = LV_DESC[i], f = c}
+        end
+    end
+    local SNC = {On = false, Gen = 0, Level = 3, FlyThroughWalls = false, Status = "off", Returns = 0}
+    for k, v in pairs(LV[3].f) do SNC[k] = v end
+    State.Features.SafeNoclip = SNC
+    local API = {Levels = LV}
+    State.SafeNoclipAPI = API
+    local R = {}
+    local orig = setmetatable({}, {__mode = "k"})
+    local conns = {}
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.IgnoreWater = true
+    local ign = {}
+    local op = OverlapParams.new()
+    op.FilterType = Enum.RaycastFilterType.Exclude
+    local LIFT = 3
+    local DIRS = {Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 1, 0), Vector3.new(0, -1, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}
+
+    function API.SetLevel(n)
+        n = math.clamp(math.floor((tonumber(n) or 3) + 0.5), 1, 5)
+        SNC.Level = n
+        for k, v in pairs(LV[n].f) do SNC[k] = v end
+        return n
+    end
+    function API.IsCustom()
+        local lv = LV[math.clamp(math.floor(tonumber(SNC.Level) or 3), 1, 5)]
+        for k, v in pairs(lv.f) do
+            if SNC[k] ~= v then return true end
+        end
+        return false
+    end
+    function API.LevelTag()
+        local n = math.clamp(math.floor(tonumber(SNC.Level) or 3), 1, 5)
+        return ("L%d %s"):format(n, API.IsCustom() and "Custom" or LV[n].name)
+    end
+    function API.Note(secs) R.Immune = math.max(R.Immune or 0, os.clock() + (secs or 1.2)) end
+    State.SNCNote = API.Note
+
+    local function validVec(v) return v.X == v.X and v.Y == v.Y and v.Z == v.Z and math.abs(v.X) < 1e7 and math.abs(v.Y) < 1e7 and math.abs(v.Z) < 1e7 end
+    local function toast(key, msg)
+        local t = os.clock()
+        R.toast = R.toast or {}
+        if t - (R.toast[key] or -9) < 2 then return end
+        R.toast[key] = t
+        Notify(msg)
+    end
+    -- first solid hit along a ray: skips your body, non-collidable / transparent parts, other players and (maxY) anything above that height
+    local function cast(char, origin, dir, maxY)
+        for i = #ign, 2, -1 do ign[i] = nil end
+        ign[1] = char
+        rp.FilterDescendantsInstances = ign
+        for _ = 1, 6 do
+            local r = workspace:Raycast(origin, dir, rp)
+            if not r then return nil end
+            local p = r.Instance
+            local skip = (not p.CanCollide) or p.Transparency > 0.9 or (maxY ~= nil and r.Position.Y > maxY)
+            if not skip then
+                local m = p:FindFirstAncestorOfClass("Model")
+                if m and m:FindFirstChildOfClass("Humanoid") then skip = true end
+            end
+            if not skip then return r end
+            ign[#ign + 1] = p
+            rp.FilterDescendantsInstances = ign
+        end
+        return nil
+    end
+    local function standOffset(hum, hrp)
+        local o = hum.HipHeight + hrp.Size.Y / 2
+        if o < 2.5 then o = 3 end
+        return o
+    end
+    -- inside terrain / a big solid? all 6 rays hit within 1 stud, or the point lies deep inside a solid part at least 6 studs thick
+    local function insideSolid(char, pos)
+        local n = 0
+        for _, d in ipairs(DIRS) do
+            if cast(char, pos, d) then n += 1 end
+        end
+        if n >= 6 then return true end
+        op.FilterDescendantsInstances = {char}
+        local ok, parts = pcall(function() return workspace:GetPartBoundsInRadius(pos, 0.5, op) end)
+        if not ok or type(parts) ~= "table" then return false end
+        for _, p in ipairs(parts) do
+            if p.CanCollide and p.Transparency <= 0.9 then
+                local m = p:FindFirstAncestorOfClass("Model")
+                if not (m and m:FindFirstChildOfClass("Humanoid")) then
+                    local s = p.Size
+                    if math.min(s.X, s.Y, s.Z) >= 6 then
+                        local lp = p.CFrame:PointToObjectSpace(pos)
+                        if math.abs(lp.X) < s.X / 2 - 1.5 and math.abs(lp.Y) < s.Y / 2 - 1.5 and math.abs(lp.Z) < s.Z / 2 - 1.5 then return true end
+                    end
+                end
+            end
+        end
+        return false
+    end
+    local function fallbackCF()
+        local sn = State.SafeNet
+        if sn and sn.Last then return sn.Last + Vector3.new(0, 3, 0) end
+        if Stabilizer.Safe then return Stabilizer.Safe + Vector3.new(0, 3, 0) end
+        local sp = workspace:FindFirstChildWhichIsA("SpawnLocation", true)
+        if sp then return sp.CFrame + Vector3.new(0, sp.Size.Y / 2 + 3, 0) end
+        return nil
+    end
+    local function moveTo(hrp, cf)
+        API.Note(1.5)
+        local M = State.Mount
+        local ok = false
+        if M and M.Pivot then ok = pcall(M.Pivot, cf) end
+        if not ok then pcall(function() hrp:PivotTo(cf) end) end
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+        R.lastCF = cf
+    end
+    local function pullBack(hrp, why)
+        local t = os.clock()
+        if t < (R.cool or 0) then return end
+        local target = R.mem or fallbackCF()
+        if not target then
+            Notify("Safe noclip: " .. why .. " but no safe spot is known yet - turned off")
+            Features:ToggleSafeNoclip(false)
+            return
+        end
+        R.cool = t + 1
+        R.noGroundSince = nil
+        R.stuckN = 0
+        SNC.Returns += 1
+        local rets = R.rets
+        rets[#rets + 1] = t
+        while rets[1] and t - rets[1] > 30 do table.remove(rets, 1) end
+        moveTo(hrp, target + Vector3.new(0, 0.3, 0))
+        SessionNote("safe noclip return: " .. why)
+        Notify("Safe noclip: " .. why .. ", returned you")
+        if #rets >= 5 then
+            Notify("Safe noclip: returned 5 times in 30 s - turned off (something keeps moving you)", "error")
+            Features:ToggleSafeNoclip(false)
+        end
+    end
+    local function resolveStuck(char, hrp)
+        local t = os.clock()
+        local list = R.stuckList
+        list[#list + 1] = t
+        while list[1] and t - list[1] > 10 do table.remove(list, 1) end
+        if #list > 3 then
+            R.stuckList = {}
+            pullBack(hrp, "stuck inside solid ground")
+            return
+        end
+        for dist = 3, 45, 3 do
+            for _, d in ipairs(DIRS) do
+                local cf = hrp.CFrame + d * dist
+                if not State.HrpBlocked(char, cf) and not insideSolid(char, cf.Position) then
+                    moveTo(hrp, cf)
+                    Notify("Safe noclip: you were inside solid ground, pushed you out")
+                    return
+                end
+            end
+        end
+        pullBack(hrp, "stuck inside solid ground")
+    end
+
+    local function partsOf(char)
+        if R.partsChar ~= char then
+            for _, c in ipairs(R.cc or {}) do c:Disconnect() end
+            R.cc = {
+                char.DescendantAdded:Connect(function(v) if v:IsA("BasePart") then R.dirty = true end end),
+                char.DescendantRemoving:Connect(function(v) if v:IsA("BasePart") then R.dirty = true end end),
+            }
+            R.partsChar, R.dirty = char, true
+        end
+        if R.dirty then
+            R.dirty = false
+            local list = {}
+            for _, v in ipairs(char:GetDescendants()) do
+                if v:IsA("BasePart") then list[#list + 1] = v end
+            end
+            R.parts = list
+        end
+        return R.parts
+    end
+    local function restoreCollisions()
+        for part in pairs(orig) do
+            if part.Parent then part.CanCollide = true end
+        end
+        table.clear(orig)
+    end
+    local function collideStep()
+        if not SNC.On then return end
+        if R.paused then restoreCollisions() return end -- Paranoid: no ground nearby = solid again
+        local char = GetChar()
+        if not char then return end
+        for _, v in ipairs(partsOf(char)) do
+            if v.CanCollide then
+                orig[v] = true
+                v.CanCollide = false
+            end
+        end
+    end
+    -- Paranoid level: a small on-screen status label (only created while SNC.Hud and the feature are on)
+    local function hudUpdate()
+        if SNC.Hud and SNC.On then
+            if not (R.hud and R.hud.Parent) then
+                pcall(function()
+                    local g = Instance.new("ScreenGui")
+                    g.Name = "JudoSafeNoclipHud"
+                    g.ResetOnSpawn = false
+                    local l = Instance.new("TextLabel")
+                    l.Size = UDim2.new(0, 330, 0, 20)
+                    l.Position = UDim2.new(0.5, -165, 0, 4)
+                    l.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+                    l.BackgroundTransparency = 0.35
+                    l.TextColor3 = Color3.fromRGB(230, 230, 240)
+                    l.TextSize = 12
+                    l.Font = Enum.Font.Code
+                    l.Parent = g
+                    local holder = gethui and select(2, pcall(gethui))
+                    if typeof(holder) ~= "Instance" then holder = Players.LocalPlayer:FindFirstChild("PlayerGui") end
+                    if holder then
+                        g.Parent = holder
+                        R.hudGui, R.hud = g, l
+                    else
+                        g:Destroy()
+                    end
+                end)
+            end
+            if R.hud then R.hud.Text = "Safe noclip " .. SNC.Status end
+        elseif R.hudGui then
+            pcall(function() R.hudGui:Destroy() end)
+            R.hudGui, R.hud = nil, nil
+        end
+    end
+
+    local function step()
+        local char, hrp, hum = GetChar()
+        if not (char and hrp and hrp.Parent and hum) then return end
+        local t = os.clock()
+        if R.char ~= char then
+            if R.char ~= nil and SNC.OffOnRespawn then
+                Notify("Safe noclip turned off (you respawned)")
+                Features:ToggleSafeNoclip(false)
+                return
+            end
+            R.char, R.lastCF, R.mem, R.memT, R.origin, R.noGroundSince, R.lastHP = char, nil, nil, nil, nil, nil, nil
+            R.dmg, R.stuckN, R.Immune = {}, 0, t + 1.5
+        end
+        if SNC.AutoOff > 0 and t - R.startT >= SNC.AutoOff then
+            Notify("Safe noclip: turned off after " .. SNC.AutoOff .. " s")
+            Features:ToggleSafeNoclip(false)
+            return
+        end
+        if hum.Health <= 0 then R.lastCF = nil R.lastHP = nil return end
+        local F = State.Features
+        if F.Invis and F.Invis.On then R.lastCF = nil R.noGroundSince = nil return end -- invisibility hides your body under the map on purpose
+        local pos = hrp.Position
+        if not validVec(pos) then
+            pullBack(hrp, "your position went invalid")
+            return
+        end
+        local vel = hrp.AssemblyLinearVelocity
+        if not validVec(vel) then
+            vel = Vector3.zero
+            hrp.AssemblyLinearVelocity = vel
+        end
+        R.origin = R.origin or pos
+        local immune = t < (R.Immune or 0)
+        local seated = hum.SeatPart ~= nil
+        local mounted = seated or (State.Mount ~= nil and State.Mount.Active())
+        local flying = F.Fly.Enabled or (F.MountFly ~= nil and F.MountFly.On)
+        local fling = F.Fling.Enabled or F.Fling.Busy
+        local own = flying or mounted or fling or F.Spin.On or F.Vehicle.On or FollowX.On or tick() < DodgeNC.Until
+
+        -- (f) damage while inside walls
+        local hp = hum.Health
+        if SNC.DetDamage and R.lastHP and hp < R.lastHP - 0.01 and State.HrpBlocked(char, hrp.CFrame) then
+            local d = R.dmg
+            d[#d + 1] = t
+            while d[1] and t - d[1] > 3 do table.remove(d, 1) end
+            if #d >= 3 then
+                R.dmg = {}
+                Notify("Safe noclip turned off: you keep taking damage inside walls", "error")
+                Features:ToggleSafeNoclip(false)
+                return
+            end
+        end
+        R.lastHP = hp
+
+        -- ground detection
+        local stand = standOffset(hum, hrp)
+        local hit = cast(char, pos + Vector3.new(0, LIFT, 0), Vector3.new(0, -(SNC.VoidDepth + LIFT), 0), pos.Y + 1.2)
+        local airFloor = hum.FloorMaterial == Enum.Material.Air
+        local dGround = hit and (pos.Y - hit.Position.Y) or nil
+        local nearGround = dGround ~= nil and dGround <= 6
+        local supported = (not airFloor) or nearGround
+        if nearGround then R.minGroundY = math.min(R.minGroundY or math.huge, hit.Position.Y) end
+        if nearGround and not mounted and t - (R.memCheck or 0) >= 0.25 then
+            R.memCheck = t
+            local inst = hit.Instance
+            if Vector3.new(vel.X, 0, vel.Z).Magnitude < 60 and vel.Y > -40 and pos.Y > State.FallY() + 100 and not hum.PlatformStand
+                and hit.Material ~= Enum.Material.CrackedLava and not (DodgeX.Hazard and DodgeX.Hazard(inst))
+                and (inst.Anchored or inst.AssemblyLinearVelocity.Magnitude < 1) then
+                local gcf = CFrame.new(pos.X, hit.Position.Y + stand, pos.Z) * (hrp.CFrame - hrp.CFrame.Position)
+                if not State.HrpBlocked(char, gcf) then R.mem, R.memT = gcf, t end
+            end
+        end
+        -- Paranoid: noclip only works with ground within 12 studs (otherwise it pauses and you are solid again)
+        if SNC.NeedGround and not (flying or mounted) and not immune then
+            local far = not (dGround ~= nil and dGround <= 12)
+            if far and not R.paused and not State.HrpBlocked(char, hrp.CFrame) then R.paused = true
+            elseif not far then R.paused = false end
+        else
+            R.paused = false
+        end
+        local noGround = (not supported) and hit == nil
+        if noGround and not immune then R.noGroundSince = R.noGroundSince or t else R.noGroundSince = nil end
+        local lostFor = R.noGroundSince and (t - R.noGroundSince) or 0
+        local lost = lostFor > SNC.Grace and (not (flying or mounted) or vel.Y < -40)
+        local fy = State.FallY()
+        local voidLine = fy + 50
+        if R.minGroundY then voidLine = math.min(voidLine, R.minGroundY - 60) end
+        local inVoid = pos.Y < voidLine and not immune
+        local stabDefer = Stabilizer.On and Stabilizer.AntiVoid and Stabilizer.Safe ~= nil and pos.Y < fy + 60
+        if (lost or inVoid) and not stabDefer then
+            pullBack(hrp, lost and "ground lost" or "fell below the map")
+            return
+        end
+
+        -- relocation by one of your own teleports: forget the old ground memory
+        if R.lastCF and immune and (pos - R.lastCF.Position).Magnitude > SNC.MaxJump then
+            R.mem, R.memT, R.origin, R.noGroundSince = nil, nil, pos, nil
+        end
+        -- (e) map range
+        if SNC.DetRange and not immune and R.origin and (pos - R.origin).Magnitude > SNC.MaxRange then
+            pullBack(hrp, "you left the map range")
+            return
+        end
+        -- (b) position jump
+        if SNC.DetJump and R.lastCF and not immune and not fling then
+            if (pos - R.lastCF.Position).Magnitude > SNC.MaxJump then
+                local j = R.jumps
+                j[#j + 1] = t
+                while j[1] and t - j[1] > 5 do table.remove(j, 1) end
+                if #j >= 3 then
+                    R.jumps = {}
+                    R.mem, R.memT, R.origin = nil, nil, pos
+                    toast("jumpacc", "Safe noclip: the game keeps moving you - accepting your new spot")
+                else
+                    moveTo(hrp, R.lastCF)
+                    SNC.Returns += 1
+                    toast("jump", "Safe noclip: sudden position jump undone")
+                    return
+                end
+            end
+        end
+        -- (a) speed spike
+        if SNC.DetSpeed and not own and not immune then
+            local hmag = Vector3.new(vel.X, 0, vel.Z).Magnitude
+            local lim = math.max(SNC.MaxSpeed, hum.WalkSpeed * 2 + 20)
+            local jv = math.max(hum.JumpPower, math.sqrt(2 * workspace.Gravity * math.max(hum.JumpHeight, 0)))
+            local vlim = math.max(lim, jv * 1.6 + 40)
+            if hmag > lim or vel.Y > vlim then
+                local kh = hmag > lim and lim / hmag or 1
+                hrp.AssemblyLinearVelocity = Vector3.new(vel.X * kh, vel.Y > vlim and vlim or vel.Y, vel.Z * kh)
+                toast("speed", "Safe noclip: speed spike clamped")
+                if SNC.ReturnAll and R.mem then pullBack(hrp, "speed spike") return end
+                if kh < 0.34 and R.lastCF then moveTo(hrp, R.lastCF) return end
+            end
+        end
+        -- (c) rapid fall with no ground
+        if SNC.DetFall and not fling and vel.Y < -(SNC.FallBrake + 90) and hit == nil then
+            hrp.AssemblyLinearVelocity = Vector3.new(vel.X, -SNC.FallBrake, vel.Z)
+            toast("fall", "Safe noclip: rapid fall braked")
+            if SNC.ReturnAll and R.mem then pullBack(hrp, "rapid fall") return end
+        end
+        -- (d) stuck inside terrain / a big solid
+        if SNC.DetStuck and not mounted and not immune and t - (R.stuckT or 0) >= 0.2 then
+            R.stuckT = t
+            if insideSolid(char, pos) then R.stuckN += 1 else R.stuckN = 0 end
+            if R.stuckN >= 2 then
+                R.stuckN = 0
+                resolveStuck(char, hrp)
+                return
+            end
+        end
+        -- soft ground: do not sink into the floor
+        if SNC.StayOnGround and not SNC.FlyThroughWalls and not mounted and dGround ~= nil and dGround <= SNC.HoverHeight then
+            local rising = State.KeysDown[Enum.KeyCode.Space] or hum.Jump or vel.Y > 3
+            local deficit = stand - dGround
+            if not rising and deficit > 0.15 then
+                local lift = math.min(deficit * 0.35 + 0.05, 0.8)
+                hrp.CFrame = hrp.CFrame + Vector3.new(0, lift, 0)
+                if vel.Y < 0 then hrp.AssemblyLinearVelocity = Vector3.new(vel.X, 0, vel.Z) end
+                pcall(function()
+                    if hum:GetState() == Enum.HumanoidStateType.Freefall then hum:ChangeState(Enum.HumanoidStateType.Running) end
+                end)
+            end
+        end
+        R.lastCF = hrp.CFrame
+        if t - (R.statT or 0) >= 0.2 then
+            R.statT = t
+            local g = R.paused and "paused (no ground within 12)" or (supported and "ground OK" or (noGround and ("no ground %.1fs"):format(lostFor) or "airborne"))
+            local m = R.memT and ("last good spot %.1fs ago"):format(t - R.memT) or "no good spot yet"
+            SNC.Status = ("%s | %s | %s | returns %d"):format(API.LevelTag(), g, m, SNC.Returns)
+            hudUpdate()
+        end
+    end
+
+    function Features:ToggleSafeNoclip(val)
+        val = val and true or false
+        if val == SNC.On then SyncToggle("SafeNoclip", val) return end
+        SNC.Gen += 1
+        local gen = SNC.Gen
+        if val then
+            local char, hrp, hum = GetChar()
+            if not (char and hrp and hum and hum.Health > 0) then
+                SyncToggle("SafeNoclip", false)
+                Notify("Safe noclip: no living character yet", "error")
+                return
+            end
+            if State.Features.Noclip.Enabled then Features:ToggleNoclip(false) end
+            SNC.On = true
+            SNC.Returns = 0
+            SNC.Status = "starting"
+            local t0 = os.clock()
+            R = {char = char, startT = t0, dirty = true, dmg = {}, jumps = {}, rets = {}, stuckList = {}, toast = {}, stuckN = 0,
+                Immune = t0 + 0.5, origin = hrp.Position, lastHP = hum.Health}
+            for i = #conns, 1, -1 do conns[i]:Disconnect() conns[i] = nil end
+            conns[1] = RS.Stepped:Connect(function()
+                if SNC.Gen ~= gen then return end
+                pcall(collideStep)
+            end)
+            local errs = 0
+            conns[2] = RS.Heartbeat:Connect(function()
+                if SNC.Gen ~= gen or not SNC.On then return end
+                if not State.Active then Features:ToggleSafeNoclip(false) return end
+                local ok, err = pcall(step)
+                if ok then
+                    errs = 0
+                else
+                    errs += 1
+                    if errs == 1 then warn("[Judo Hub] Safe noclip error: " .. tostring(err)) end
+                    if errs >= 30 then
+                        Notify("Safe noclip turned off (internal error, see F9)", "error")
+                        Features:ToggleSafeNoclip(false)
+                    end
+                end
+            end)
+            Notify("Safe noclip ON (" .. API.LevelTag() .. "; others see you walk through walls)")
+            SyncToggle("SafeNoclip", true)
+        else
+            SNC.On = false
+            for i = #conns, 1, -1 do conns[i]:Disconnect() conns[i] = nil end
+            pcall(function()
+                local char, hrp = GetChar()
+                if char and hrp and hrp.Parent then
+                    local moved = false
+                    if hrp.Position.Y < State.FallY() + 80 and R.mem then
+                        moveTo(hrp, R.mem)
+                    elseif State.HrpBlocked(char, hrp.CFrame) then
+                        for i = 1, 40 do
+                            local cf = hrp.CFrame + Vector3.new(0, i * 3, 0)
+                            if not State.HrpBlocked(char, cf) then moveTo(hrp, cf) moved = true break end
+                        end
+                        if not moved and R.mem then moveTo(hrp, R.mem) end
+                    end
+                end
+            end)
+            restoreCollisions()
+            for _, c in ipairs(R.cc or {}) do c:Disconnect() end
+            if R.hudGui then pcall(function() R.hudGui:Destroy() end) end
+            R.cc, R.partsChar, R.parts, R.hudGui, R.hud, R.paused = nil, nil, nil, nil, nil, false
+            SNC.Status = "off"
+            Notify("Safe noclip off")
+            SyncToggle("SafeNoclip", false)
+        end
+    end
+
+    -- your own teleports through the mount-aware pivot open the immunity window too
+    local M = State.Mount
+    if M and M.Pivot and not M.SNCWrapped then
+        local base = M.Pivot
+        M.SNCWrapped = true
+        M.Pivot = function(cf, ...)
+            API.Note(1.2)
+            return base(cf, ...)
+        end
+    end
+end
+
 -- PANIC: force every troll loop off at once. Each loop is Gen-guarded, so bumping the Gen (and clearing
 -- the flags) makes them all exit on their next frame, and each loop puts back what it changed (AutoRotate, HipHeight,
 -- sim radius, camera). Every step runs on its own so one failing step can't stop the rest.
@@ -2182,6 +2721,7 @@ local function StopAll()
     stop(function() F.BlackHole.On = false F.BlackHole.Gen += 1 end)
     stop(function() FollowX.On = false FollowX.Gen += 1 FollowX.Status = "off" end)
     stop(function() Stabilizer.On = false Stabilizer.Gen += 1 end)
+    stop(function() if Features.ToggleSafeNoclip then Features:ToggleSafeNoclip(false) end end) -- safe noclip: collisions back, HUD removed
     stop(function() local ft = State.FreecamTP if ft and ft.On then ft.Stop(true) end end) -- Freecam TP mode (markers + HUD)
     stop(function() if State.DodgeTrainerStop then State.DodgeTrainerStop() end end) -- fake test shots and their panel
     stop(function() SessionNote("PANIC: all loops stopped") end)
@@ -3085,6 +3625,7 @@ do
             hopOrigin = nil
             W.Cancel()
             local _, hrp = GetChar()
+            if State.SNCNote then State.SNCNote(1.5) end
             if hrp and hrp.Parent then hrp:PivotTo(back) hrp.AssemblyLinearVelocity = Vector3.zero end
         end
         return true
@@ -4706,6 +5247,26 @@ do
             F:ToggleMountFly(true)
         end, function() F:ToggleMountFly(false) end},
         {"Noclip", function() F:ToggleNoclip(true) end, function() F:ToggleNoclip(false) end},
+        {"SafeNoclip", function() F:ToggleSafeNoclip(true) end, function() F:ToggleSafeNoclip(false) end},
+        {"SafeNoclipLevels", function()
+            local api = State.SafeNoclipAPI
+            F:ToggleSafeNoclip(true)
+            State.SNCTestGen = (State.SNCTestGen or 0) + 1
+            local tg = State.SNCTestGen
+            task.spawn(function() -- cycle every level while it runs, end on the default (3)
+                for lvl = 1, 5 do
+                    if State.SNCTestGen ~= tg then return end
+                    local ok, err = pcall(api.SetLevel, lvl)
+                    if not ok then SessionNote("SafeNoclipLevels: level " .. lvl .. " failed: " .. tostring(err)) end
+                    task.wait(0.4)
+                end
+                pcall(api.SetLevel, 3)
+            end)
+        end, function()
+            State.SNCTestGen = (State.SNCTestGen or 0) + 1
+            pcall(State.SafeNoclipAPI.SetLevel, 3)
+            F:ToggleSafeNoclip(false)
+        end},
         {"WalkSpeed", function() F:ToggleWalkSpeed(true) end, function() F:ToggleWalkSpeed(false) end},
         {"JumpPower", function() F:ToggleJumpPower(true) end, function() F:ToggleJumpPower(false) end},
         {"Pogo", function() F:TogglePogo(true) end, function() F:TogglePogo(false) end},

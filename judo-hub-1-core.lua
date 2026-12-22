@@ -1177,6 +1177,7 @@ function Features:ToggleNoclip(val)
     val = val and true or false
     local N = State.Features.Noclip
     if val == N.Enabled then return end
+    if val then local SX = State.Features.SafeNoclip if SX and SX.On and Features.ToggleSafeNoclip then Features:ToggleSafeNoclip(false) end end -- one noclip at a time
     N.Enabled = val
     N.Gen = (N.Gen or 0) + 1
     local gen = N.Gen
@@ -1311,7 +1312,7 @@ function Features:ToggleFling(val)
             if h and h.Parent then h.AssemblyAngularVelocity = Vector3.zero end
         end)
         local warnMsg = State.Features.Fly.Enabled and " (turn Fly off or it won't fling)"
-            or State.Features.Noclip.Enabled and " (turn Noclip off or it won't fling)" or ""
+            or (State.Features.Noclip.Enabled or (State.Features.SafeNoclip and State.Features.SafeNoclip.On)) and " (turn Noclip off or it won't fling)" or ""
         Notify("Fling Enabled" .. warnMsg)
     else
         Notify("Fling Disabled")
@@ -1325,6 +1326,7 @@ local function TeleportTo(p)
     if not hrp then Notify("You have no character") return end
     if not tHrp then Notify(p.DisplayName .. " has no character") return end
     hrp.AssemblyLinearVelocity = Vector3.zero
+    if State.SNCNote then State.SNCNote(1.5) end -- safe noclip: your own teleport, not an anomaly
     hrp.CFrame = tHrp.CFrame * CFrame.new(0, 0, 3) -- 3 studs behind them
     Notify("Teleported to " .. p.DisplayName)
 end

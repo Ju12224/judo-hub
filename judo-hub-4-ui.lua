@@ -290,6 +290,7 @@ local function BuildUI()
         waypoint = "waypoints teleport save spot bookmark checkpoint", waypoints = "waypoint teleport tp save spot glide", bookmark = "waypoint save spot", checkpoint = "waypoint save spot", tp = "teleport waypoint", teleport = "waypoint tp glide teleport style", glide = "waypoint teleport glide speed", death = "death spot waypoint",
         dodge = "dodge projectile sidestep", evade = "dodge projectile", projectile = "dodge projectile bullets", reload = "reload hub", smooth = "smoothing", prediction = "lead predict",
     }
+    ALIASES.safe = "safe noclip level anti void" ALIASES.void = "safe noclip anti void" ALIASES.wall = "safe noclip noclip wall walk" ALIASES.level = "safe noclip level safety"
     ALIASES.horse = "mount fly ride seat vehicle" ALIASES.mount = "mount fly ride horse seat vehicle" ALIASES.ride = "mount fly horse vehicle seat"
     ALIASES.vehicle = "mount fly vehicle seat ride" ALIASES.seat = "mount fly seat ride" ALIASES.horsefly = "mount fly horse"
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
@@ -594,6 +595,19 @@ local function BuildUI()
     UI:CreateSlider(movePage, "Fly Speed", 10, 300, State.Features.Fly.Speed, function(v) State.Features.Fly.Speed = v end)
     UI:CreateToggle(movePage, "Noclip", "Noclip", State.Features.Noclip.Enabled, function(v) Features:ToggleNoclip(v) end)
     UI:CreateKeybind(movePage, "Noclip Bind", State.Features.Noclip.Key, function(k) State.Features.Noclip.Key = k end)
+    safe("Safe noclip toggle", function() -- SAFE NOCLIP: engine = Features:ToggleSafeNoclip / State.SafeNoclipAPI in part 3; settings + levels are in the Safe noclip section below
+        local SX = State.Features.SafeNoclip
+        if type(SX) ~= "table" or not Features.ToggleSafeNoclip then return end
+        UI:CreateToggle(movePage, "SafeNoclip", "Safe noclip  (noclip safe: stays on the floor, anti-void wall walk)", SX.On, function(v) Features:ToggleSafeNoclip(v) end)
+        local ping = UI:CreateInfo(movePage, "Safety ping: off")
+        UI:CreateInfo(movePage, "Safe noclip = noclip that checks the ground every frame and puts you back if you would fall out of the map. Other players SEE you walk through walls, and every safety return is a real teleport they see too; the game may still kill or kick you for illegal movement, so safe means safe against falling out of the map, not undetectable. Level and thresholds: Safe noclip section below.")
+        task.spawn(function()
+            while State.Active and ping.Parent do
+                pcall(function() ping.Text = "Safety ping: " .. (SX.On and tostring(SX.Status) or (State.SafeNoclipAPI.LevelTag() .. " | off")) end)
+                task.wait(0.3)
+            end
+        end)
+    end)
     UI:CreateToggle(movePage, "WalkSpeed", "WalkSpeed", State.Features.WalkSpeed.Enabled, function(v) Features:ToggleWalkSpeed(v) end)
     UI:CreateSlider(movePage, "Speed Value", 16, 200, State.Features.WalkSpeed.Value, function(v) State.Features.WalkSpeed.Value = v if State.Features.WalkSpeed.Enabled then Features:ToggleWalkSpeed(true) end end)
     UI:CreateToggle(movePage, "JumpPower", "Jump Power", State.Features.JumpPower.Enabled, function(v) Features:ToggleJumpPower(v) end)
@@ -1329,7 +1343,7 @@ local function BuildUI()
             SafeNet = {Enabled = 1, Auto = 1, StopMoves = 1},
         }
         -- settings whose names the generic filter would hide (Count / Enabled / AutoOn / ...Idx): allowed per feature
-        local OKF = {Dummy = {Count = 1}, DodgeTrainer = {Count = 1}, SafeNet = {Enabled = 1}, Crosshair = {AutoOn = 1, ColorIdx = 1}, LockOn = {RingColorIdx = 1}}
+        local OKF = {SafeNoclip = {Level = 1}, Dummy = {Count = 1}, DodgeTrainer = {Count = 1}, SafeNet = {Enabled = 1}, Crosshair = {AutoOn = 1, ColorIdx = 1}, LockOn = {RingColorIdx = 1}}
         -- slider ranges for settings with fixed limits: {lo, hi, step}
         local NC = #FOV_COLORS
         local RANGES = {
@@ -1349,6 +1363,10 @@ local function BuildUI()
         FEATS[#FEATS + 1] = {"MountFly", "Mount fly"}
         ONLY.MountFly = {Speed = 1, VSpeed = 1, Smooth = 1, KeepUpright = 1, Hover = 1, DismountStops = 1, Arm = 1, MoveWith = 1}
         RANGES["MountFly.Speed"] = {10, 300, 5} RANGES["MountFly.VSpeed"] = {5, 200, 5} RANGES["MountFly.Smooth"] = {0, 0.95, 0.05}
+        FEATS[#FEATS + 1] = {"SafeNoclip", "Safe noclip"} -- engine = State.Features.SafeNoclip in part 3; Level + every threshold are saved here
+        ONLY.SafeNoclip = {Level = 1, VoidDepth = 1, Grace = 1, HoverHeight = 1, StayOnGround = 1, FlyThroughWalls = 1, DetSpeed = 1, MaxSpeed = 1, DetJump = 1, MaxJump = 1, DetFall = 1, FallBrake = 1, DetStuck = 1, DetRange = 1, MaxRange = 1, DetDamage = 1, AutoOff = 1, OffOnRespawn = 1, NeedGround = 1, ReturnAll = 1, Hud = 1}
+        RANGES["SafeNoclip.Level"] = {1, 5, 1} RANGES["SafeNoclip.VoidDepth"] = {10, 300, 5} RANGES["SafeNoclip.Grace"] = {0.2, 3, 0.1} RANGES["SafeNoclip.HoverHeight"] = {3, 8, 0.5}
+        RANGES["SafeNoclip.MaxSpeed"] = {30, 400, 5} RANGES["SafeNoclip.MaxJump"] = {30, 1000, 10} RANGES["SafeNoclip.FallBrake"] = {20, 200, 5} RANGES["SafeNoclip.MaxRange"] = {500, 20000, 100} RANGES["SafeNoclip.AutoOff"] = {0, 600, 5}
         -- Settings some features only create when they first run: create them now (same defaults as part 3) so they can be shown and saved.
         local SEEDS = {
             Dodge = {WorldSounds = true, Hitscan = true, Adaptive = true, AvoidHazards = true, PingComp = true, Learning = true, DrawDebug = false, SoundRange = 180, ReplayMax = 40, MaxParts = 500, IgnoreFalling = true, PauseOnChaos = true},
@@ -1854,6 +1872,68 @@ local function BuildUI()
                 C.bool(sec, "MountFly", "DismountStops", "Dismount stops fly (auto off when you leave the seat)", tg("MF_DismountStops"))
                 C.bool(sec, "MountFly", "Arm", "Arm until mounted (stay on and start when you mount)", tg("MF_Arm"))
                 C.bool(sec, "MountFly", "MoveWith", "Move mount with me (teleports / glides take the mount too)", tg("MF_MoveWith"))
+            end
+        end
+
+        do -- SAFE NOCLIP: level control + settings (also listed in Settings > Advanced and remembered)
+            local SX, SA = F.SafeNoclip, State.SafeNoclipAPI
+            if type(SX) == "table" and type(SA) == "table" then
+                local sec = UI:CreateSection(movePage, "Safe noclip  -  safety level and thresholds", true)
+                C.number(sec, "SafeNoclip", "Level", "Safety level  (1 Light, 2 Basic, 3 Balanced, 4 Strict, 5 Paranoid)", 1, 5, 1)
+                local nameLbl = UI:CreateInfo(sec, "")
+                local descLbl = UI:CreateInfo(sec, "")
+                local seen = SX.Level
+                local function lvl() return math.clamp(math.floor(tonumber(SX.Level) or 3), 1, 5) end
+                local function applyLevel(n) -- picking a level writes its preset into every individual setting (saved through the Advanced core)
+                    n = math.clamp(math.floor(tonumber(n) or 3), 1, 5)
+                    seen = n
+                    for k, v in pairs(SA.Levels[n].f) do C.set("SafeNoclip", k, v) end
+                    C.set("SafeNoclip", "Level", n)
+                end
+                local function refreshText()
+                    local n = lvl()
+                    nameLbl.Text = "Level " .. n .. ": " .. SA.Levels[n].name .. (SA.IsCustom() and "   -   Custom (you changed individual settings)" or "")
+                    descLbl.Text = SA.Levels[n].desc
+                end
+                refreshText()
+                UI:CreateInfo(sec, "Quick set:")
+                local row = Create("Frame", {Size = UDim2.new(1, -10, 0, 30), BackgroundTransparency = 1, Parent = sec})
+                Create("UIListLayout", {Parent = row, FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder})
+                for i = 1, 5 do
+                    local b = Create("TextButton", {Size = UDim2.new(0.2, -4, 1, 0), BackgroundColor3 = Config.Colors.Header, Text = SA.Levels[i].name, TextColor3 = Config.Colors.Text, TextSize = 11, Font = Enum.Font.GothamMedium, LayoutOrder = i, Parent = row})
+                    Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = b})
+                    table.insert(State.Connections, b.MouseButton1Click:Connect(function() applyLevel(i) refreshText() end))
+                end
+                task.spawn(function() -- a level picked on the slider (or in Settings > Advanced) applies its preset here
+                    while State.Active and nameLbl.Parent do
+                        pcall(function()
+                            if SX.Level ~= seen then applyLevel(SX.Level) end
+                            refreshText()
+                        end)
+                        task.wait(0.25)
+                    end
+                end)
+                UI:CreateInfo(sec, "Each level sets the thresholds below; you can still change any of them (the label then says Custom). Your noclip and every safety return are real moves of your character, so other players see them.")
+                C.number(sec, "SafeNoclip", "VoidDepth", "Void depth: no ground within this = ground lost", 10, 300, 5, " studs")
+                C.number(sec, "SafeNoclip", "Grace", "Grace period before pulling you back", 0.2, 3, 0.1, " s")
+                C.bool(sec, "SafeNoclip", "StayOnGround", "Stay on ground (do not sink into the floor)", tg("SN_StayOnGround"))
+                C.number(sec, "SafeNoclip", "HoverHeight", "Hover height (soft ground range)", 3, 8, 0.5, " studs")
+                C.bool(sec, "SafeNoclip", "FlyThroughWalls", "Fly through walls (lets you go below the floor)", tg("SN_FlyThroughWalls"))
+                C.bool(sec, "SafeNoclip", "DetSpeed", "Detect speed spikes", tg("SN_DetSpeed"))
+                C.number(sec, "SafeNoclip", "MaxSpeed", "Max speed", 30, 400, 5, " st/s")
+                C.bool(sec, "SafeNoclip", "DetJump", "Detect sudden position jumps", tg("SN_DetJump"))
+                C.number(sec, "SafeNoclip", "MaxJump", "Max jump in one frame", 30, 1000, 10, " studs")
+                C.bool(sec, "SafeNoclip", "DetFall", "Brake rapid falls with no ground", tg("SN_DetFall"))
+                C.number(sec, "SafeNoclip", "FallBrake", "Fall brake speed", 20, 200, 5, " st/s")
+                C.bool(sec, "SafeNoclip", "DetStuck", "Detect being stuck inside terrain / big solids", tg("SN_DetStuck"))
+                C.bool(sec, "SafeNoclip", "DetRange", "Detect leaving the map range", tg("SN_DetRange"))
+                C.number(sec, "SafeNoclip", "MaxRange", "Max range from your start spot", 500, 20000, 100, " studs")
+                C.bool(sec, "SafeNoclip", "DetDamage", "Turn off after 3 damage ticks in 3 s inside walls", tg("SN_DetDamage"))
+                C.number(sec, "SafeNoclip", "AutoOff", "Auto turn off after (0 = never)", 0, 600, 5, " s")
+                C.bool(sec, "SafeNoclip", "OffOnRespawn", "Turn off on respawn", tg("SN_OffOnRespawn"))
+                C.bool(sec, "SafeNoclip", "NeedGround", "Paranoid: noclip pauses without ground within 12 studs", tg("SN_NeedGround"))
+                C.bool(sec, "SafeNoclip", "ReturnAll", "Paranoid: return to ground memory on any anomaly", tg("SN_ReturnAll"))
+                C.bool(sec, "SafeNoclip", "Hud", "Show the safety ping on screen (small HUD label)", tg("SN_Hud"))
             end
         end
 
@@ -4391,6 +4471,7 @@ local function BuildUI()
             {"dodge", "Dodge = sidestep incoming projectiles automatically."},
             {"stabiliz", "Stabilizer = keeps your character steady when the game pushes or spins it."},
             {"invisib", "Invisibility changes how your character looks to everyone - test with ONE friend first."},
+            {"safe noclip", "Safe noclip = noclip that keeps you on the floor and puts you back if you would fall out of the map. Others see you walk through walls and see its returns as teleports."},
             {"noclip", "Noclip = walk through walls and objects. Other players see you do it."},
             {"anti%-void", "Brings you back up if you fall out of the map."},
             {"%f[%a]bind%f[%A]", "Click, then press the key you want. Esc clears it."},
@@ -4845,6 +4926,7 @@ env.JudoUnload = function()
     if RemoteFirer and RemoteFirer.Spy then RemoteFirer.Spy.on = false end
     Features:ToggleFly(false)
     Features:ToggleNoclip(false)
+    pcall(function() Features:ToggleSafeNoclip(false) end) -- collisions back, HUD label removed
     Features:ToggleWalkSpeed(false)
     Features:ToggleJumpPower(false)
     Features:ToggleFling(false)

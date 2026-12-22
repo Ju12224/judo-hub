@@ -2799,6 +2799,140 @@ local function BuildUI()
         end)
     end)
 
+    -- WAYPOINT EDITOR DOWNLOAD (Movement > Waypoints): optional ask-first dialog. Nothing is downloaded or written until the user presses Download it.
+    -- Own scope inside safe(): no new BuildUI locals. The file comes from the same GitHub repo as the loader (JudoLoaderURL with loader.lua swapped).
+    safe("Waypoint editor download", function()
+        local page, gui = State.Pages.Waypoints, State.Gui
+        if not (page and gui) then return end
+        local genv = (getgenv and getgenv()) or _G
+        local FILE = "JudoWaypointEditor.html"
+        local dlg, msgL, urlL, bDl, bNow, bNever
+        local busy = false
+        local function editorURL()
+            local u = genv.JudoLoaderURL
+            if type(u) ~= "string" or u == "" then u = State.Store.loaderURL end
+            if type(u) ~= "string" or not u:find("loader.lua", 1, true) then return nil end
+            return (u:gsub("loader%.lua.*$", "waypoint-editor.html"))
+        end
+        local function lbl(y, h, size, col, font)
+            return Create("TextLabel", {Parent = dlg, Position = UDim2.new(0, 14, 0, y), Size = UDim2.new(1, -28, 0, h), BackgroundTransparency = 1, Text = "", TextColor3 = col, TextSize = size, Font = font, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 52})
+        end
+        local function mkBtn(text, i, col)
+            local b = Create("TextButton", {Parent = dlg, Position = UDim2.new(0, 14 + (i - 1) * 118, 1, -46), Size = UDim2.new(0, 112, 0, 34), BackgroundColor3 = col, Text = text, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, TextWrapped = true, AutoButtonColor = true, ZIndex = 52})
+            Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = b})
+            return b
+        end
+        local function show(v)
+            if not (dlg and dlg.Parent) then return end
+            dlg.Visible = v
+            local mb = dlg:FindFirstChild("ModalUnlock")
+            if mb then mb.Modal = v end
+        end
+        local function build()
+            if dlg and dlg.Parent then return end
+            dlg = Create("Frame", {Name = "EditorAsk", Parent = gui, Size = UDim2.new(0, 372, 0, 262), Position = UDim2.new(0.5, -186, 0.5, -131), BackgroundColor3 = Config.Colors.Main, Visible = false, ZIndex = 51})
+            Create("UICorner", {CornerRadius = UDim.new(0, 10), Parent = dlg})
+            Create("UIStroke", {Color = Config.Colors.Accent, Thickness = 1.5, Transparency = 0.3, Parent = dlg})
+            Create("TextButton", {Name = "ModalUnlock", Parent = dlg, Size = UDim2.new(0, 0, 0, 0), BackgroundTransparency = 1, Text = "", Modal = false})
+            lbl(10, 22, 16, Config.Colors.Text, Enum.Font.GothamBold).Text = "Waypoint editor"
+            msgL = lbl(36, 100, 13, Config.Colors.Text, Enum.Font.Gotham)
+            urlL = lbl(138, 70, 11, Config.Colors.TextDark, Enum.Font.Code)
+            bDl = mkBtn("Download it", 1, Config.Colors.Accent)
+            bNow = mkBtn("Not now", 2, Config.Colors.Header)
+            bNever = mkBtn("Never ask", 3, Config.Colors.Header)
+            table.insert(State.Connections, bNow.MouseButton1Click:Connect(function() show(false) end))
+            table.insert(State.Connections, bNever.MouseButton1Click:Connect(function()
+                State.Store.editorAsked = true
+                SaveStore()
+                show(false)
+                Notify("OK, I won't ask again. The 'Get the waypoint editor' button in Movement > Waypoints stays.")
+            end))
+            table.insert(State.Connections, bDl.MouseButton1Click:Connect(function()
+                if busy then return end
+                local url = editorURL()
+                if not url then msgL.Text = "I can't find the hub's GitHub address (the hub was not started from its loader), so nothing was downloaded." return end
+                busy = true
+                msgL.Text = "Downloading..."
+                task.spawn(function()
+                    local ok, body = pcall(function() return game:HttpGet(url) end)
+                    busy = false
+                    if not (ok and type(body) == "string" and #body > 500 and #body < 400000 and body:lower():find("<html", 1, true)) then
+                        msgL.Text = "Download failed (no internet, or GitHub blocked it). Nothing was saved. You can open this address in a browser instead and use Save As."
+                        return
+                    end
+                    State.EditorHTML = body -- kept in memory only, in case writefile fails
+                    local copied = type(setclipboard) == "function" and pcall(setclipboard, url)
+                    local saved = false
+                    if type(writefile) == "function" then saved = pcall(writefile, FILE, body) end
+                    if saved then
+                        msgL.Text = "Saved " .. FILE .. " in your executor's workspace folder - double-click it to open it in your browser. (Roblox itself cannot open programs.)"
+                        State.Store.editorAsked = true
+                        SaveStore()
+                    else
+                        msgL.Text = "Could not save a file (this executor has no working writefile). Open this address in your browser" .. (copied and " (already copied to your clipboard)" or "") .. ", then use Save As."
+                    end
+                    urlL.Text = url
+                    bDl.Visible, bNever.Visible = false, false
+                    bNow.Text = "Close"
+                end)
+            end))
+        end
+        local function ask()
+            build()
+            local url = editorURL()
+            msgL.Text = "Want the simple route editor? It is one small file (about 20 KB) from the hub's GitHub page. It opens in your browser, not in Roblox. Nothing is downloaded until you press Download it."
+            urlL.Text = url and ("File: " .. url) or "No GitHub address known: start the hub from its loader to download the editor."
+            bDl.Visible, bNever.Visible = true, true
+            bNow.Text = "Not now"
+            show(true)
+        end
+        local sec = UI:CreateSection(page, "Waypoint editor  -  simple route editor (optional, opens in your browser)", true)
+        UI:CreateInfo(sec, "A one-file page with a plain step list: Go to a spot / Wait. Press Get the waypoint editor to see exactly what is downloaded and from where; it only downloads when you press Download it inside the box.")
+        local getB = UI:CreateButton(sec, "Get the waypoint editor", Config.Colors.Accent)
+        table.insert(State.Connections, getB.MouseButton1Click:Connect(function() pcall(ask) end))
+        if not State.Store.editorAsked and editorURL() then
+            task.delay(1.5, function()
+                if State.Active and gui.Parent and not State.Store.editorAsked then pcall(ask) end
+            end)
+        end
+    end)
+
+    -- WEB BLOCK EDITOR LINK (Movement > Waypoints): copy/paste codes with blocks.html (no server; logic: W.Blocks.Bridge in part 3)
+    safe("Block script web editor link", function()
+        local BR, page = State.Waypoints and State.Waypoints.Blocks, State.Pages.Waypoints
+        if not (BR and BR.Bridge and page) then return end
+        local wsec = UI:CreateSection(page, "Route code  -  copy / paste with the waypoint editor", true)
+        UI:CreateInfo(wsec, "1) Press Copy waypoints code, paste it into the editor page (JudoWaypointEditor.html, double-click it). 2) Build your route there. 3) Press Copy route code in the editor, then Paste route code here: it replaces the ACTIVE slot (checked the same way as Paste script). Only you see this; nothing is sent over the internet.")
+        local cbox = UI:CreateTextBox(wsec, "Code box (fallback when the executor has no clipboard: copy / paste the code here)")
+        local cwB = UI:CreateButton(wsec, "Copy waypoints code (for the editor)", Config.Colors.Header)
+        table.insert(State.Connections, cwB.MouseButton1Click:Connect(function()
+            pcall(function()
+                local code, n = BR.Bridge.WaypointsCode()
+                if not code then Notify("Could not build the waypoints code", "error") return end
+                cbox.Text = code
+                local sc = setclipboard or toclipboard
+                if sc and pcall(sc, code) then Notify("Waypoints code copied (" .. tostring(n) .. " waypoints): paste it in the editor", "success")
+                else Notify("No clipboard in this executor: copy the code from the box by hand") end
+            end)
+        end))
+        local psB = UI:CreateButton(wsec, "Paste route code", Config.Colors.Accent)
+        table.insert(State.Connections, psB.MouseButton1Click:Connect(function()
+            pcall(function()
+                local t = cbox.Text
+                if not t:find("^%s*JUDO1:") then
+                    local gc = getclipboard or fromclipboard
+                    if type(gc) == "function" then
+                        local okc, v = pcall(gc)
+                        if okc and type(v) == "string" and v:find("JUDO1:", 1, true) then t = v end
+                    end
+                end
+                local ok, info = BR.Bridge.ImportCode(t)
+                if ok then Notify("Script pasted from the web editor: " .. tostring(info) .. " blocks", "success") cbox.Text = ""
+                else Notify("Paste failed: " .. tostring(info), "error") end
+            end)
+        end))
+    end)
+
     -- FREECAM TP (Movement > Waypoints): mark spots from freecam and teleport to them (logic: State.FreecamTP in part 3)
     safe("Freecam TP section", function()
         local FT, page = State.FreecamTP, State.Pages.Waypoints

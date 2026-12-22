@@ -5031,6 +5031,72 @@ do
         end)
     end)()
 
+    -- ===== WEB EDITOR LINK (no server): copy / paste codes between the hub and the out-of-Roblox block editor (blocks.html) =====
+    -- W.Blocks.Bridge.WaypointsCode() -> "JUDO1W:" .. base64(JSON {v, place, wps = {{id, name, x, y, z}}}) , count
+    -- W.Blocks.Bridge.ImportCode(text) -> ok, info : accepts "JUDO1:" .. base64(script JSON) (or raw JSON) and goes through BR.Import
+    -- (the existing strict validation: unknown types rejected, numbers clamped, max 120 blocks, depth 4). Own scope: no new top-level locals.
+    ;(function()
+        local BR = W.Blocks
+        if not BR then return end
+        local ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        local REV = {}
+        for i = 1, 64 do REV[ALPHA:byte(i)] = i - 1 end
+        local function b64enc(s)
+            local out = {}
+            for i = 1, #s, 3 do
+                local a, b, c = s:byte(i, i + 2)
+                local n = a * 65536 + (b or 0) * 256 + (c or 0)
+                local c1, c2, c3, c4 = math.floor(n / 262144) % 64, math.floor(n / 4096) % 64, math.floor(n / 64) % 64, n % 64
+                out[#out + 1] = ALPHA:sub(c1 + 1, c1 + 1) .. ALPHA:sub(c2 + 1, c2 + 1) .. (b and ALPHA:sub(c3 + 1, c3 + 1) or "=") .. (c and ALPHA:sub(c4 + 1, c4 + 1) or "=")
+            end
+            return table.concat(out)
+        end
+        local function b64dec(s)
+            s = s:gsub("[^%w%+/]", "")
+            local out, acc, bits = {}, 0, 0
+            for i = 1, #s do
+                acc = acc * 64 + (REV[s:byte(i)] or 0)
+                bits += 6
+                if bits >= 8 then
+                    bits -= 8
+                    local p = 2 ^ bits
+                    out[#out + 1] = string.char(math.floor(acc / p))
+                    acc = acc % p
+                end
+            end
+            return table.concat(out)
+        end
+        local function r2(v) return math.floor((tonumber(v) or 0) * 100 + 0.5) / 100 end
+        local Bridge = {}
+        BR.Bridge = Bridge
+        function Bridge.WaypointsCode()
+            local list = {}
+            for _, e in ipairs(W.List()) do
+                list[#list + 1] = {id = e.id, name = tostring(e.name), x = r2(e.x), y = r2(e.y), z = r2(e.z)}
+            end
+            local ok, js = pcall(function() return game:GetService("HttpService"):JSONEncode({v = 1, place = game.PlaceId, wps = list}) end)
+            if not ok or type(js) ~= "string" then return nil end
+            return "JUDO1W:" .. b64enc(js), #list
+        end
+        function Bridge.ImportCode(text)
+            text = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+            if #text < 8 then return false, "nothing to paste: copy the script code from the web editor first" end
+            if #text > 90000 then return false, "code too long" end
+            if text:sub(1, 7) == "JUDO1W:" then return false, "that is a waypoints code: copy the SCRIPT code from the editor" end
+            local json
+            if text:sub(1, 6) == "JUDO1:" then
+                local ok, d = pcall(b64dec, text:sub(7))
+                if not ok or type(d) ~= "string" or d == "" then return false, "the code is damaged (not base64)" end
+                json = d
+            elseif text:sub(1, 1) == "{" or text:sub(1, 1) == "[" then
+                json = text
+            else
+                return false, "not a Judo script code (it should start with JUDO1:)"
+            end
+            return BR.Import(json)
+        end
+    end)()
+
     -- auto-save on death (default off): the root is still there when Died fires
     local function hookChar(char)
         task.spawn(function()

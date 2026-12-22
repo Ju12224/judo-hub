@@ -4005,7 +4005,7 @@ do
     -- containers collapsed. Max 120 blocks, nesting depth 4. The runner reads every value from the LIVE tree when a block starts, so edits
     -- apply on the next iteration. One Gen-guarded interpreter (BR.Gen); Panic / StopAll (W.Cancel) / unload / Stop end it. Your REAL character
     -- moves, so everyone sees it; SAY is only you. API: W.Blocks (BR) .Play/.Stop/.Toggle/.Add/.Remove/.Move/.Dup/.Set/.Step/.Cycle/.Flip/.Export/.Import
-    do
+    ;(function()
         local BR = {Gen = 0, Playing = false, Status = "idle", Cur = nil, Rev = 0, Hint = setmetatable({}, {__mode = "k"})}
         W.Blocks = BR
         W.BlockToggle = function() return BR.Toggle() end
@@ -4855,7 +4855,7 @@ do
                 if State.Active and liveNow() and not BR.Playing then BR.Play() end
             end)
         end)
-    end
+    end)()
 
     -- auto-save on death (default off): the root is still there when Died fires
     local function hookChar(char)

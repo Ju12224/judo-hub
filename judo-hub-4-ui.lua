@@ -394,6 +394,7 @@ local function BuildUI()
     local ACT_LIST = {
         {"Panic: stop everything", "panic stop freeze emergency kill off", false, function() if State.PanicNow then State.PanicNow() else pcall(StopAll) end end},
         {"Play / stop waypoint route", "play route waypoint waypoints run path patrol loop stop", true, function() local w = State.Waypoints if w then w.RouteToggle() end end},
+        {"Play / stop block script", "script blocks scratch macro loop automation play stop run hops hop string teleport", true, function() local w = State.Waypoints if w and w.BlockToggle then w.BlockToggle() end end},
         {"Hide the window", "hide close window", false, function() if State.SetVisible then State.SetVisible(false) end end},
         {"Maximise / restore the window", "maximise maximize restore fullscreen big window", false, function() if State.ToggleMax then State.ToggleMax() end end},
         {"Reset window size and position", "reset window size position center centre", false, function() if State.ResetWin then State.ResetWin() end end},
@@ -2212,10 +2213,18 @@ local function BuildUI()
 
         local ssec = UI:CreateSection(page, "Waypoint settings", true)
         local styleOpt = UI:CreateOption(ssec, "Teleport style: " .. W.Style, function()
-            W.Style = (W.Style == "Glide") and "Instant" or "Glide"
+            W.Style = (W.Style == "Instant") and "Glide" or ((W.Style == "Glide") and "Hops" or "Instant")
             W.SaveCfg()
         end)
+        UI:CreateInfo(ssec, "Hops = string teleport: a quick chain of fixed-length mini teleports straight toward the spot (others see you appear at each hop point).")
         UI:CreateSlider(ssec, "Glide speed", 50, 500, W.Speed, function(v) W.Speed = v W.SaveCfg() end, function(v) return v .. " studs/s" end, true)
+        UI:CreateSlider(ssec, "Hop distance", 10, 200, math.floor(W.HopDist + 0.5), function(v) W.HopDist = v W.SaveCfg() end, function(v) return v .. " studs" end, true)
+        UI:CreateSlider(ssec, "Hop delay", 0, 500, math.floor(W.HopDelay * 1000 + 0.5), function(v) W.HopDelay = v / 1000 W.SaveCfg() end, function(v) return string.format("%.2f s", v / 1000) end, true)
+        UI:CreateToggle(ssec, "WaypointHopLift", "Hop height lift (raises each hop a little to clear thin walls; not noclip)", W.HopLift, function(v)
+            W.HopLift = v and true or false
+            State.Toggles.WaypointHopLift:Set(W.HopLift)
+            W.SaveCfg()
+        end)
         UI:CreateToggle(ssec, "WaypointAutoDeath", "Auto-save a waypoint on death (\"Death spot\")", W.AutoDeath, function(v)
             W.AutoDeath = v and true or false
             State.Toggles.WaypointAutoDeath:Set(W.AutoDeath)
@@ -2239,7 +2248,10 @@ local function BuildUI()
             for i, e in ipairs(W.List()) do
                 local row = Card(listFrame, 36)
                 row.LayoutOrder = i
-                labels[i] = {Create("TextLabel", {Parent = row, Size = UDim2.new(1, -186, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = e.name, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}), e.name}
+                labels[i] = {Create("TextLabel", {Parent = row, Size = UDim2.new(1, -236, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = e.name, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}), e.name}
+                local hpb = SmallButton(row, "Hop", Config.Colors.Header, -222, 42) -- quick action: string teleport (hops) to this waypoint
+                UI:Tip(hpb, "Hop to waypoint (string TP): fixed-length hops toward it; others see you appear at each hop point")
+                hpb.MouseButton1Click:Connect(function() pcall(W.Hop, i) end)
                 local tpb = SmallButton(row, "TP", Config.Colors.Accent, -176, 40)
                 local rnb = SmallButton(row, "Rename", Config.Colors.Header, -132, 56)
                 local dlb = SmallButton(row, "Delete", Config.Colors.Danger, -72, 62)
@@ -2355,6 +2367,288 @@ local function BuildUI()
                     end)
                 end
                 task.wait(0.4)
+            end
+        end)
+    end)
+
+    -- ============ BLOCK SCRIPT EDITOR (Movement > Waypoints): Scratch-like stack of coloured blocks ============
+    safe("Block script editor", function()
+        local W = State.Waypoints
+        local BR = W and W.Blocks
+        local page = State.Pages.Waypoints
+        if not (BR and page) then return end
+        local CATCOL = {motion = Color3.fromRGB(70, 125, 215), control = Color3.fromRGB(228, 150, 50), looks = Color3.fromRGB(155, 95, 205), events = Color3.fromRGB(218, 182, 52)}
+        local WHITE = Color3.fromRGB(255, 255, 255)
+        local sec = UI:CreateSection(page, "Block script  -  Scratch-like macro: blocks, loops, automation", true)
+        UI:CreateInfo(sec, "Stack blocks that run top to bottom (3 slots per game, saved). GO TO / TELEPORT move your real character, so EVERYONE sees you move (Hops: they see you appear at each hop point). SAY / NOTIFY is only you. TURN uses the same click path as the hub's switches. Every value is editable; changes apply on the next loop while it plays.")
+        local slotBtn = UI:CreateButton(sec, "Script slot", Config.Colors.Header)
+        local nameBox = UI:CreateTextBox(sec, "Type a new slot name, then press Rename")
+        local renB = UI:CreateButton(sec, "Rename this slot", Config.Colors.Header)
+        local playB = UI:CreateButton(sec, "Play script", Config.Colors.Accent)
+        local statusL = UI:CreateInfo(sec, "status: idle")
+        local checkL = UI:CreateInfo(sec, "")
+        local addB = UI:CreateButton(sec, "+ Add block (end of script)", Config.Colors.Accent)
+        local addNote = UI:CreateInfo(sec, "")
+        local chooser = Create("Frame", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Visible = false, Parent = sec})
+        Create("UIGridLayout", {Parent = chooser, CellSize = UDim2.new(0.5, -4, 0, 30), CellPadding = UDim2.new(0, 6, 0, 4), SortOrder = Enum.SortOrder.LayoutOrder})
+        local listFrame = Create("Frame", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = sec})
+        Create("UIListLayout", {Parent = listFrame, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder})
+        local target = {lp = {}, pos = nil}
+        local rows = setmetatable({}, {__mode = "k"})
+        local shownRev, shownW, lastCur = -1, -1, nil
+        local render
+        local curRow, cx, cy = nil, 12, 4
+
+        local function sub(lp, v)
+            local o = {}
+            for q, x in ipairs(lp) do o[q] = x end
+            o[#o + 1] = v
+            return o
+        end
+        local function fmt(v) return tostring(math.floor(v * 100 + 0.5) / 100) end
+        local function lbl(text, w)
+            local l = Create("TextLabel", {Parent = curRow, Size = UDim2.new(0, w, 0, 24), Position = UDim2.new(0, cx, 0, cy), BackgroundTransparency = 1, Text = text, TextColor3 = WHITE, TextSize = 12, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left})
+            cx += w + 2
+            return l
+        end
+        local function btn(text, w, fn)
+            local b = Create("TextButton", {Parent = curRow, Size = UDim2.new(0, w, 0, 24), Position = UDim2.new(0, cx, 0, cy), BackgroundColor3 = Config.Colors.Header, Text = text, TextColor3 = Config.Colors.Text, TextSize = 11, Font = Enum.Font.GothamMedium, AutoButtonColor = true, TextTruncate = Enum.TextTruncate.AtEnd})
+            Create("UICorner", {CornerRadius = UDim.new(0, 5), Parent = b})
+            if fn then b.MouseButton1Click:Connect(function() pcall(fn) render() end) end
+            cx += w + 4
+            return b
+        end
+        local function tbox(text, w, ph, cb)
+            local t = Create("TextBox", {Parent = curRow, Size = UDim2.new(0, w, 0, 24), Position = UDim2.new(0, cx, 0, cy), BackgroundColor3 = Config.Colors.Card, Text = text, PlaceholderText = ph or "", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Code, ClearTextOnFocus = false, TextTruncate = Enum.TextTruncate.AtEnd})
+            Create("UICorner", {CornerRadius = UDim.new(0, 5), Parent = t})
+            t.FocusLost:Connect(function() pcall(cb, t.Text) render() end)
+            cx += w + 4
+            return t
+        end
+        -- editable number: [-] [type any number] [+]; optional fields show "auto" when empty (= use the Waypoint settings)
+        local function numf(lp, i, b, key, w, opt)
+            local v = b[key]
+            btn("-", 20, function() BR.Step(lp, i, key, -1) end)
+            tbox(v ~= nil and fmt(v) or "", w or 44, opt and "auto" or "", function(txt) BR.Set(lp, i, key, txt) end)
+            btn("+", 20, function() BR.Step(lp, i, key, 1) end)
+        end
+
+        local function newRow(depth, h, col)
+            local indent = (depth - 1) * 16
+            local wrap = Create("Frame", {Size = UDim2.new(1, -10, 0, h), BackgroundTransparency = 1, Parent = listFrame})
+            local row = Create("Frame", {Size = UDim2.new(1, -indent, 1, 0), Position = UDim2.new(0, indent, 0, 0), BackgroundColor3 = col:Lerp(Config.Colors.Card, 0.6), BorderSizePixel = 0, Parent = wrap})
+            Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = row})
+            local stroke = Create("UIStroke", {Color = col, Thickness = 1, Parent = row})
+            Create("Frame", {Size = UDim2.new(0, 5, 1, 0), BackgroundColor3 = col, BorderSizePixel = 0, Parent = row})
+            return wrap, row, stroke
+        end
+        local function capRow(text, depth, col, order)
+            local wrap, row = newRow(depth, 20, col)
+            wrap.LayoutOrder = order
+            Create("TextLabel", {Parent = row, Size = UDim2.new(1, -16, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = text, TextColor3 = WHITE, TextSize = 11, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left})
+        end
+
+        render = function()
+            shownRev, shownW, lastCur = BR.Rev, W.Rev, nil
+            for _, c in ipairs(listFrame:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+            rows = setmetatable({}, {__mode = "k"})
+            local _, slot = BR.Data()
+            local names = {}
+            for _, e in ipairs(W.List()) do names[e.id] = e.name end
+            local lo, k = 0, 0
+            local renderList
+            renderList = function(list, lp, depth)
+                for i, b in ipairs(list) do
+                    k += 1
+                    lo += 1
+                    local num = k
+                    local def = BR.Types[b.t]
+                    local col = CATCOL[def.cat]
+                    local isGo = (b.t == "go")
+                    local warn, sev = BR.Warn(b)
+                    local bottom, bcol = warn, (sev == "err") and Color3.fromRGB(255, 120, 120) or Color3.fromRGB(215, 215, 150)
+                    if not bottom and def.c and b.collapsed then
+                        local hid = BR.CountAll(b.body or {}) + (b.hasElse and BR.CountAll(b.ebody or {}) or 0)
+                        bottom, bcol = "collapsed: " .. hid .. " block(s) hidden", Color3.fromRGB(215, 215, 150)
+                    end
+                    local h = (isGo and 90 or 60) + (bottom and 16 or 0)
+                    local wrap, row, stroke = newRow(depth, h, col)
+                    wrap.LayoutOrder = lo
+                    rows[b] = {stroke = stroke, row = row, base = row.BackgroundColor3, col = col}
+                    curRow, cx, cy = row, 12, 4
+                    lbl(num .. ".", 24)
+                    if b.t == "go" then
+                        lbl("GO TO", 42)
+                        local wtxt
+                        if (b.wp or 0) > 0 then wtxt = names[b.wp] or "(deleted waypoint)"
+                        elseif b.pos then wtxt = ("Here: %d, %d, %d"):format(b.pos.x, b.pos.y, b.pos.z)
+                        else wtxt = "(choose a spot)" end
+                        btn(wtxt, 128, function() BR.Cycle(lp, i, "wp") end)
+                        btn("Style: " .. tostring(b.style), 86, function() BR.Cycle(lp, i, "style") end)
+                        btn(b.arrive == false and "Don't wait" or "Wait to arrive", 92, function() BR.Flip(lp, i, "arrive") end)
+                        cx, cy = 12, 32
+                        lbl("speed", 34) numf(lp, i, b, "speed", 38, true)
+                        lbl("hop", 24) numf(lp, i, b, "hopd", 34, true)
+                        lbl("delay", 32) numf(lp, i, b, "hopt", 38, true)
+                        if b.pos then btn("Recapture", 62, function() BR.Recapture(lp, i) end) end
+                    elseif b.t == "wait" then
+                        lbl("WAIT", 36)
+                        numf(lp, i, b, "a", 46)
+                        if b.rnd then lbl("to", 14) numf(lp, i, b, "b", 46) end
+                        lbl("s", 10)
+                        btn(b.rnd and "Random: ON" or "Random: OFF", 86, function() BR.Flip(lp, i, "rnd") end)
+                    elseif b.t == "repeat" then
+                        lbl("REPEAT", 52)
+                        numf(lp, i, b, "n", 46)
+                        lbl("times", 34)
+                        btn(b.inf and "Forever: ON" or "Forever: OFF", 90, function() BR.Flip(lp, i, "inf") end)
+                    elseif b.t == "forever" then
+                        lbl("FOREVER (auto 0.05 s yield if no wait inside)", 300)
+                    elseif b.t == "if" then
+                        local near = (b.cond == "near")
+                        lbl("IF", 16)
+                        btn(near and "nearest player" or "my health", 96, function() BR.Cycle(lp, i, "cond") end)
+                        btn(near and ((b.cmp == "above") and "farther than" or "within") or ((b.cmp == "above") and "above" or "below"), 78, function() BR.Cycle(lp, i, "cmp") end)
+                        numf(lp, i, b, "n", 42)
+                        lbl(near and "studs THEN" or "% THEN", 66)
+                    elseif b.t == "toggle" then
+                        lbl("TURN", 34)
+                        tbox(tostring(b.name or ""), 140, "feature name (type part of it)", function(txt) BR.Set(lp, i, "name", txt) end)
+                        btn(">", 22, function() BR.Cycle(lp, i, "name") end)
+                        btn(tostring(b.mode):upper(), 64, function() BR.Cycle(lp, i, "mode") end)
+                    elseif b.t == "say" then
+                        lbl("SAY", 28)
+                        tbox(tostring(b.text or ""), 260, "text (only you see it)", function(txt) BR.Set(lp, i, "text", txt) end)
+                    elseif b.t == "stop" then
+                        lbl("STOP SCRIPT", 100)
+                    elseif b.t == "tpp" then
+                        lbl("TP TO PLAYER", 88)
+                        btn(tostring(b.mode), 70, function() BR.Cycle(lp, i, "mode") end)
+                        if b.mode == "name" then tbox(tostring(b.name or ""), 96, "player name", function(txt) BR.Set(lp, i, "name", txt) end) end
+                        btn("Style: " .. tostring(b.style), 86, function() BR.Cycle(lp, i, "style") end)
+                    elseif b.t == "alive" then
+                        lbl("WAIT UNTIL I'M ALIVE", 160)
+                    end
+                    -- action line
+                    cx, cy = 12, isGo and 62 or 32
+                    btn("Up", 28, function() BR.Move(lp, i, -1) end)
+                    btn("Dn", 28, function() BR.Move(lp, i, 1) end)
+                    btn("Del", 32, function() BR.Remove(lp, i) end)
+                    btn("+ below", 52, function()
+                        target = {lp = lp, pos = i + 1}
+                        addNote.Text = "Adding below block " .. num .. " - pick a type"
+                        chooser.Visible = true
+                    end)
+                    btn("Dup", 32, function() BR.Dup(lp, i) end)
+                    if def.c then
+                        btn("+ in", 34, function()
+                            target = {lp = sub(lp, i), pos = nil}
+                            addNote.Text = "Adding inside block " .. num .. " - pick a type"
+                            chooser.Visible = true
+                        end)
+                        btn(b.collapsed and "Open" or "Fold", 38, function() BR.Flip(lp, i, "collapsed") end)
+                    end
+                    if b.t == "if" then
+                        btn(b.hasElse and "Else: ON" or "Else: OFF", 60, function() BR.Flip(lp, i, "hasElse") end)
+                    end
+                    tbox(tostring(b.note or ""), 96, "label / note", function(txt) BR.Set(lp, i, "note", txt) end)
+                    if bottom then
+                        Create("TextLabel", {Parent = row, Size = UDim2.new(1, -20, 0, 14), Position = UDim2.new(0, 12, 1, -17), BackgroundTransparency = 1, Text = bottom, TextColor3 = bcol, TextSize = 11, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd})
+                    end
+                    if def.c then
+                        if b.collapsed then
+                            k += BR.CountAll(b.body or {}) + (b.hasElse and BR.CountAll(b.ebody or {}) or 0)
+                        else
+                            renderList(b.body or {}, sub(lp, i), depth + 1)
+                            if b.t == "if" and b.hasElse then
+                                lo += 1
+                                capRow("ELSE", depth, col, lo)
+                                renderList(b.ebody or {}, sub(lp, -i), depth + 1)
+                            end
+                            lo += 1
+                            capRow("END " .. def.label:lower(), depth, col, lo)
+                        end
+                    end
+                end
+            end
+            renderList(slot.blocks, {}, 1)
+            if #slot.blocks == 0 then
+                Create("TextLabel", {Parent = listFrame, Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "(no blocks yet - press + Add block)", TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left})
+            end
+        end
+
+        -- chooser: one coloured button per block type
+        for idx, o in ipairs(BR.Order) do
+            local tkey = (o[1] == "ifhp" or o[1] == "ifnear") and "if" or o[1]
+            local cb = UI:CreateButton(chooser, o[2], CATCOL[BR.Types[tkey].cat])
+            cb.LayoutOrder = idx
+            table.insert(State.Connections, cb.MouseButton1Click:Connect(function()
+                BR.Add(o[1], target.lp, target.pos)
+                chooser.Visible = false
+                addNote.Text = ""
+                render()
+            end))
+        end
+        table.insert(State.Connections, addB.MouseButton1Click:Connect(function()
+            target = {lp = {}, pos = nil}
+            addNote.Text = chooser.Visible and "" or "Adding at the end of the script - pick a type"
+            chooser.Visible = not chooser.Visible
+        end))
+        table.insert(State.Connections, slotBtn.MouseButton1Click:Connect(function() BR.Slot() render() end))
+        table.insert(State.Connections, renB.MouseButton1Click:Connect(function()
+            if BR.Rename(nameBox.Text) then nameBox.Text = "" else Notify("Type the new slot name in the box first") end
+        end))
+        table.insert(State.Connections, playB.MouseButton1Click:Connect(function() pcall(BR.Toggle) end))
+
+        local resumeOpt = UI:CreateOption(sec, "Resume after respawn: ON", function() local d = BR.Data() BR.Opt("resume", not d.resume) end)
+        local loadOpt = UI:CreateOption(sec, "Run on load: OFF", function() local d = BR.Data() BR.Opt("runOnLoad", not d.runOnLoad) end)
+        UI:CreateKeybind(sec, "Play / stop block script key", W.Keys.Block, function(kc) W.Keys.Block = kc W.KeyT = os.clock() end)
+
+        local pasteBox = UI:CreateTextBox(sec, "Script text: Copy fills this box; paste a script here, then press Paste script")
+        local copyB = UI:CreateButton(sec, "Copy script as text", Config.Colors.Header)
+        table.insert(State.Connections, copyB.MouseButton1Click:Connect(function()
+            local s = BR.Export()
+            if not s then Notify("Could not export the script", "error") return end
+            pasteBox.Text = s
+            local sc = setclipboard or toclipboard
+            if sc then pcall(sc, s) Notify("Script copied as text (also in the box)") else Notify("Script text is in the box - copy it from there") end
+        end))
+        local pasteB = UI:CreateButton(sec, "Paste script (replaces this slot)", Config.Colors.Header)
+        table.insert(State.Connections, pasteB.MouseButton1Click:Connect(function()
+            local ok, info = BR.Import(pasteBox.Text)
+            if ok then Notify("Script pasted: " .. tostring(info) .. " blocks", "success") pasteBox.Text = "" render()
+            else Notify("Paste failed: " .. tostring(info), "error") end
+        end))
+        local clearArm = 0
+        local clrB = UI:CreateButton(sec, "Clear this slot", Config.Colors.Danger)
+        table.insert(State.Connections, clrB.MouseButton1Click:Connect(function()
+            if os.clock() - clearArm <= 3 then clearArm = 0 BR.Clear() render() else clearArm = os.clock() Notify("Click Clear again within 3 s to empty this slot") end
+        end))
+        render()
+
+        task.spawn(function()
+            while State.Active do
+                if page.Visible then
+                    pcall(function()
+                        if shownRev ~= BR.Rev or shownW ~= W.Rev then render() end
+                        local d, slot = BR.Data()
+                        slotBtn.Text = "Script slot " .. d.active .. ": " .. slot.name .. "  (click to switch)"
+                        playB.Text = BR.Playing and "Stop script" or "Play script"
+                        statusL.Text = "status: " .. tostring(BR.Status)
+                        local n, msgs = BR.Check()
+                        checkL.Text = (n == 0) and ("Checks: OK  (" .. BR.CountAll(slot.blocks) .. " / 120 blocks)") or ("Problems (" .. n .. "): " .. table.concat(msgs, "; "))
+                        resumeOpt.Text = "Resume after respawn: " .. (d.resume and "ON" or "OFF")
+                        loadOpt.Text = "Run on load: " .. (d.runOnLoad and "ON" or "OFF")
+                        local cur = BR.Playing and BR.Cur or nil
+                        if cur ~= lastCur then
+                            local a, b2 = rows[lastCur], rows[cur]
+                            if a then a.stroke.Thickness, a.stroke.Color, a.row.BackgroundColor3 = 1, a.col, a.base end
+                            if b2 then b2.stroke.Thickness, b2.stroke.Color, b2.row.BackgroundColor3 = 3, WHITE, b2.col:Lerp(WHITE, 0.2) end
+                            lastCur = cur
+                        end
+                    end)
+                end
+                task.wait(0.25)
             end
         end)
     end)

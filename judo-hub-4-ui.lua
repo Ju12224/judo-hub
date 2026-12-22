@@ -287,7 +287,7 @@ local function BuildUI()
         invisible = "invisibility hide ghost", ghost = "invisibility invisible", hide = "invisibility", gun = "dodge smart weapon trigger", scope = "zoom binoculars",
         compact = "compact layout", text = "text size accessibility", font = "text size", export = "backup export import", import = "backup export import", backup = "export import settings",
         setup = "setup assistant wizard", wizard = "setup assistant", shortcut = "keybind key", resize = "window size reset", opacity = "window opacity", scale = "ui scale",
-        waypoint = "waypoints teleport save spot bookmark checkpoint", waypoints = "waypoint teleport tp save spot glide", bookmark = "waypoint save spot", checkpoint = "waypoint save spot", tp = "teleport waypoint", teleport = "waypoint tp glide teleport style", glide = "waypoint teleport glide speed", death = "death spot waypoint",
+        waypoint = "waypoints teleport save spot bookmark checkpoint", waypoints = "waypoint teleport tp save spot glide", bookmark = "waypoint save spot", checkpoint = "waypoint save spot", tp = "teleport waypoint", teleport = "waypoint tp glide teleport style", glide = "waypoint teleport glide speed", death = "death spot waypoint", freecam = "freecam waypoint tp panel", hop = "waypoint tp panel hop",
         dodge = "dodge projectile sidestep", evade = "dodge projectile", projectile = "dodge projectile bullets", reload = "reload hub", smooth = "smoothing", prediction = "lead predict",
     }
     ALIASES.safe = "safe noclip level anti void" ALIASES.void = "safe noclip anti void" ALIASES.wall = "safe noclip noclip wall walk wall noclip walk through walls wall only" ALIASES.level = "safe noclip level safety"
@@ -397,7 +397,7 @@ local function BuildUI()
     -- except the disruptive ones marked noEnter, which need a click).
     local ACT_LIST = {
         {"Panic: stop everything", "panic stop freeze emergency kill off", false, function() if State.PanicNow then State.PanicNow() else pcall(StopAll) end end},
-        {"Open Waypoint TP panel", "waypoint tp panel chain hop teleport boxes route location kick", true, function() local w = State.Waypoints if w and w.Panel then w.Panel.Toggle() end end},
+        {"Open Waypoint TP panel", "waypoint tp panel chain hop teleport boxes route location kick freecam glide style death spot keybind more settings", true, function() local w = State.Waypoints if w and w.Panel then w.Panel.Toggle() end end},
         {"Start / stop Waypoint TP chain", "waypoint tp chain start stop run hop glide teleport", true, function() local w = State.Waypoints if w and w.Chain then w.Chain.Toggle() end end},
         {"Hide the window", "hide close window", false, function() if State.SetVisible then State.SetVisible(false) end end},
         {"Maximise / restore the window", "maximise maximize restore fullscreen big window", false, function() if State.ToggleMax then State.ToggleMax() end end},
@@ -2333,101 +2333,134 @@ local function BuildUI()
         end)
     end)
 
-    -- ============ WAYPOINTS TAB (Movement > Waypoints) ============
+    -- ============ WAYPOINTS TAB (Movement > Waypoints): tiny page; click a waypoint -> popup menu asks what to do ============
     safe("Waypoints tab", function()
         local W = State.Waypoints
         local page = State.Pages.Waypoints
+        local gui = State.Gui
         if type(W) ~= "table" or not page then return end
-        local sec = UI:CreateSection(page, "Waypoints  -  save spots and teleport back to them", true)
-        UI:CreateInfo(sec, "Your character position replicates: EVERYONE sees you teleport or glide. Waypoints are saved per game and survive reloads and restarts (max 30 per game).")
-        local nameBox = UI:CreateTextBox(sec, "Name for Save / Rename  (blank Save = Spot N)")
-        local sb = UI:CreateButton(sec, "Save waypoint here", Config.Colors.Accent)
-        table.insert(State.Connections, sb.MouseButton1Click:Connect(function()
-            if W.Save(nameBox.Text) then nameBox.Text = "" end
-        end))
-        local bb = UI:CreateButton(sec, "Return to previous spot", Config.Colors.Header)
-        table.insert(State.Connections, bb.MouseButton1Click:Connect(function() pcall(W.Back) end))
-        local nb = UI:CreateButton(sec, "TP to next waypoint", Config.Colors.Header)
-        table.insert(State.Connections, nb.MouseButton1Click:Connect(function() pcall(W.Step, 1) end))
-        local pb = UI:CreateButton(sec, "TP to previous waypoint", Config.Colors.Header)
-        table.insert(State.Connections, pb.MouseButton1Click:Connect(function() pcall(W.Step, -1) end))
-        local xb = UI:CreateButton(sec, "Cancel glide", Config.Colors.Header)
-        table.insert(State.Connections, xb.MouseButton1Click:Connect(function() W.Cancel() end))
-        local cb = UI:CreateButton(sec, "Clear all (this game)", Config.Colors.Danger)
-        table.insert(State.Connections, cb.MouseButton1Click:Connect(function() pcall(W.Clear) end))
-        local info = UI:CreateInfo(sec, "")
+        UI:CreateInfo(page, "Save a spot, then click it to teleport, hop, glide, rename or delete it. Everyone sees you move.")
+        UI:CreateInfo(page, "Build: Waypoints v3 (panel)")
+        local sb = UI:CreateButton(page, "Save waypoint here", Config.Colors.Accent)
+        sb.Size, sb.TextSize = UDim2.new(1, -10, 0, 46), 15
+        table.insert(State.Connections, sb.MouseButton1Click:Connect(function() W.Save("") end))
+        local ob = UI:CreateButton(page, "Open Waypoint TP panel", Config.Colors.Header)
+        ob.Size, ob.TextSize = UDim2.new(1, -10, 0, 46), 15
+        table.insert(State.Connections, ob.MouseButton1Click:Connect(function() if W.Panel then W.Panel.Toggle() else Notify("Waypoint TP panel is not available in this build", "error") end end))
 
-        local ssec = UI:CreateSection(page, "Waypoint settings", true)
-        local styleOpt = UI:CreateOption(ssec, "Teleport style: " .. W.Style, function()
-            W.Style = (W.Style == "Instant") and "Glide" or ((W.Style == "Glide") and "Hops" or "Instant")
-            W.SaveCfg()
-        end)
-        UI:CreateInfo(ssec, "Hops = string teleport: a quick chain of fixed-length mini teleports straight toward the spot (others see you appear at each hop point).")
-        UI:CreateSlider(ssec, "Glide speed", 50, 500, W.Speed, function(v) W.Speed = v W.SaveCfg() end, function(v) return v .. " studs/s" end, true)
-        UI:CreateSlider(ssec, "Hop distance", 10, 200, math.floor(W.HopDist + 0.5), function(v) W.HopDist = v W.SaveCfg() end, function(v) return v .. " studs" end, true)
-        UI:CreateSlider(ssec, "Hop delay", 0, 500, math.floor(W.HopDelay * 1000 + 0.5), function(v) W.HopDelay = v / 1000 W.SaveCfg() end, function(v) return string.format("%.2f s", v / 1000) end, true)
-        UI:CreateToggle(ssec, "WaypointHopLift", "Hop height lift (raises each hop a little to clear thin walls; not noclip)", W.HopLift, function(v)
-            W.HopLift = v and true or false
-            State.Toggles.WaypointHopLift:Set(W.HopLift)
-            W.SaveCfg()
-        end)
-        UI:CreateToggle(ssec, "WaypointAutoDeath", "Auto-save a waypoint on death (\"Death spot\")", W.AutoDeath, function(v)
-            W.AutoDeath = v and true or false
-            State.Toggles.WaypointAutoDeath:Set(W.AutoDeath)
-            W.SaveCfg()
-        end)
-        UI:CreateKeybind(ssec, "Save waypoint key", W.Keys.Save, function(k) W.Keys.Save = k W.KeyT = os.clock() end)
-        UI:CreateKeybind(ssec, "Next waypoint key", W.Keys.Next, function(k) W.Keys.Next = k W.KeyT = os.clock() end)
-        UI:CreateKeybind(ssec, "Previous waypoint key", W.Keys.Prev, function(k) W.Keys.Prev = k W.KeyT = os.clock() end)
-        UI:CreateKeybind(ssec, "Return to previous spot key", W.Keys.Back, function(k) W.Keys.Back = k W.KeyT = os.clock() end)
+        -- ----- popup menu (centered, closes on click outside / Escape / Panic) -----
+        local ov, menu, popId
+        local function pidx() for i, e in ipairs(W.List()) do if e.id == popId then return i, e end end end
+        local function close() popId = nil if ov then ov.Visible = false end end
+        W.PopupClose = close
+        local show
+        if gui then
+            ov = Create("TextButton", {Name = "WaypointMenu", Parent = gui, Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.6, BorderSizePixel = 0, Text = "", AutoButtonColor = false, Visible = false, ZIndex = 30})
+            menu = Create("TextButton", {Parent = ov, Size = UDim2.fromOffset(290, 0), AutomaticSize = Enum.AutomaticSize.Y, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BackgroundColor3 = Config.Colors.Main, BorderSizePixel = 0, Text = "", AutoButtonColor = false, ZIndex = 31})
+            Create("UICorner", {CornerRadius = UDim.new(0, 10), Parent = menu})
+            Create("UIStroke", {Color = Config.Colors.Accent, Thickness = 1.5, Transparency = 0.3, Parent = menu})
+            Create("UIListLayout", {Parent = menu, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder})
+            Create("UIPadding", {Parent = menu, PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)})
+            table.insert(State.Connections, ov.MouseButton1Click:Connect(close))
+            table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input)
+                if input.KeyCode == Enum.KeyCode.Escape and ov.Visible then close() end
+            end))
+            local n = 0
+            local function label(text, size, col, bold)
+                n += 1
+                return Create("TextLabel", {Parent = menu, LayoutOrder = n, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = text, TextColor3 = col or Config.Colors.Text, TextSize = size, Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham, TextWrapped = true, ZIndex = 32})
+            end
+            local function btn(text, col, fn)
+                n += 1
+                local b = Create("TextButton", {Parent = menu, LayoutOrder = n, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = col or Config.Colors.Header, Text = text, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, AutoButtonColor = true, ZIndex = 32})
+                Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = b})
+                b.MouseButton1Click:Connect(fn)
+                return b
+            end
+            local function act(fn) return function() local i = pidx() close() if i then pcall(fn, i) end end end
+            show = function(mode)
+                for _, c in ipairs(menu:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+                n = 0
+                local i, e = pidx()
+                if not i then close() return end
+                ov.Visible = true
+                if mode == "delete" then
+                    label(e.name, 15, nil, true)
+                    label("Delete " .. e.name .. "?", 13, Config.Colors.TextDark)
+                    btn("Yes, delete", Config.Colors.Danger, act(function(k) W.Delete(k) end))
+                    btn("No", nil, function() show() end)
+                elseif mode == "rename" then
+                    label(e.name, 15, nil, true)
+                    n += 1
+                    local tb = Create("TextBox", {Parent = menu, LayoutOrder = n, Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = Config.Colors.Header, Text = e.name, PlaceholderText = "new name", PlaceholderColor3 = Config.Colors.TextDark, ClearTextOnFocus = false, TextColor3 = Config.Colors.Text, TextSize = 13, Font = Enum.Font.GothamMedium, ZIndex = 32})
+                    Create("UICorner", {CornerRadius = UDim.new(0, 7), Parent = tb})
+                    btn("Save", Config.Colors.Accent, function()
+                        local k = pidx()
+                        if not k then close() return end
+                        if W.Rename(k, tb.Text) then close() else Notify("Type a name first") end
+                    end)
+                    btn("Back", nil, function() show() end)
+                else
+                    label(e.name, 15, nil, true)
+                    btn("Teleport", Config.Colors.Accent, act(function(k) W.Tp(k, "Instant") end))
+                    btn("Hop", nil, act(function(k) W.Hop(k) end))
+                    btn("Glide", nil, act(function(k) W.Tp(k, "Glide") end))
+                    btn("Rename", nil, function() show("rename") end)
+                    btn("Delete", Config.Colors.Danger, function() show("delete") end)
+                    btn("Add to chain (Waypoint TP panel)", nil, act(function(k)
+                        local P = W.Chain
+                        local id = W.List()[k].id
+                        if not P then Notify("Waypoint TP is not available in this build", "error") return end
+                        if P.Add("tp") then
+                            local pl = P.Data()
+                            local b = pl.boxes[#pl.boxes]
+                            if b then b.to = id end
+                            P.Rev += 1
+                            SaveStore()
+                            Notify("Added to your chain", "success")
+                        end
+                    end))
+                    btn("Cancel", nil, close)
+                end
+            end
+        end
 
-        local lsec = UI:CreateSection(page, "Saved waypoints (this game)", true)
-        local listFrame = Create("Frame", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = lsec})
+        -- ----- the list: ONE button per waypoint (name + live distance) -----
+        local listFrame = Create("Frame", {Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = page})
         Create("UIListLayout", {Parent = listFrame, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder})
         local labels, shownRev = {}, -1
         local function refresh()
             shownRev = W.Rev
             for _, c in ipairs(listFrame:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
             labels = {}
-            for i, e in ipairs(W.List()) do
-                local row = Card(listFrame, 36)
-                row.LayoutOrder = i
-                labels[i] = {Create("TextLabel", {Parent = row, Size = UDim2.new(1, -236, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = e.name, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}), e.name}
-                local hpb = SmallButton(row, "Hop", Config.Colors.Header, -222, 42) -- quick action: string teleport (hops) to this waypoint
-                UI:Tip(hpb, "Hop to waypoint (string TP): fixed-length hops toward it; others see you appear at each hop point")
-                hpb.MouseButton1Click:Connect(function() pcall(W.Hop, i) end)
-                local tpb = SmallButton(row, "TP", Config.Colors.Accent, -176, 40)
-                local rnb = SmallButton(row, "Rename", Config.Colors.Header, -132, 56)
-                local dlb = SmallButton(row, "Delete", Config.Colors.Danger, -72, 62)
-                tpb.MouseButton1Click:Connect(function() pcall(W.Tp, i) end)
-                rnb.MouseButton1Click:Connect(function()
-                    if not W.Rename(i, nameBox.Text) then Notify("Type the new name in the name box first") return end
-                    nameBox.Text = ""
+            local list = W.List()
+            if #list == 0 then
+                Create("TextLabel", {Parent = listFrame, Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Text = "No waypoints saved in this game yet.", TextColor3 = Config.Colors.TextDark, TextSize = 12, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left})
+            end
+            for i, e in ipairs(list) do
+                local b = UI:CreateButton(listFrame, e.name, Config.Colors.Header)
+                b.LayoutOrder = i
+                b.Size = UDim2.new(1, 0, 0, 38)
+                b.TextXAlignment = Enum.TextXAlignment.Left
+                Create("UIPadding", {Parent = b, PaddingLeft = UDim.new(0, 12)})
+                labels[i] = b
+                local id = e.id
+                b.MouseButton1Click:Connect(function()
+                    if show then popId = id show() else pcall(W.Tp, i) end
                 end)
-                dlb.MouseButton1Click:Connect(function() W.Delete(i) end)
             end
         end
         refresh()
-        -- ----- WAYPOINT TP PANEL (own window: set locations, chain of TP / Time boxes) -----
-        local psec = UI:CreateSection(page, "Waypoint TP  -  hop from one location to another (own panel)", true)
-        UI:CreateInfo(psec, "A separate small window: set locations (here / click in the world / Freecam TP / coordinates), then chain TP and Time boxes. Hop and Glide boxes are slowed to a safe speed so you are less likely to be kicked for moving too fast. Your real character moves, so everyone sees it.")
-        local openB = UI:CreateButton(psec, "Waypoint TP panel", Config.Colors.Accent)
-        table.insert(State.Connections, openB.MouseButton1Click:Connect(function() if W.Panel then W.Panel.Toggle() else Notify("Waypoint TP panel is not available in this build", "error") end end))
-        UI:CreateKeybind(psec, "Open / close Waypoint TP panel key", W.Keys.Panel, function(k) W.Keys.Panel = k W.KeyT = os.clock() end)
-        UI:CreateKeybind(psec, "Start / stop Waypoint TP chain key", W.Keys.Chain, function(k) W.Keys.Chain = k W.KeyT = os.clock() end)
         task.spawn(function()
             while State.Active do
                 if page.Visible then
                     pcall(function()
                         if shownRev ~= W.Rev then refresh() end
                         local list = W.List()
-                        for i, l in ipairs(labels) do
+                        for i, b in ipairs(labels) do
                             local e = list[i]
-                            if e then l[1].Text = e.name .. (e.dist and ("   " .. math.floor(e.dist + 0.5) .. " studs") or "") end
+                            if e then b.Text = e.name .. (e.dist and ("   -   " .. math.floor(e.dist + 0.5) .. " studs") or "") end
                         end
-                        styleOpt.Text = "Teleport style: " .. W.Style
-                        cb.Text = (os.clock() - W.ClearArm <= 3) and "Click again to confirm: clear ALL (this game)" or "Clear all (this game)"
-                        info.Text = ("%d / 30 saved in this game  |  previous spot: %s  |  %s"):format(#list, W.Prev and "set" or "none", W.Gliding and "gliding..." or "idle")
                     end)
                 end
                 task.wait(0.4)
@@ -2435,7 +2468,7 @@ local function BuildUI()
         end)
     end)
 
-    -- ============ WAYPOINT TP PANEL: its own small draggable window (open from Movement > Waypoints or its key) ============
+    -- ============ WAYPOINT TP PANEL: its own small draggable window (open from Movement > Waypoints or its key; holds the 'More' settings) ============
     -- Logic lives in State.Waypoints.Chain (part 3). Own scope inside safe(): no new BuildUI locals. Closed by Panic; destroyed with the hub on unload.
     safe("Waypoint TP panel", function()
         local W = State.Waypoints
@@ -2661,6 +2694,45 @@ local function BuildUI()
         table.insert(State.Connections, loopB.MouseButton1Click:Connect(function() P.SetLoop(not P.Data().loop) end))
         table.insert(State.Connections, startB.MouseButton1Click:Connect(function() pcall(P.Toggle) end))
 
+        -- ===== D) MORE (collapsed): everything that used to crowd the Waypoints page =====
+        local more = UI:CreateSection(body, "More (waypoint settings, Freecam TP, keys)", false)
+        W.MoreBody = more
+        local styleOpt = UI:CreateOption(more, "Teleport style: " .. W.Style, function()
+            W.Style = (W.Style == "Instant") and "Glide" or ((W.Style == "Glide") and "Hops" or "Instant")
+            W.SaveCfg()
+        end)
+        UI:CreateInfo(more, "Hops = string teleport: a quick chain of fixed-length mini teleports straight toward the spot (others see you appear at each hop point).")
+        UI:CreateSlider(more, "Glide speed", 50, 500, W.Speed, function(v) W.Speed = v W.SaveCfg() end, function(v) return v .. " studs/s" end, true)
+        UI:CreateSlider(more, "Hop distance", 10, 200, math.floor(W.HopDist + 0.5), function(v) W.HopDist = v W.SaveCfg() end, function(v) return v .. " studs" end, true)
+        UI:CreateSlider(more, "Hop delay", 0, 500, math.floor(W.HopDelay * 1000 + 0.5), function(v) W.HopDelay = v / 1000 W.SaveCfg() end, function(v) return string.format("%.2f s", v / 1000) end, true)
+        UI:CreateToggle(more, "WaypointHopLift", "Hop height lift (raises each hop a little to clear thin walls; not noclip)", W.HopLift, function(v)
+            W.HopLift = v and true or false
+            State.Toggles.WaypointHopLift:Set(W.HopLift)
+            W.SaveCfg()
+        end)
+        UI:CreateToggle(more, "WaypointAutoDeath", "Auto-save a waypoint on death (\"Death spot\")", W.AutoDeath, function(v)
+            W.AutoDeath = v and true or false
+            State.Toggles.WaypointAutoDeath:Set(W.AutoDeath)
+            W.SaveCfg()
+        end)
+        local bb = UI:CreateButton(more, "Return to previous spot", Config.Colors.Header)
+        table.insert(State.Connections, bb.MouseButton1Click:Connect(function() pcall(W.Back) end))
+        local nb2 = UI:CreateButton(more, "TP to next waypoint", Config.Colors.Header)
+        table.insert(State.Connections, nb2.MouseButton1Click:Connect(function() pcall(W.Step, 1) end))
+        local pb2 = UI:CreateButton(more, "TP to previous waypoint", Config.Colors.Header)
+        table.insert(State.Connections, pb2.MouseButton1Click:Connect(function() pcall(W.Step, -1) end))
+        local xb2 = UI:CreateButton(more, "Cancel glide", Config.Colors.Header)
+        table.insert(State.Connections, xb2.MouseButton1Click:Connect(function() W.Cancel() end))
+        local cb = UI:CreateButton(more, "Clear all (this game)", Config.Colors.Danger)
+        table.insert(State.Connections, cb.MouseButton1Click:Connect(function() pcall(W.Clear) end))
+        local winfo = UI:CreateInfo(more, "")
+        UI:CreateKeybind(more, "Save waypoint key", W.Keys.Save, function(k) W.Keys.Save = k W.KeyT = os.clock() end)
+        UI:CreateKeybind(more, "Next waypoint key", W.Keys.Next, function(k) W.Keys.Next = k W.KeyT = os.clock() end)
+        UI:CreateKeybind(more, "Previous waypoint key", W.Keys.Prev, function(k) W.Keys.Prev = k W.KeyT = os.clock() end)
+        UI:CreateKeybind(more, "Return to previous spot key", W.Keys.Back, function(k) W.Keys.Back = k W.KeyT = os.clock() end)
+        UI:CreateKeybind(more, "Open / close Waypoint TP panel key", W.Keys.Panel, function(k) W.Keys.Panel = k W.KeyT = os.clock() end)
+        UI:CreateKeybind(more, "Start / stop Waypoint TP chain key", W.Keys.Chain, function(k) W.Keys.Chain = k W.KeyT = os.clock() end)
+
         -- ===== open / close =====
         local api = {}
         function api.Open() panel.Visible = true modal.Modal = true render() end
@@ -2684,6 +2756,9 @@ local function BuildUI()
                         natO.Text = "Looks natural: " .. (cfg.natural and "ON" or "OFF")
                         landO.Text = "Land on ground: " .. (cfg.land and "ON" or "OFF")
                         resO.Text = "Resume after respawn: " .. (cfg.resume and "ON" or "OFF")
+                        styleOpt.Text = "Teleport style: " .. W.Style
+                        cb.Text = (os.clock() - W.ClearArm <= 3) and "Click again to confirm: clear ALL (this game)" or "Clear all (this game)"
+                        winfo.Text = ("%d / 30 saved in this game  |  previous spot: %s  |  %s"):format(#W.List(), W.Prev and "set" or "none", W.Gliding and "gliding..." or "idle")
                         for _, r in pairs(refs) do
                             local slowed, cap = P.Eff(r.b)
                             r.stroke.Color = slowed and ORANGE or Config.Colors.Border
@@ -2708,11 +2783,11 @@ local function BuildUI()
     end)
 
 
-    -- FREECAM TP (Movement > Waypoints): mark spots from freecam and teleport to them (logic: State.FreecamTP in part 3)
+    -- FREECAM TP (now inside the Waypoint TP panel > More): mark spots from freecam and teleport to them (logic: State.FreecamTP in part 3)
     safe("Freecam TP section", function()
-        local FT, page = State.FreecamTP, State.Pages.Waypoints
+        local FT, page = State.FreecamTP, State.Waypoints and State.Waypoints.MoreBody
         if type(FT) ~= "table" or not page then return end
-        local fsec = UI:CreateSection(page, "Freecam TP  -  mark spots anywhere from freecam (free cam teleport)", true)
+        local fsec = UI:CreateSection(page, "Freecam TP  -  mark spots anywhere from freecam (free cam teleport)", false)
         UI:CreateInfo(fsec, "Honest note: the freecam camera and the markers are only YOU (client-side). Marks are saved as normal waypoints (\"Mark N\", this game). Teleporting moves your REAL character, so everyone sees it.")
         UI:CreateInfo(fsec, "Click = mark the spot under the mouse | right-click a marker = remove | middle click or the key below = TP there | Enter = TP to the last mark | Backspace = undo last mark. Hold RMB and drag to look around.")
         local ftT = UI:CreateToggle(fsec, "FreecamTP", "Freecam TP mode (mark spots, TP from freecam)", false, function(v)
@@ -3313,6 +3388,7 @@ local function BuildUI()
         local ge = (getgenv and getgenv()) or {}
         local startedAt = tick()
         UI:CreateInfo(pg, "INFO  -  what this hub is running on, whether anything failed to build, and what's new.")
+        UI:CreateInfo(pg, "Build: Waypoints v3 (panel)")
         local secLive = UI:CreateSection(pg, "Live status", true)
         local live = UI:CreateInfo(secLive, "measuring...")
         local function has(n)
@@ -4133,6 +4209,7 @@ local function BuildUI()
                 if State.Toggles[k] then pcall(function() State.Toggles[k]:Set(false) end) end
             end
             pcall(function() local pn = State.Waypoints and State.Waypoints.Panel if pn then pn.Close() end end) -- close the Waypoint TP panel
+            pcall(function() local w = State.Waypoints if w and w.PopupClose then w.PopupClose() end end) -- close the waypoint popup menu
             if State.ClearRemembered then pcall(State.ClearRemembered) end -- a panic must not be undone by the next load
         end
         State.PanicNow = panic

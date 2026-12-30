@@ -1504,13 +1504,13 @@ State.FollowAPI = {
 -- one plus up to 8 older spots at least 15 studs apart). SafeNet.Return() puts you back on the newest spot (call it again within 12 s
 -- and it goes one spot further back, in case the first one was the problem). It also stops Fly / Noclip / Fling / Tornado / Follow
 -- (SafeNet.StopMoves), gives collisions back, unseats you, zeroes your speed and unanchors you.
--- AUTO (SafeNet.Auto, default on) acts by itself only when something is clearly wrong: falling into the void, a NaN / absurd
+-- AUTO (SafeNet.Auto, default off) acts by itself only when something is clearly wrong: falling into the void, a NaN / absurd
 -- position, a runaway speed, or sitting inside solid geometry for 0.75 s with no noclip running. If it has to act more than 5 times
 -- in a minute it switches Auto off (something keeps pushing you) and says so. Moves your REAL character, so others see it.
--- Settings (in-code defaults): SafeNet.Enabled (bool, true), SafeNet.Auto (bool, true), SafeNet.StopMoves (bool, true).
+-- Settings (in-code defaults): SafeNet.Enabled (bool, false), SafeNet.Auto (bool, false), SafeNet.StopMoves (bool, true).
 -- API: State.SafeAPI.Return(stepsBack?) -> ok, note | .Check(immediate?) | .Status() -> string | .Set("Enabled"|"Auto"|"StopMoves", bool)
 do
-    local SN = {Enabled = true, Auto = true, StopMoves = true, Pts = {}, Last = nil, Returns = 0, AutoReturns = 0, StepBack = 0, LastReturnT = 0, Recent = {}, Status = "starting"}
+    local SN = {Enabled = false, Auto = false, StopMoves = true, Pts = {}, Last = nil, Returns = 0, AutoReturns = 0, StepBack = 0, LastReturnT = 0, Recent = {}, Status = "starting"}
     State.SafeNet = SN
     local rp = RaycastParams.new()
     rp.FilterType = Enum.RaycastFilterType.Exclude

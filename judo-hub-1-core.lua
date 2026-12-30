@@ -81,7 +81,7 @@ local State = {
         Appear = {Theme = "Midnight", Hue = -1, Anim = true, Sound = true, WizDone = false, Favs = "", W = 0, H = 0},
         Dodge = {On = false, Gen = 0, Level = 1, AutoOn = false, Smart = false, OnlyGuns = false, Cone = 8, GunRange = 250, AimTime = 0.15, SmartTeam = true, Jump = 60, Noclip = 0.35, Mode = "Dash", Speed = 70, Dist = 6, Horizon = 0.7, HitRadius = 5, MinSpeed = 45, MaxSize = 6, Cooldown = 250, Range = 100, Count = 0, Status = nil},
         Esp = {On = false, Gen = 0, Cleanup = nil, AutoOn = false, Chams = true, Arrows = true, Tool = true, Boxes = true, Names = true, Health = true, Dist = true, Tracers = false, EnemiesOnly = true, MaxDist = 1500},
-        FovDraw = {On = false, Gen = 0, Cleanup = nil, AutoOn = true, Filled = false, ColorIdx = 1, Thickness = 1, Alpha = 70},
+        FovDraw = {On = false, Gen = 0, Cleanup = nil, AutoOn = false, Filled = false, ColorIdx = 1, Thickness = 1, Alpha = 70},
         Trigger = {On = false, Gen = 0, Holding = false, TeamCheck = true, Hold = false, NeedRMB = false, Delay = 40, Rate = 8, MaxDist = 600},
         RemoteFirer = {Selected = nil, Remotes = {}, SigCache = {}, Looping = false, Gen = 0}
     },

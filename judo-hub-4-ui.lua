@@ -2010,17 +2010,15 @@ local function BuildUI()
             end
         end
 
-        do -- HIT INDICATOR (client-only card, top right; default ON unless the owner turned it off)
+        do -- HIT INDICATOR (client-only card, top right; default OFF, auto-remember restores it)
             local H = F.HitIndicator
             if type(H) == "table" and isFn(H.Toggle) then
                 local sec = UI:CreateSection(aimPage, "Hit indicator  -  small card top right: avatar, health, damage  (only you see it)", false)
-                UI:CreateInfo(sec, "Estimated from the victim's health dropping right after your shot - may include damage from other players. Only you see this icon. It is ON by default; switch it off here and it stays off after a reload. Shown near the aim lock target or inside your crosshair FOV.")
+                UI:CreateInfo(sec, "Estimated from the victim's health dropping right after your shot - may include damage from other players. Only you see this icon. It is OFF by default; switch it on here and the hub remembers it. Shown near the aim lock target or inside your crosshair FOV.")
                 local obj
                 obj = UI:CreateToggle(sec, "HitIndicator", "Hit indicator  (hit marker: avatar, health, damage dealt)", H.On == true, function(on)
                     pcall(H.Toggle, on)
                     obj:Set(H.On == true)
-                    State.Store.hiOff = (H.On ~= true) and true or nil -- a real OFF is remembered; the default is ON
-                    SaveStore()
                 end)
                 C.number(sec, "HitIndicator", "ShowFor", "Hit card: show for", 0.5, 10, 0.1, " s")
                 C.number(sec, "HitIndicator", "MinDamage", "Hit card: minimum health drop", 0.5, 50, 0.5, " hp")
@@ -2035,13 +2033,6 @@ local function BuildUI()
                 C.number(sec, "HitIndicator", "Scale", "Hit card: size (100% = compact)", 0.7, 1.5, 0.05, "x")
                 local pvB = UI:CreateButton(sec, "Show a sample hit card", Config.Colors.Header)
                 table.insert(State.Connections, pvB.MouseButton1Click:Connect(function() pcall(H.Preview) end))
-                -- default ON: start with the hub unless the owner switched it off (a saved OFF stays OFF)
-                task.delay(2.5, function()
-                    if State.Active and not H.On and State.Store.hiOff ~= true then
-                        pcall(H.Toggle, true)
-                        if H.On then obj:Set(true) end
-                    end
-                end)
             end
         end
 
@@ -4311,7 +4302,7 @@ local function BuildUI()
         local btn = State.AssistBtn
         if not btn or A.WizDone then return end
         task.delay(1.5, function()
-            if State.Active and not A.WizDone then Notify("Welcome! New here? Press 'Setup Assistant' (bottom-left) for a one-minute guided setup. Nothing is blocking the window.") end
+            if State.Active and not A.WizDone then Notify("Welcome! Everything starts off - turn on what you want; the hub remembers. New here? Press 'Setup Assistant' (bottom-left) for a one-minute guided setup. Nothing is blocking the window.") end
         end)
         local glow = Create("UIStroke", {Color = Color3.fromRGB(255, 255, 255), Thickness = 2, Transparency = 0.8, Parent = btn})
         task.spawn(function()

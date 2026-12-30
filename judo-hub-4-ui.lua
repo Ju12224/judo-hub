@@ -294,6 +294,7 @@ local function BuildUI()
     ALIASES.safe = "safe noclip level anti void" ALIASES.void = "safe noclip anti void" ALIASES.wall = "safe noclip noclip wall walk wall noclip walk through walls wall only" ALIASES.level = "safe noclip level safety"
     ALIASES.walls = "wall noclip walk through walls wall only" ALIASES.through = "wall noclip walk through walls" ALIASES.only = "wall noclip wall only"
     ALIASES.hit = "hit indicator hit marker damage" ALIASES.marker = "hit indicator hit marker" ALIASES.damage = "hit indicator damage hit marker" ALIASES.indicator = "hit indicator hit marker"
+    ALIASES.bright = "fullbright light dark night fog" ALIASES.light = "fullbright" ALIASES.dark = "fullbright" ALIASES.night = "fullbright" ALIASES.fog = "fullbright"
     ALIASES.horse = "mount fly ride seat vehicle horse noclip" ALIASES.mount = "mount fly ride horse seat vehicle" ALIASES.ride = "mount fly horse vehicle seat"
     ALIASES.vehicle = "mount fly vehicle seat ride" ALIASES.seat = "mount fly seat ride" ALIASES.horsefly = "mount fly horse"
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
@@ -1179,6 +1180,7 @@ local function BuildUI()
             end)
         end
 
+        UI:CreateToggle(visPage, "Fullbright", "Fullbright  (see in the dark, no fog or shadows)", State.Features.Fullbright.On, function(v) Features:ToggleFullbright(v) end)
         local secEsp = UI:CreateSection(visPage, "ESP  -  see players through walls", true)
         local espBtn2 = UI:CreateButton(secEsp, "ESP: OFF", Color3.fromRGB(40, 140, 110))
         table.insert(State.Connections, espBtn2.MouseButton1Click:Connect(function()
@@ -5461,6 +5463,7 @@ env.JudoUnload = function()
     -- The __namecall spy hook lives in getgenv and can't be cleanly unhooked; make it inert instead.
     if RemoteFirer and RemoteFirer.Spy then RemoteFirer.Spy.on = false end
     Features:ToggleFly(false)
+    pcall(function() Features:ToggleFullbright(false) end) -- the game's own light back
     pcall(function() Features:ToggleMountNoclip(false) end) -- walls solid again
     Features:ToggleNoclip(false)
     pcall(function() Features:ToggleSafeNoclip(false) end) -- collisions back, HUD label removed

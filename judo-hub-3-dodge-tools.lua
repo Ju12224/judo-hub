@@ -2151,6 +2151,64 @@ do
     end
 end
 
+-- FULLBRIGHT (toggle "Fullbright", Features:ToggleFullbright): daylight, no shadows, no fog or haze. Only on your screen.
+-- If the game changes the light (day / night cycle, dark rooms) it is made bright again, and the game's latest value is what comes back on "off".
+;(function()
+    local L = game:GetService("Lighting")
+    local FB = {On = false}
+    State.Features.Fullbright = FB
+    local WANT = {Brightness = 2, ClockTime = 14, FogStart = 1e6, FogEnd = 1e6, GlobalShadows = false, ExposureCompensation = 0,
+        Ambient = Color3.fromRGB(178, 178, 178), OutdoorAmbient = Color3.fromRGB(178, 178, 178)}
+    local held = {} -- instance -> {orig = {property = the game's value}, conns}
+    local function same(a, b)
+        if type(a) == "number" and type(b) == "number" then return math.abs(a - b) <= math.max(1e-3, math.abs(b) * 1e-4) end
+        return a == b
+    end
+    local function hold(inst, want)
+        if held[inst] then return end
+        local h = {orig = {}, conns = {}}
+        held[inst] = h
+        for prop, v in pairs(want) do
+            local function apply()
+                if not FB.On or not State.Active then return end
+                local now = inst[prop]
+                if same(now, v) then return end
+                h.orig[prop] = now
+                inst[prop] = v
+            end
+            pcall(function()
+                apply()
+                h.conns[#h.conns + 1] = inst:GetPropertyChangedSignal(prop):Connect(function() pcall(apply) end)
+            end)
+        end
+    end
+    local function effect(inst)
+        if inst:IsA("Atmosphere") then hold(inst, {Density = 0, Haze = 0, Glare = 0})
+        elseif inst:IsA("ColorCorrectionEffect") then hold(inst, {Enabled = false}) end -- often used to darken the screen
+    end
+    local added
+    function Features:ToggleFullbright(val)
+        val = val and true or false
+        if val ~= FB.On then
+            FB.On = val
+            if val then
+                hold(L, WANT)
+                for _, d in ipairs(L:GetDescendants()) do effect(d) end
+                added = L.DescendantAdded:Connect(function(d) if FB.On then pcall(effect, d) end end)
+            else
+                if added then added:Disconnect() added = nil end
+                for inst, h in pairs(held) do
+                    for _, c in ipairs(h.conns) do c:Disconnect() end
+                    for prop, v in pairs(h.orig) do pcall(function() inst[prop] = v end) end
+                end
+                held = {}
+            end
+            Notify(val and "Fullbright ON (only you see it)" or "Fullbright off")
+        end
+        SyncToggle("Fullbright", val)
+    end
+end)()
+
 -- HORSE NOCLIP (toggle "MountNoclip", Features:ToggleMountNoclip, settings in State.Features.MountNoclip). Noclip for whatever you ride (State.Mount).
 -- Riding: walls around the mount become passable for you, while the ground, slopes and anything low enough to step on stay solid, so the mount
 -- never drops through the floor. Terrain stays solid while riding. Flying (Mount fly on): the mount and you pass through everything, terrain too.
@@ -5654,6 +5712,7 @@ do
     genv.JudoState = State
     genv.JudoTests = {
         {"Fly", function() F:ToggleFly(true) end, function() F:ToggleFly(false) end},
+        {"Fullbright", function() Features:ToggleFullbright(true) end, function() Features:ToggleFullbright(false) end},
         {"MountNoclip", function() Features:ToggleMountNoclip(true) end, function() Features:ToggleMountNoclip(false) end},
         {"MountFly", function()
             if not State.Mount.Active() then SessionNote("MountFly test: skipped (not mounted)") Notify("MountFly test skipped: sit on a mount first") return end

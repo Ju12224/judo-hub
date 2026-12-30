@@ -222,8 +222,17 @@ do
         end
     end
     -- record one toggle as ON / OFF (not while restoring, not after unload); force = a real click, recorded even before the restore step is done
+    -- Settings toggles (Advanced page, round controls, aim upgrades) keep their value in their own saved settings; they are not "features that were on".
+    State.IsSettingToggle = function(name)
+        return type(name) == "string" and (name:find("^Adv_") ~= nil or name:find("^R%d+_") ~= nil or name:find("^AU_") ~= nil)
+    end
+    do -- old saved lists may contain such names: drop them so they are never replayed
+        local on0 = State.Store.on
+        if type(on0) == "table" then for k in pairs(on0) do if State.IsSettingToggle(k) then on0[k] = nil end end end
+    end
     State.RememberSet = function(name, val, force)
         if not State.Active or State.Restoring or type(name) ~= "string" then return end
+        if State.IsSettingToggle(name) then return end
         if not (State.RememberLive or force) then return end
         local st = State.Store
         if type(st.on) ~= "table" then st.on = {} end

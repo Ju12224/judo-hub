@@ -344,12 +344,13 @@ do
         return "same"
     end
     -- payload json, note, signature, rev (nil, reason on failure)
-    C.Build = function(peek) -- peek: only compute the signature, don't touch the rev
+    C.Build = function(peek, same) -- peek: only compute the signature, don't touch the rev. same: heartbeat of unchanged content (keeps the cloud rev, so other PCs see no change)
         local st = State.Store
         local clean = State.CleanStore(st, true)
         for k in pairs(EXCL) do clean[k] = nil end
         local rev = math.max(tonumber(st.rev) or 0, C.lastRev or 0)
-        if rev <= (C.cloudRev or 0) then rev = (C.cloudRev or 0) + 1 end
+        if same then rev = math.max(rev, C.cloudRev or 0)
+        elseif rev <= (C.cloudRev or 0) then rev = (C.cloudRev or 0) + 1 end
         if not peek then st.rev, C.lastRev = rev, rev end
         local dropped, i, json = {}, 0, nil
         while true do
@@ -469,12 +470,12 @@ do
     C.CanUpload = function()
         return C.pantry and C.ready and C.On() and C.Writer() and not C.late
     end
-    C.Upload = function(force)
+    C.Upload = function(force, same)
         if C.inflight and os.time() - (C.inflightAt or 0) < 60 then return end
         if not C.CanUpload() then return end
         C.inflight, C.inflightAt = true, os.time()
         local ok, err = pcall(function()
-            local json, note, sig, rev = C.Build()
+            local json, note, sig, rev = C.Build(false, same)
             if not json then C.Set("cloud: not saved - " .. tostring(note)) C.nextOk = os.time() + 120 return end
             if sig == C.lastSig and not force then
                 C.dirty = false C.cs().pend = nil
@@ -485,6 +486,7 @@ do
             C.lastUp = os.time()
             if okP then
                 C.lastSig, C.cloudRev, C.fails = sig, rev, 0
+                C.lastOk, C.deleted = os.time(), nil
                 local c = C.cs()
                 c.base = rev
                 if mark == C.marks then C.dirty, c.pend = false, nil end
@@ -539,12 +541,97 @@ do
             if not C.Writer() then C.Set("cloud: this executor cannot upload; reading only", true) return end
             local okD, code = C.Http("DELETE", C.Url())
             if okD or code == 400 or code == 404 then
-                C.lastSig, C.cloudRev, C.dirty, C.late = nil, 0, false, nil
+                C.lastSig, C.cloudRev, C.dirty, C.late, C.deleted = nil, 0, false, nil, true -- deleted: the heartbeat must not re-create it
                 local c = C.cs()
                 c.base, c.pend = nil, nil
                 C.Set("cloud: your cloud copy was deleted (the next change creates a new one - switch Cloud save off to stop that)", true)
             else
                 C.Set("cloud: delete failed (code " .. tostring(code) .. ")", true)
+            end
+        end)
+    end
+    -- HEARTBEAT: every N minutes (setting cloud.every, default 5, 1-30): at most 2 HTTP calls (GET, then POST).
+    -- GET first (not POST first) so a copy that another PC changed is never overwritten by a blind upload.
+    C.Every = function()
+        local n = tonumber(C.cs().every) or 5
+        return math.clamp(math.floor(n + 0.5), 1, 30)
+    end
+    C.Line = function() -- "last sync 3 min ago, next in 2 min" (pure text, no UI work)
+        local now = os.time()
+        if not C.On() then return "auto-sync is off" end
+        if C.cfgNone or not C.pantry then return "auto-sync: cloud save not set up" end
+        local last = C.lastOk and ("last sync " .. C.Age(C.lastOk)) or "not synced yet"
+        local left = math.max(0, (C.hbNext or now) - now)
+        return last .. ", next in " .. (left < 60 and (left .. " s") or (math.ceil(left / 60) .. " min"))
+    end
+    C.Beat = function()
+        if C.beating then return end
+        C.beating = true
+        local ok, err = pcall(function()
+            if not (C.pantry and C.ready and C.On() and C.Writer()) then return end
+            local okH, code, text = C.Http("GET", C.Url())
+            if not State.Active then return end
+            if not okH and code ~= 400 and code ~= 404 then
+                C.hbFails = (C.hbFails or 0) + 1
+                local wait = ({30, 120, 600})[math.min(C.hbFails, 3)]
+                if code == 429 then wait = 900 end
+                C.nextOk = os.time() + wait
+                C.hbWait = wait
+                C.Set("cloud unreachable - will retry")
+                return
+            end
+            C.hbFails = 0
+            local c = C.cs()
+            if not okH then -- basket missing (deleted / expired): re-create it from the local store
+                if C.deleted then return end -- the user deleted it on purpose; the next real change creates a new one
+                C.cloudRev, C.lastSig = 0, nil
+                C.Upload(true)
+                return
+            end
+            local okD, d = pcall(function() return HS:JSONDecode(text) end)
+            if not (okD and type(d) == "table" and type(d.store) == "table" and tonumber(d.rev)) then
+                C.cloudRev, C.lastSig = 0, nil
+                C.Upload(true) -- unreadable copy: replace it
+                return
+            end
+            d.rev = tonumber(d.rev)
+            C.cloudRev = d.rev
+            local act = C.Decide(d.rev, tonumber(d.t), c.base, c.pend, tonumber(State.Store.revT), false)
+            if act == "apply" then
+                if C.dirty or c.pend or C.late then
+                    C.late = d -- local has unsynced changes: never overwrite them silently
+                    C.Set("cloud: newer settings found (" .. C.Age(d.t) .. ") - press 'Load from cloud now' to use them (or 'Save now' to keep this PC's)")
+                else
+                    C.Apply(d)
+                    C.lastOk = os.time()
+                    C.Set("cloud: updated from another PC (" .. C.Age(d.t) .. ") - reload hub to use them")
+                    if C.Toast then pcall(C.Toast, "Cloud settings updated - reload hub to use them") end
+                end
+                return
+            end
+            if act == "keep" then C.dirty = true end
+            if C.late then return end
+            if os.time() - (C.lastOk or 0) < 60 and not C.dirty then return end -- synced a moment ago: nothing to refresh
+            local _, _, ps = C.Build(true)
+            C.Upload(true, ps == C.lastSig and not C.dirty)
+        end)
+        C.beating = false
+        local now = os.time()
+        C.hbNext = math.max(now + C.Every() * 60, C.nextOk or 0)
+        if not ok then C.Set("cloud: error " .. tostring(err):sub(1, 60)) end
+    end
+    C.hbGen = (C.hbGen or 0) + 1
+    C.hbNext = os.time() + C.Every() * 60
+    do
+        local my = C.hbGen
+        task.spawn(function()
+            while State.Active and C.hbGen == my do
+                task.wait(5)
+                pcall(function()
+                    if not State.Active or C.hbGen ~= my or not C.On() then return end
+                    if not C.pantry or not C.ready or C.beating or C.inflight or C.syncing then return end
+                    if os.time() >= C.hbNext then task.spawn(C.Beat) end
+                end)
             end
         end)
     end

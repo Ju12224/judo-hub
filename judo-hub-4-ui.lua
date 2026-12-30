@@ -3362,8 +3362,28 @@ local function BuildUI()
             if on then C.nextSync = 0 end
             if State.FlushStore then pcall(State.FlushStore) end -- remember the choice locally
         end)
-        local saveB = UI:CreateButton(sec, "Save now", Config.Colors.Success)
-        table.insert(State.Connections, saveB.MouseButton1Click:Connect(function() if State.FlushStore then pcall(State.FlushStore) end C.SaveNow() end))
+        local syncLbl = UI:CreateInfo(sec, C.Line and C.Line() or "")
+        UI:CreateSlider(sec, "Auto-sync every N minutes", 1, 30, C.Every and C.Every() or 5, function(v)
+            if C.Every and v ~= C.Every() then
+                C.cs().every = v
+                C.hbNext = os.time() + v * 60
+                if State.FlushStore then pcall(State.FlushStore) end
+            end
+        end, function(v) return v .. " min" end, true)
+        local saveB = UI:CreateButton(sec, "Save now (Sync now)", Config.Colors.Success)
+        table.insert(State.Connections, saveB.MouseButton1Click:Connect(function()
+            if State.FlushStore then pcall(State.FlushStore) end
+            if C.Every then C.hbNext = os.time() + C.Every() * 60 end
+            C.SaveNow()
+        end))
+        task.spawn(function() -- sync line: refreshed every 15 s, and only while this section is on screen
+            while State.Active and syncLbl.Parent do
+                task.wait(15)
+                pcall(function()
+                    if C.Line and sec.Visible and settPage.Visible then syncLbl.Text = C.Line() end
+                end)
+            end
+        end)
         local loadB = UI:CreateButton(sec, "Load from cloud now", Config.Colors.Header)
         table.insert(State.Connections, loadB.MouseButton1Click:Connect(function() C.LoadNow() end))
         UI:CreateInfo(sec, "My cloud ID: u" .. tostring(Players.LocalPlayer.UserId))

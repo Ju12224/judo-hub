@@ -841,8 +841,9 @@ local function BuildUI()
     local LOCK_FILE = "judo-aimlock.json"
     local LOCK_KEYS = {"IgnoreTeam", "IgnoreFriends", "Mode", "Part", "Wall", "Sticky", "ZoomOnly", "Hold", "Cam", "Face", "Fov", "Smooth", "Predict", "BulletSpeed", "ZoomFov", "WCenter", "WDist", "WHealth", "WThreat", "PingComp", "Scan360", "Range", "UnknownTeam", "Learn", "Squad"}
     pcall(function()
-        if readfile then
-            local data = game:GetService("HttpService"):JSONDecode(readfile(LOCK_FILE))
+        local st = State.Store.aim -- the settings store first (memory + cloud), the old file only as a backup
+        if type(st) == "table" or readfile then
+            local data = type(st) == "table" and st or game:GetService("HttpService"):JSONDecode(readfile(LOCK_FILE))
             for _, k in ipairs(LOCK_KEYS) do if data[k] ~= nil and type(data[k]) == type(L0[k]) then L0[k] = data[k] end end -- same type only (a text Smooth would error later)
             if type(data.NextKey) == "string" and data.NextKey ~= "Z" and Enum.KeyCode[data.NextKey] then L0.NextKey = Enum.KeyCode[data.NextKey] end
             if type(data.Marks) == "table" then for _, id in ipairs(data.Marks) do L0.TeamMarks[id] = true end end
@@ -850,11 +851,19 @@ local function BuildUI()
         end
     end)
     local saveToken = 0
+    State.AimToStore = function() -- without the hand-made team marks: those are other players' ids and stay off the cloud
+        local t = {NextKey = L0.NextKey.Name}
+        for _, k in ipairs(LOCK_KEYS) do t[k] = L0[k] end
+        State.Store.aim = t
+    end
     local function LockSave()
         saveToken += 1
         local my = saveToken
         task.delay(0.8, function()
-            if my ~= saveToken or not writefile then return end
+            if my ~= saveToken or not State.Active or not State.AimSaveNow then return end
+            State.AimToStore()
+            SaveStore()
+            if not writefile then return end
             pcall(function()
                 local data = {NextKey = L0.NextKey.Name, Marks = {}, EMarks = {}}
                 for _, k in ipairs(LOCK_KEYS) do data[k] = L0[k] end
@@ -868,6 +877,7 @@ local function BuildUI()
     if not ({Smart = 1, Crosshair = 1, Distance = 1, Health = 1})[L0.Mode] then L0.Mode = "Smart" end
     if not ({Auto = 1, Head = 1, Torso = 1})[L0.Part] then L0.Part = "Auto" end
     State.AimSaveNow = function()
+        State.AimToStore()
         if not writefile then return end
         pcall(function()
             local data = {NextKey = L0.NextKey.Name, Marks = {}, EMarks = {}}
@@ -3314,8 +3324,8 @@ local function BuildUI()
         UI:CreateInfo(settPage, "Where settings are kept: always in memory (getgenv().JudoStore), which survives hub reloads and teleports for as long as Roblox stays open. If this executor lets scripts write files, they are ALSO written to judo-hub-settings.json (best effort - not every executor can). Use Export in Settings > Appearance > Backup for a copy that outlives Roblox.")
         local saveBtn = UI:CreateButton(settPage, "Save all settings now", Config.Colors.Success)
         table.insert(State.Connections, saveBtn.MouseButton1Click:Connect(function()
-            if State.FlushStore then State.FlushStore() end
             if State.AimSaveNow then State.AimSaveNow() end
+            if State.FlushStore then State.FlushStore() end
             local fileOk = false
             if writefile and readfile then
                 local okR, raw = pcall(readfile, "judo-hub-settings.json")
@@ -3348,7 +3358,7 @@ local function BuildUI()
         table.insert(State.Connections, unloadBtn.MouseButton1Click:Connect(env.JudoUnload))
     end)
 
-    -- ---------- CLOUD SAVE (Pantry): status, toggle, save / load / delete ----------
+    -- ---------- CLOUD SAVE: status, toggle, save / load / delete ----------
     safe("Cloud save", function()
         local C = State.Cloud
         if not C then return end
@@ -3400,7 +3410,7 @@ local function BuildUI()
                 task.delay(3.1, function() if os.clock() - delAt > 3 and delAt > 0 and delB.Parent then delAt = -100 delB.Text = "Delete my cloud copy" end end)
             end
         end))
-        UI:CreateInfo(sec, "Settings are stored on a free third-party service (Pantry) under your Roblox ID. Anyone who knows the shared Pantry ID could read or overwrite them. Nothing secret is stored.")
+        UI:CreateInfo(sec, "Settings are saved online under your Roblox ID, so they come back after Roblox closes. Anyone who finds the hub's save link could read or overwrite them. Nothing secret is stored.")
     end)
 
     -- ---------- PROFILES: 3 slots, kept in memory (getgenv().JudoProfiles) ----------
@@ -3862,7 +3872,7 @@ local function BuildUI()
                 if State.AimSaveNow then State.AimSaveNow() end
                 if readfile then
                     local okR, raw = pcall(readfile, "judo-aimlock.json")
-                    if okR and type(raw) == "string" and #raw > 2 then pack.aim = HttpS:JSONDecode(raw) end
+                    if okR and type(raw) == "string" and #raw > 2 and type(State.Store.aim) ~= "table" then pack.aim = HttpS:JSONDecode(raw) end
                 end
                 return "JUDOHUB1:" .. HttpS:JSONEncode(pack)
             end)

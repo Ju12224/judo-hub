@@ -215,7 +215,11 @@ do
         local okE, json = pcall(function() return game:GetService("HttpService"):JSONEncode(clean) end)
         if not okE then State.StoreStatus = "save failed (encode): " .. tostring(json):sub(1, 60) return end
         local okW, werr = pcall(writefile, STORE_FILE, json)
-        if okW then
+        local okB, back = true, json
+        if okW and readfile then okB, back = pcall(readfile, STORE_FILE) end -- Solara reports success without writing anything: check
+        if okW and not (okB and back == json) then
+            State.StoreStatus = "memory only (this executor says it saved the file, but nothing was written)"
+        elseif okW then
             State.StoreStatus = "saved " .. #json .. " bytes" .. (stats.dropped > 0 and (", dropped " .. stats.dropped .. " bad value(s)") or "")
         else
             State.StoreStatus = "save failed (write): " .. tostring(werr):sub(1, 60)
@@ -274,8 +278,9 @@ do
         end
     end)
 end
--- CLOUD SAVE (Pantry, getpantry.cloud). Everything lives in State.Cloud / State.Cloud* (no top-level locals).
--- Config: cloud.json next to loader.lua in the repo = {"pantry":"<id>"}. Basket name = "u" .. UserId (automatic). Only State.Store is uploaded.
+-- CLOUD SAVE (the owner's Google Apps Script, or Pantry). Everything lives in State.Cloud / State.Cloud* (no top-level locals).
+-- Config: cloud.json next to loader.lua in the repo = {"google":"https://script.google.com/macros/s/<id>/exec"} (used first) or {"pantry":"<id>"}.
+-- C.pantry holds the id of whichever one is used; C.google = true means the Apps Script. Basket name = "u" .. UserId (automatic). Only State.Store is uploaded.
 do
     local HS = game:GetService("HttpService")
     local EXCL = {loaderURL = true, cloud = true, rev = true, revT = true, wl = true} -- machine-local keys: never uploaded, never replaced by a download
@@ -301,6 +306,7 @@ do
         if toast and C.Toast then pcall(C.Toast, text) end
     end
     C.Url = function()
+        if C.google then return "https://script.google.com/macros/s/" .. C.pantry .. "/exec?u=" .. tostring(Players.LocalPlayer.UserId) end
         return "https://getpantry.cloud/apiv1/pantry/" .. C.pantry .. "/basket/u" .. tostring(Players.LocalPlayer.UserId)
     end
     C.Age = function(t)
@@ -311,6 +317,7 @@ do
     end
     -- ok, status code, body. GET falls back to game:HttpGet (reading only) when the executor has no request function.
     C.Http = function(method, url, body)
+        if C.google then return C.GHttp(method, url, body) end
         local req = C.Writer()
         if req then
             local ok, res = pcall(req, {Url = url, Method = method, Headers = {["Content-Type"] = "application/json"}, Body = body})
@@ -325,6 +332,49 @@ do
             return false, 0, m
         end
         return false, 0, "no request function"
+    end
+    -- Google Apps Script: always answers 200 + JSON, after a redirect that not every executor follows. So reading goes through game:HttpGet first,
+    -- and a save whose answer got lost is checked by reading the copy back.
+    C.GRead = function(url)
+        url = url .. "&t=" .. os.time() .. math.random(100, 999)
+        local ok, res = pcall(function() return game:HttpGet(url) end)
+        local okD, d = pcall(function() return HS:JSONDecode(res) end)
+        if ok and okD and type(d) == "table" then return d, res end
+        local req = C.Writer()
+        if not req then return nil end
+        for _ = 1, 3 do
+            local okR, r = pcall(req, {Url = url, Method = "GET"})
+            if not okR or type(r) ~= "table" then return nil end
+            local okJ, j = pcall(function() return HS:JSONDecode(r.Body) end)
+            if okJ and type(j) == "table" then return j, r.Body end
+            local h = type(r.Headers) == "table" and r.Headers or {}
+            url = h.Location or h.location
+            if type(url) ~= "string" or not url:find("^https://script%.googleusercontent%.com/") then return nil end
+        end
+        return nil
+    end
+    C.GHttp = function(method, url, body)
+        if method == "GET" then
+            local d, text = C.GRead(url)
+            if d and type(d.store) == "table" then return true, 200, text end
+            if d and d.missing == true then return false, 404, text end
+            return false, 0, "no answer"
+        end
+        local req = C.Writer()
+        if not req then return false, 0, "no request function" end
+        local del = method == "DELETE"
+        local okR, r = pcall(req, {Url = url .. (del and "&op=delete" or ""), Method = "POST", Headers = {["Content-Type"] = "application/json"}, Body = body or "{}"})
+        local okJ, j = pcall(function() return HS:JSONDecode(r.Body) end)
+        if okR and okJ and type(j) == "table" and j.ok ~= nil then
+            if j.ok == true then return true, 200, r.Body end
+            return false, tostring(j.error), r.Body
+        end
+        local now = C.GRead(url)
+        if not now then return false, okR and type(r) == "table" and tonumber(r.StatusCode) or 0, "no answer" end
+        if del then return now.missing == true, 0, "" end
+        local okS, sent = pcall(function() return HS:JSONDecode(body) end)
+        if okS and tonumber(now.rev) == sent.rev and tonumber(now.t) == sent.t then return true, 200, "" end
+        return false, okR and type(r) == "table" and tonumber(r.StatusCode) or 0, "not stored"
     end
     -- deterministic text of a cleaned table (sorted keys): used to see whether anything really changed
     C.Canon = function(v, out)
@@ -365,7 +415,7 @@ do
         while true do
             local okE, j = pcall(function() return HS:JSONEncode({v = 1, rev = rev, t = os.time(), store = clean}) end)
             if not okE or type(j) ~= "string" then return nil, "could not encode the settings" end
-            if #j <= CAP then json = j break end
+            if #j <= (C.google and 55000 or CAP) then json = j break end
             i += 1
             while DROPS[i] and clean[DROPS[i]] == nil do i += 1 end
             if not DROPS[i] then return nil, "settings too big (" .. #j .. " bytes)" end
@@ -430,8 +480,10 @@ do
                     C.SyncFail() return
                 end
                 local okJ, cfg = pcall(function() return HS:JSONDecode(body) end)
-                local id = okJ and type(cfg) == "table" and type(cfg.pantry) == "string" and cfg.pantry:match("^%s*([%w%-_]+)%s*$")
-                if not id or #id > 64 then C.cfgNone = true C.Set("cloud save not set up (local saving only)") return end
+                local id = okJ and type(cfg) == "table" and type(cfg.google) == "string" and cfg.google:match("/s/([%w%-_]+)/exec")
+                C.google = id and true or false
+                if not id then id = okJ and type(cfg) == "table" and type(cfg.pantry) == "string" and cfg.pantry:match("^%s*([%w%-_]+)%s*$") end
+                if not id or #id > 200 then C.cfgNone = true C.Set("cloud save not set up (local saving only)") return end
                 C.pantry = id
             end
             local okH, code, text = C.Http("GET", C.Url())
@@ -666,11 +718,11 @@ do
             if st ~= Enum.TeleportState.Failed then pcall(State.CloudFlush, true) end
         end))
     end
-    -- startup: ask the cloud (never block more than 3 s)
+    -- startup: ask the cloud. With a memory copy never block more than 3 s; right after Roblox started the cloud is the only copy, so wait up to 10 s
     if C.On() then
         task.spawn(C.Sync, "boot")
         local t0 = os.clock()
-        while not C.done and os.clock() - t0 < 3 do task.wait(0.05) end
+        while not C.done and not C.cfgNone and os.clock() - t0 < (State.StoreFrom == "fresh" and C.google and 10 or 3) do task.wait(0.05) end
         if not C.done then
             C.timedOut = true
             C.Set("cloud: slow to answer - using local for now")

@@ -611,21 +611,21 @@ do
     State.AimU = AU
     local L0 = State.Features.LockOn
     local function def(k, v) if L0[k] == nil then L0[k] = v end end
-    def("SmartScore", true)     -- 1: weighted target score with a switch margin (applies when "Target by" = SMART)
+    def("SmartScore", false)    -- 1: weighted target score with a switch margin (applies when "Target by" = SMART)
     def("SSMargin", 0.25)       --    a rival must beat the current target by this fraction before the lock switches
     def("SSPreset", "Balanced") --    Balanced | Threat | Closest
-    def("MoveLearn", true)      -- 2: learn strafe / stop-and-go patterns and lead the next reversal
+    def("MoveLearn", false)     -- 2: learn strafe / stop-and-go patterns and lead the next reversal
     def("MLConf", 0.55)         --    confidence needed before the learned pattern replaces straight-line lead
     def("MLMemory", 4)          --    seconds of movement remembered per target
     def("AutoCal", false)       -- 3: measure projectile speed / drop from your own shots (needs the lock ON)
-    def("CurveAim", true)       -- 4: human-curve camera path instead of the plain smoothing
+    def("CurveAim", false)      -- 4: human-curve camera path instead of the plain smoothing
     def("CurveStyle", "Snappy") --    Smooth | Snappy | Pro
     def("CurveReactMs", 60)     --    reaction delay (ms) when a NEW target is acquired
     def("CurveArc", 0.35)       --    0..1 size of the small sideways arc
     def("RecoilComp", false)    -- 5: counter camera kick while you fire (camera only)
     def("RcStrength", 70)       --    0..100 % of the measured kick that is countered
     def("RcRecovery", 0.4)      --    0..1 how softly the counter is applied (0 = instantly)
-    def("VisRay", true)         -- 6: raycast visibility per body part, pick the part by preference
+    def("VisRay", false)        -- 6: raycast visibility per body part, pick the part by preference
     def("VrPart", "Head")       --    Head | Torso | Exposed   (used when "Aim at" is Auto)
     def("VrBudget", 6)          --    max raycasts per frame (results cached 0.1 s)
     def("AutoTune", false)      -- 7: track lock stats and suggest settings every 60 s of activity
@@ -719,10 +719,16 @@ do
         local which = (L.Prof and L.Prof.Part) or L.Part
         local pref = (which == "Head" or which == "Torso") and which or L.VrPart
         for i = #ord, 1, -1 do ord[i] = nil end
-        if pref == "Torso" then addOrd(torso) addOrd(head) else addOrd(head) addOrd(torso) end
-        addOrd(tChar:FindFirstChild("HumanoidRootPart"))
-        local limbs = (torso and torso.Name == "UpperTorso") and LIMB15 or LIMB6
-        for i = 1, #limbs do addOrd(tChar:FindFirstChild(limbs[i])) end
+        -- "Aim at" = Head / Torso is an explicit choice (old behaviour: that part only); only Auto may fall back to other parts
+        local explicit = (which == "Head" and head) or (which == "Torso" and torso)
+        if explicit then
+            addOrd(explicit)
+        else
+            if pref == "Torso" then addOrd(torso) addOrd(head) else addOrd(head) addOrd(torso) end
+            addOrd(tChar:FindFirstChild("HumanoidRootPart"))
+            local limbs = (torso and torso.Name == "UpperTorso") and LIMB15 or LIMB6
+            for i = 1, #limbs do addOrd(tChar:FindFirstChild(limbs[i])) end
+        end
         local n = #ord
         if n == 0 then return nil, false end
         local first = ord[1]

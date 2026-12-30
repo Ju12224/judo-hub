@@ -1672,7 +1672,7 @@ local function BuildUI()
         if not (C and AU) then return end
         local function tg(n) return "AU_" .. n end
         local sec = UI:CreateSection(aimPage, "Aim upgrades  -  seven separate toggles", true)
-        UI:CreateInfo(sec, "Each upgrade is its own switch (1, 2, 4, 6 start ON; 3, 5, 7 start OFF). They only change which target YOUR camera follows and how YOUR camera moves; the only thing other players can see is your character turning to face the target. Upgrades 3, 5 and 7 work while the aim lock is ON.")
+        UI:CreateInfo(sec, "Each upgrade is its own switch (all seven start OFF; the OP preset turns on 1, 2, 4 and 6). They only change which target YOUR camera follows and how YOUR camera moves; the only thing other players can see is your character turning to face the target. Upgrades 3, 5 and 7 work while the aim lock is ON.")
         local function setT(l, t) if l.Text ~= t then l.Text = t end end
         -- 1
         C.bool(sec, "LockOn", "SmartScore", "1. Smart target score", tg("SmartScore"))

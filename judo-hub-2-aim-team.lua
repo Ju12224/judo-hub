@@ -3370,7 +3370,381 @@ do
     end
 end
 
+-- ===== HIT INDICATOR (client-only card, top right; only YOU see it) =====
+-- State.Features.HitIndicator: Toggle(on) / Stop() / Preview() / TestOn() / TestOff(). No new top-level locals: everything lives in this block.
+-- A "hit" is an ESTIMATE: you fired (left mouse down / tool Activated / trigger bot click), then a living target near your aim (the aim lock
+-- target, or anyone within the crosshair FOV) lost >= MinDamage health within Window seconds. The hub cannot see the server's damage events,
+-- so damage from other players in that window can be counted too. Healing is ignored; teammates are ignored when the aim lock ignores teams.
+-- HealthChanged connections are made lazily (only for targets near your aim when you fire), pooled per Humanoid, Gen-guarded and removed on
+-- toggle off / Panic / unload (StopVisuals).
+;(function()
+    local HI = State.Features.HitIndicator
+    if type(HI) ~= "table" then HI = {} State.Features.HitIndicator = HI end
+    local DEF = {On = false, Gen = 0, Hits = 0, ShowFor = 2.5, MinDamage = 1, Window = 0.5, ResetAfter = 6, MaxCards = 3, ShowTotal = true, ShowBar = true, TickSound = false, OffX = 0, OffY = 0, Scale = 1}
+    for k, v in pairs(DEF) do if HI[k] == nil then HI[k] = v end end
+
+    local gui, holder, holderScale, snd, inputConn
+    local pool, cards, fights, thumbs, toolConns = {}, {}, {}, {}, {}
+    local poolN, thumbN, lastFire, seq = 0, 0, -1e9, 0
+    local WHITE = Color3.fromRGB(240, 240, 248)
+
+    local function N(k, d, lo, hi)
+        local v = HI[k]
+        if type(v) ~= "number" or v ~= v then v = d end
+        return math.clamp(v, lo, hi)
+    end
+    local function fmt(x)
+        if type(x) ~= "number" or x ~= x then x = 0 end
+        local s = string.format("%.1f", x)
+        if s:sub(-2) == ".0" then s = s:sub(1, -3) end
+        return s
+    end
+    local function mk(class, props, parent)
+        local o = Instance.new(class)
+        for k, v in pairs(props) do o[k] = v end
+        o.Parent = parent
+        return o
+    end
+    local function roster()
+        local ok, r = pcall(State.AimX.All, "hud")
+        if ok and type(r) == "table" then return r end
+        return Players:GetPlayers()
+    end
+    local function parts(pl)
+        local ch = pl.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        local root = ch and (ch:FindFirstChild("HumanoidRootPart") or ch:FindFirstChild("Head"))
+        return hum, root
+    end
+    -- is this target near my aim? (the aim lock target, or inside the crosshair FOV on screen)
+    local function isNear(pl, root)
+        local L = State.Features.LockOn
+        if L.Target == pl then return true end
+        local cam = workspace.CurrentCamera
+        if not (cam and root) then return false end
+        local sp, on = cam:WorldToViewportPoint(root.Position)
+        if not (on and sp.Z > 0) then return false end
+        local c
+        if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+            local vp = cam.ViewportSize
+            c = Vector2.new(vp.X / 2, vp.Y / 2)
+        else
+            c = UserInputService:GetMouseLocation()
+        end
+        local rad = math.clamp(tonumber(L.Fov) or 300, 40, 350) -- the FOV setting, capped so a huge FOV does not count the whole screen
+        return (Vector2.new(sp.X, sp.Y) - c).Magnitude <= rad
+    end
+
+    local function ensureGui()
+        if gui and gui.Parent then return true end
+        local ok = pcall(function()
+            local g = Instance.new("ScreenGui")
+            gui = g
+            g.Name = "JudoHitIndicator"
+            g.ResetOnSpawn = false
+            g.IgnoreGuiInset = true
+            g.DisplayOrder = 48
+            g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+            local h = mk("Frame", {Name = "Cards", BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Size = UDim2.fromOffset(180, 10), AutomaticSize = Enum.AutomaticSize.Y, Position = UDim2.new(1, -12, 0, 250)}, g)
+            mk("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Right}, h)
+            holderScale = mk("UIScale", {}, h)
+            holder = h
+            g.Parent = (gethui and gethui()) or Players.LocalPlayer:WaitForChild("PlayerGui")
+        end)
+        if not ok then
+            if gui then pcall(function() gui:Destroy() end) end
+            gui, holder, holderScale = nil, nil, nil
+            return false
+        end
+        return true
+    end
+    -- top right, under the Roblox player list; below the Target HUD when that is shown on the right
+    local function place()
+        if not (gui and gui.Parent and holder and holderScale) then return end
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        local L = State.Features.LockOn
+        local y = 250
+        if L.HudOn and L.HudSide ~= "Left" then
+            local rows = math.clamp(math.floor(tonumber(L.HudMax) or 6), 3, 12)
+            local size = math.clamp(tonumber(L.HudSize) or 13, 10, 20)
+            y = math.max(y, math.floor(vp.Y * 0.28 + (rows + 2) * (size + 3)))
+        end
+        local pos = UDim2.new(1, -12 + N("OffX", 0, -600, 600), 0, y + N("OffY", 0, -300, 800))
+        if holder.Position ~= pos then holder.Position = pos end
+        local s = N("Scale", 1, 0.7, 1.5)
+        if holderScale.Scale ~= s then holderScale.Scale = s end
+    end
+
+    local function removeCard(c, quick)
+        if cards[c.uid] == c then cards[c.uid] = nil end
+        local f = c.frame
+        pcall(function() TweenService:Create(f, TweenInfo.new(quick and 0.1 or 0.3), {GroupTransparency = 1}):Play() end)
+        task.delay(quick and 0.15 or 0.35, function() pcall(function() f:Destroy() end) end)
+    end
+    local EDGE = Color3.fromRGB(255, 170, 60)
+    local function buildCard(pl, uid)
+        local bar = HI.ShowBar ~= false
+        local h = bar and 52 or 44
+        local f = mk("CanvasGroup", {Name = "Hit", Size = UDim2.fromOffset(180, h), BackgroundColor3 = Color3.fromRGB(16, 16, 22), BackgroundTransparency = 0.25, BorderSizePixel = 0, GroupTransparency = 0.5}, holder)
+        mk("UICorner", {CornerRadius = UDim.new(0, 6)}, f)
+        local edge = mk("Frame", {Size = UDim2.new(0, 3, 1, 0), BackgroundColor3 = EDGE, BorderSizePixel = 0}, f)
+        local sc = mk("UIScale", {Scale = 0.8}, f)
+        local av = mk("ImageLabel", {Size = UDim2.fromOffset(40, 40), Position = UDim2.fromOffset(7, (h - 40) / 2), BackgroundColor3 = Color3.fromRGB(45, 45, 58), BorderSizePixel = 0, Image = ""}, f)
+        mk("UICorner", {CornerRadius = UDim.new(0, 5)}, av)
+        local ph = mk("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = uid < 0 and "NPC" or "?", TextColor3 = Color3.fromRGB(170, 170, 185), TextSize = 11, Font = Enum.Font.GothamBold}, av)
+        local nm = mk("TextLabel", {Position = UDim2.fromOffset(53, 3), Size = UDim2.new(1, -112, 0, 15), BackgroundTransparency = 1, Text = tostring(pl.DisplayName or pl.Name), TextColor3 = WHITE, TextSize = 13, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, TextStrokeTransparency = 0.6, TextStrokeColor3 = Color3.fromRGB(0, 0, 0)}, f)
+        local hpT = mk("TextLabel", {Position = UDim2.new(1, -60, 0, 3), Size = UDim2.fromOffset(54, 15), BackgroundTransparency = 1, Text = "", TextColor3 = Color3.fromRGB(225, 225, 235), TextSize = 12, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Right, TextStrokeTransparency = 0.6, TextStrokeColor3 = Color3.fromRGB(0, 0, 0)}, f)
+        local tag = mk("TextLabel", {Position = UDim2.new(1, -78, 0, 3), Size = UDim2.fromOffset(72, 15), BackgroundTransparency = 1, Text = "ELIMINATED", TextColor3 = Color3.fromRGB(255, 70, 70), TextSize = 11, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right, TextStrokeTransparency = 0.5, TextStrokeColor3 = Color3.fromRGB(0, 0, 0), Visible = false}, f)
+        local fill
+        if bar then
+            local bg = mk("Frame", {Position = UDim2.fromOffset(53, 21), Size = UDim2.new(1, -61, 0, 6), BackgroundColor3 = Color3.fromRGB(50, 50, 62), BorderSizePixel = 0}, f)
+            mk("UICorner", {CornerRadius = UDim.new(1, 0)}, bg)
+            fill = mk("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(90, 220, 110), BorderSizePixel = 0}, bg)
+            mk("UICorner", {CornerRadius = UDim.new(1, 0)}, fill)
+        end
+        local dmgT = mk("TextLabel", {Position = UDim2.fromOffset(53, bar and 31 or 23), Size = UDim2.new(1, -59, 0, 15), BackgroundTransparency = 1, Text = "", TextColor3 = Color3.fromRGB(255, 205, 100), TextSize = 12, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextStrokeTransparency = 0.6, TextStrokeColor3 = Color3.fromRGB(0, 0, 0)}, f)
+        local cached = thumbs[uid]
+        if cached then
+            av.Image = cached
+            ph.Visible = false
+        elseif uid > 0 then
+            task.spawn(function()
+                local okT, img = pcall(function() return (Players:GetUserThumbnailAsync(uid, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)) end)
+                if okT and type(img) == "string" and img ~= "" then
+                    thumbN += 1
+                    if thumbN > 80 then thumbs = {} thumbN = 1 end
+                    thumbs[uid] = img
+                    if av.Parent then av.Image = img ph.Visible = false end
+                end
+            end)
+        end
+        return {uid = uid, frame = f, sc = sc, nm = nm, tag = tag, edge = edge, fill = fill, hpT = hpT, dmgT = dmgT, seq = 0, exp = 0, dmgV = 0, totV = 0}
+    end
+    local function refreshCard(c)
+        local hum = c.hum
+        if hum and hum.Parent then c.lastHp, c.lastMx = hum.Health, math.max(hum.MaxHealth, 1) end
+        local hp, mx = c.lastHp or 0, c.lastMx or 100
+        local frac = math.clamp(hp / mx, 0, 1)
+        local dead = hp <= 0
+        if c.fill then
+            c.fill.Size = UDim2.fromScale(frac, 1)
+            c.fill.BackgroundColor3 = Color3.fromHSV(frac * 0.33, 0.75, 0.95)
+        end
+        c.hpT.Text = fmt(math.max(hp, 0)) .. "/" .. fmt(mx)
+        c.hpT.Visible = not dead
+        c.dmgT.Text = "Dmg " .. fmt(c.dmgV) .. (HI.ShowTotal ~= false and (" / Total " .. fmt(c.totV)) or "")
+        c.tag.Visible = dead
+        c.edge.BackgroundColor3 = dead and Color3.fromRGB(255, 60, 60) or EDGE
+        c.nm.Size = dead and UDim2.new(1, -134, 0, 15) or UDim2.new(1, -112, 0, 15)
+    end
+    local function showCard(pl, hum, dmg, total)
+        if not ensureGui() then return end
+        place()
+        local uid = pl.UserId
+        local c = cards[uid]
+        if not c then
+            local okB, nc = pcall(buildCard, pl, uid)
+            if not okB or not nc then return end
+            c = nc
+            cards[uid] = c
+        end
+        seq += 1
+        c.hum, c.seq, c.dmgV, c.totV, c.exp = hum, seq, dmg, total, os.clock() + N("ShowFor", 2.5, 0.5, 15)
+        c.frame.LayoutOrder = -seq -- newest on top
+        refreshCard(c)
+        c.sc.Scale = 0.8
+        c.frame.GroupTransparency = 0.5
+        pcall(function()
+            TweenService:Create(c.sc, TweenInfo.new(0.16, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = 1}):Play()
+            TweenService:Create(c.frame, TweenInfo.new(0.12), {GroupTransparency = 0}):Play()
+        end)
+        local n = 0
+        for _ in pairs(cards) do n += 1 end
+        local maxC = math.floor(N("MaxCards", 3, 1, 8))
+        while n > maxC do
+            local oldest
+            for _, x in pairs(cards) do
+                if x ~= c and (not oldest or x.seq < oldest.seq) then oldest = x end
+            end
+            if not oldest then break end
+            removeCard(oldest, true)
+            n -= 1
+        end
+    end
+    local function tickSnd()
+        pcall(function()
+            if not (snd and snd.Parent) then
+                snd = Instance.new("Sound")
+                snd.Name = "JudoHitTick"
+                snd.SoundId = "rbxasset://sounds/switch.wav"
+                snd.Volume = 0.3
+                snd.Parent = game:GetService("SoundService")
+            end
+            snd:Play()
+        end)
+    end
+
+    local function hit(e, dmg, now)
+        local pl = e.pl
+        local uid = pl.UserId
+        local f = fights[uid]
+        if not f or now - f.t > N("ResetAfter", 6, 1, 60) then
+            f = {total = 0, t = now}
+            fights[uid] = f
+        end
+        f.total += dmg
+        f.t = now
+        HI.Hits += 1
+        showCard(pl, e.hum, dmg, f.total)
+        if HI.TickSound == true then tickSnd() end
+    end
+    local function firing(now)
+        return now - lastFire <= N("Window", 0.5, 0.1, 3) or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+    end
+    local function onHealth(e, h)
+        if not HI.On then return end
+        local drop = e.last - h
+        e.last = h
+        if drop <= 0 or drop < N("MinDamage", 1, 0.1, 100) then return end -- healing / tiny change
+        local now = os.clock()
+        if not firing(now) then return end
+        if not (now - e.nearT <= N("Window", 0.5, 0.1, 3) + 0.4) then
+            local _, root = parts(e.pl)
+            if not isNear(e.pl, root) then return end -- not near my aim: someone else's damage
+        end
+        if State.Features.LockOn.IgnoreTeam ~= false then
+            local okT, team = pcall(LockTeamInfo, e.pl)
+            if okT and team then return end
+        end
+        hit(e, drop, now)
+    end
+    -- called when I fire (and while the button is held): connect HealthChanged for targets near my aim
+    local function arm()
+        if not HI.On then return end
+        local me = Players.LocalPlayer
+        local now = os.clock()
+        local list = roster()
+        for i = 1, #list do
+            local pl = list[i]
+            if pl ~= me then
+                local hum, root = parts(pl)
+                if hum and hum.Health > 0 and isNear(pl, root) then
+                    local e = pool[hum]
+                    if e then
+                        e.nearT, e.used = now, now
+                    elseif poolN < 40 then
+                        e = {pl = pl, hum = hum, last = hum.Health, nearT = now, used = now}
+                        e.conn = hum.HealthChanged:Connect(function(h) onHealth(e, h) end)
+                        pool[hum] = e
+                        poolN += 1
+                    end
+                end
+            end
+        end
+    end
+    local function fired()
+        if not HI.On or State.Visible then return end
+        lastFire = os.clock()
+        arm()
+    end
+    local function sweep(now)
+        for h, e in pairs(pool) do
+            if (not h.Parent) or e.pl.Character ~= h.Parent or now - e.used > 20 then
+                pcall(function() e.conn:Disconnect() end)
+                pool[h] = nil
+                poolN -= 1
+            end
+        end
+        local keep = N("ResetAfter", 6, 1, 60) + 10
+        for uid, f in pairs(fights) do
+            if now - f.t > keep then fights[uid] = nil end
+        end
+        local ch = Players.LocalPlayer.Character
+        if ch then
+            for _, t in ipairs(ch:GetChildren()) do
+                if t:IsA("Tool") and not toolConns[t] then toolConns[t] = t.Activated:Connect(fired) end
+            end
+        end
+        for t, cn in pairs(toolConns) do
+            if t.Parent ~= ch then
+                pcall(function() cn:Disconnect() end)
+                toolConns[t] = nil
+            end
+        end
+    end
+    local function step(now, doSweep)
+        if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) and not State.Visible then arm() end -- held fire
+        if doSweep then sweep(now) end
+        if gui then place() end
+        for _, c in pairs(cards) do
+            if now >= c.exp then removeCard(c) else refreshCard(c) end
+        end
+    end
+    local function cleanup()
+        if inputConn then pcall(function() inputConn:Disconnect() end) inputConn = nil end
+        for h, e in pairs(pool) do pcall(function() e.conn:Disconnect() end) pool[h] = nil end
+        poolN = 0
+        for t, cn in pairs(toolConns) do pcall(function() cn:Disconnect() end) toolConns[t] = nil end
+        for k in pairs(cards) do cards[k] = nil end
+        for k in pairs(fights) do fights[k] = nil end
+        if gui then
+            pcall(function() gui:Destroy() end)
+            gui, holder, holderScale = nil, nil, nil
+        end
+        if snd then pcall(function() snd:Destroy() end) snd = nil end
+    end
+
+    function HI.Stop()
+        local was = HI.On == true
+        HI.On = false
+        HI.Gen += 1
+        cleanup()
+        return was
+    end
+    function HI.Toggle(on)
+        if on == nil then on = not HI.On end
+        on = on and true or false
+        if on == (HI.On == true) then return HI.On == true end
+        if not on then HI.Stop() return false end
+        HI.On = true
+        HI.Gen += 1
+        local gen = HI.Gen
+        lastFire = -1e9
+        inputConn = UserInputService.InputBegan:Connect(function(input, gpe)
+            if gpe then return end
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then fired() end
+        end)
+        Notify("Hit indicator ON (client-only: estimated from health drops after your shots, only you see it)")
+        task.spawn(function()
+            local lastSweep = 0
+            while State.Active and HI.On and HI.Gen == gen do
+                task.wait(0.1)
+                if not (State.Active and HI.On and HI.Gen == gen) then break end
+                local now = os.clock()
+                local doSweep = now - lastSweep >= 1
+                if doSweep then lastSweep = now end
+                pcall(step, now, doSweep)
+            end
+            if HI.Gen == gen then HI.On = false cleanup() end -- unload (or an error): this run still owns the cleanup
+        end)
+        return true
+    end
+    -- show a sample card using my own character (needs the indicator on)
+    function HI.Preview()
+        if not HI.On then Notify("Turn the hit indicator on first") return false end
+        local me = Players.LocalPlayer
+        local hum = me.Character and me.Character:FindFirstChildOfClass("Humanoid")
+        if not hum then return false end
+        showCard(me, hum, 12, 36)
+        return true
+    end
+    function HI.TestOn() HI.Toggle(true) return HI.Preview() end
+    function HI.TestOff() HI.Stop() return true end
+end)()
+
 local function StopVisuals()
+    pcall(function() State.Features.HitIndicator.Stop() end)
     pcall(State.Features.LockOn.StopExtras)
     pcall(State.Features.Dummy.Stop)
     pcall(State.Features.Crosshair.Stop)

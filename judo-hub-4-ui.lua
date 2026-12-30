@@ -292,6 +292,7 @@ local function BuildUI()
     }
     ALIASES.safe = "safe noclip level anti void" ALIASES.void = "safe noclip anti void" ALIASES.wall = "safe noclip noclip wall walk wall noclip walk through walls wall only" ALIASES.level = "safe noclip level safety"
     ALIASES.walls = "wall noclip walk through walls wall only" ALIASES.through = "wall noclip walk through walls" ALIASES.only = "wall noclip wall only"
+    ALIASES.hit = "hit indicator hit marker damage" ALIASES.marker = "hit indicator hit marker" ALIASES.damage = "hit indicator damage hit marker" ALIASES.indicator = "hit indicator hit marker"
     ALIASES.horse = "mount fly ride seat vehicle" ALIASES.mount = "mount fly ride horse seat vehicle" ALIASES.ride = "mount fly horse vehicle seat"
     ALIASES.vehicle = "mount fly vehicle seat ride" ALIASES.seat = "mount fly seat ride" ALIASES.horsefly = "mount fly horse"
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
@@ -1383,6 +1384,10 @@ local function BuildUI()
         FEATS[#FEATS + 1] = {"SafeNoclip", "Safe noclip"} -- engine = State.Features.SafeNoclip in part 3; Level + every threshold are saved here
         ONLY.SafeNoclip = {Level = 1, VoidDepth = 1, Grace = 1, HoverHeight = 1, StayOnGround = 1, FlyThroughWalls = 1, DetSpeed = 1, MaxSpeed = 1, DetJump = 1, MaxJump = 1, DetFall = 1, FallBrake = 1, DetStuck = 1, DetRange = 1, MaxRange = 1, DetDamage = 1, AutoOff = 1, OffOnRespawn = 1, NeedGround = 1, ReturnAll = 1, Hud = 1}
         RANGES["SafeNoclip.Level"] = {1, 5, 1} RANGES["SafeNoclip.VoidDepth"] = {10, 300, 5} RANGES["SafeNoclip.Grace"] = {0.2, 3, 0.1} RANGES["SafeNoclip.HoverHeight"] = {3, 8, 0.5}
+        FEATS[#FEATS + 1] = {"HitIndicator", "Hit indicator"}
+        ONLY.HitIndicator = {ShowFor = 1, MinDamage = 1, Window = 1, ResetAfter = 1, MaxCards = 1, ShowTotal = 1, ShowBar = 1, TickSound = 1, OffX = 1, OffY = 1, Scale = 1}
+        RANGES["HitIndicator.ShowFor"] = {0.5, 10, 0.1} RANGES["HitIndicator.MinDamage"] = {0.5, 50, 0.5} RANGES["HitIndicator.Window"] = {0.1, 1.5, 0.05} RANGES["HitIndicator.ResetAfter"] = {1, 30, 1}
+        RANGES["HitIndicator.MaxCards"] = {1, 5, 1} RANGES["HitIndicator.OffX"] = {-400, 400, 5} RANGES["HitIndicator.OffY"] = {-200, 600, 5} RANGES["HitIndicator.Scale"] = {0.7, 1.5, 0.05}
         RANGES["SafeNoclip.MaxSpeed"] = {30, 400, 5} RANGES["SafeNoclip.MaxJump"] = {30, 1000, 10} RANGES["SafeNoclip.FallBrake"] = {20, 200, 5} RANGES["SafeNoclip.MaxRange"] = {500, 20000, 100} RANGES["SafeNoclip.AutoOff"] = {0, 600, 5}
         -- Settings some features only create when they first run: create them now (same defaults as part 3) so they can be shown and saved.
         local SEEDS = {
@@ -2002,6 +2007,41 @@ local function BuildUI()
                 C.enum(sec, "LockOn", "HudSide", "HUD side", C.ENUMS.LockOn.HudSide)
                 C.number(sec, "LockOn", "HudSize", "HUD text size", 10, 20, 1)
                 C.number(sec, "LockOn", "MarkerSecs", "Markers stay for", 2, 30, 1, " s")
+            end
+        end
+
+        do -- HIT INDICATOR (client-only card, top right; default ON unless the owner turned it off)
+            local H = F.HitIndicator
+            if type(H) == "table" and isFn(H.Toggle) then
+                local sec = UI:CreateSection(aimPage, "Hit indicator  -  small card top right: avatar, health, damage  (only you see it)", false)
+                UI:CreateInfo(sec, "Estimated from the victim's health dropping right after your shot - may include damage from other players. Only you see this icon. It is ON by default; switch it off here and it stays off after a reload. Shown near the aim lock target or inside your crosshair FOV.")
+                local obj
+                obj = UI:CreateToggle(sec, "HitIndicator", "Hit indicator  (hit marker: avatar, health, damage dealt)", H.On == true, function(on)
+                    pcall(H.Toggle, on)
+                    obj:Set(H.On == true)
+                    State.Store.hiOff = (H.On ~= true) and true or nil -- a real OFF is remembered; the default is ON
+                    SaveStore()
+                end)
+                C.number(sec, "HitIndicator", "ShowFor", "Hit card: show for", 0.5, 10, 0.1, " s")
+                C.number(sec, "HitIndicator", "MinDamage", "Hit card: minimum health drop", 0.5, 50, 0.5, " hp")
+                C.number(sec, "HitIndicator", "Window", "Hit card: window after my shot", 0.1, 1.5, 0.05, " s")
+                C.number(sec, "HitIndicator", "ResetAfter", "Hit card: reset total after no hits", 1, 30, 1, " s")
+                C.number(sec, "HitIndicator", "MaxCards", "Hit card: max cards", 1, 5, 1)
+                C.bool(sec, "HitIndicator", "ShowTotal", "Hit card: show the fight total", tg("HI_ShowTotal"))
+                C.bool(sec, "HitIndicator", "ShowBar", "Hit card: show the health bar", tg("HI_ShowBar"))
+                C.bool(sec, "HitIndicator", "TickSound", "Hit card: play a tick sound (only you hear it)", tg("HI_TickSound"))
+                C.number(sec, "HitIndicator", "OffX", "Hit card: position X offset", -400, 400, 5, " px")
+                C.number(sec, "HitIndicator", "OffY", "Hit card: position Y offset", -200, 600, 5, " px")
+                C.number(sec, "HitIndicator", "Scale", "Hit card: size (100% = compact)", 0.7, 1.5, 0.05, "x")
+                local pvB = UI:CreateButton(sec, "Show a sample hit card", Config.Colors.Header)
+                table.insert(State.Connections, pvB.MouseButton1Click:Connect(function() pcall(H.Preview) end))
+                -- default ON: start with the hub unless the owner switched it off (a saved OFF stays OFF)
+                task.delay(2.5, function()
+                    if State.Active and not H.On and State.Store.hiOff ~= true then
+                        pcall(H.Toggle, true)
+                        if H.On then obj:Set(true) end
+                    end
+                end)
             end
         end
 
@@ -4205,7 +4245,7 @@ local function BuildUI()
             State.SafeCall("panic", function() StopAll() end)
             if State.FunStopAll then pcall(State.FunStopAll) end
             pcall(function() local LX = State.Features.LockOn if type(LX.StopExtras) == "function" then LX.StopExtras() end end)
-            for _, k in ipairs({"R3_Hud", "R3_Markers", "R3_Spectate", "Pogo", "Stilts", "Moonwalk", "Copycat"}) do
+            for _, k in ipairs({"R3_Hud", "R3_Markers", "R3_Spectate", "HitIndicator", "Pogo", "Stilts", "Moonwalk", "Copycat"}) do
                 if State.Toggles[k] then pcall(function() State.Toggles[k]:Set(false) end) end
             end
             pcall(function() local pn = State.Waypoints and State.Waypoints.Panel if pn then pn.Close() end end) -- close the Waypoint TP panel
@@ -4228,7 +4268,7 @@ local function BuildUI()
         -- first matching rule wins; every word is matched at the START of a word in the lowercase label
         local RULES = {
             {"mixed", {"dodge trainer"}},
-            {"you", {"crosshair", "npc", "practice dumm", "aim ring", "lock sound", "dodge limits", "esp colo", "trigger sound", "esp", "fov", "chams", "tracer", "freecam", "remote spy", "watch values", "spectate", "target list", "markers", "target hud", "dump remotes"}},
+            {"you", {"hit indicator", "crosshair", "npc", "practice dumm", "aim ring", "lock sound", "dodge limits", "esp colo", "trigger sound", "esp", "fov", "chams", "tracer", "freecam", "remote spy", "watch values", "spectate", "target list", "markers", "target hud", "dump remotes"}},
             {"everyone", {"fling", "tornado", "spin", "black hole", "telekinesis", "juggle", "limb", "reanim", "vehicle", "fly", "noclip", "walkspeed", "jump power", "infinite jump", "dodge", "invisib", "teleport", "possess", "corpse", "swarm", "stabiliz", "anti-void", "anti-fling", "safe net", "rescue", "hear test", "loop fire", "auto op", "pogo", "stilts", "moonwalk", "copycat", "hover", "satellite", "conga", "follow", "orbit", "visual combo", "voice"}},
             {"mixed", {"aim", "lock", "trigger"}},
         }

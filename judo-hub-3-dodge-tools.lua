@@ -4823,5 +4823,6 @@ do
         {"Possess", flip(TogglePossess), flip(TogglePossess)},
         {"VisualCombo", flip(ToggleVisualCombo), flip(ToggleVisualCombo)},
         {"FreecamTP", function() State.FreecamTP.TestOn() end, function() State.FreecamTP.TestOff() end},
+        {"HitIndicator", function() State.Features.HitIndicator.TestOn() end, function() State.Features.HitIndicator.TestOff() end},
     }
 end

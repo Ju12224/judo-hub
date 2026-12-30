@@ -2384,7 +2384,7 @@ local function BuildUI()
         local gui = State.Gui
         if type(W) ~= "table" or not page then return end
         UI:CreateInfo(page, "Save a spot, then click it to teleport, hop, glide, rename or delete it. Everyone sees you move.")
-        UI:CreateInfo(page, "Build: Waypoints v4 (route map)")
+        UI:CreateInfo(page, "Build: Waypoints v5 (map scan)")
         local sb = UI:CreateButton(page, "Save waypoint here", Config.Colors.Accent)
         sb.Size, sb.TextSize = UDim2.new(1, -10, 0, 46), 15
         table.insert(State.Connections, sb.MouseButton1Click:Connect(function() W.Save("") end))
@@ -2551,9 +2551,16 @@ local function BuildUI()
         local _, cfg0 = R.Data()
         UI:CreateSlider(body, "Travel speed", 5, 200, cfg0.speed, function(v) R.SetCfg("speed", v) end, function(v) return v .. " st/s" end, true)
         UI:CreateSlider(body, "Hop length", 2, 50, cfg0.hop, function(v) R.SetCfg("hop", v) end, function(v) return v .. " studs" end, true)
+        local scanB = UI:CreateButton(body, "Scan map for key places", Config.Colors.Accent)
+        click(scanB, function() if R.Scanning then R.Stop() else R.Scan() end end)
+        UI:CreateSlider(body, "Scan distance", 200, 3000, R.ScanCfg.Range, function(v) R.ScanCfg.Range = v end, function(v) return v .. " studs" end, true)
         UI:CreateInfo(body, "Points: click the map to add the next one. The box is how many seconds to wait there.")
         local rows = Create("Frame", {Parent = body, Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1})
         Create("UIListLayout", {Parent = rows, Padding = UDim.new(0, 4)})
+        UI:CreateInfo(body, "Key places (yellow on the map): click one to add it to the route.")
+        local krows = Create("Frame", {Parent = body, Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1})
+        Create("UIListLayout", {Parent = krows, Padding = UDim.new(0, 4)})
+        click(UI:CreateButton(body, "Forget key places", Config.Colors.Header), R.ClearKeys)
         local undoB = UI:CreateButton(body, "Remove last point", Config.Colors.Header)
         local clearB = UI:CreateButton(body, "Clear all points", Config.Colors.Danger)
         click(undoB, R.Undo)
@@ -2568,6 +2575,13 @@ local function BuildUI()
 
         local function render()
             for _, ch in ipairs(rows:GetChildren()) do if ch:IsA("Frame") then ch:Destroy() end end
+            for _, ch in ipairs(krows:GetChildren()) do if ch:IsA("TextButton") then ch:Destroy() end end
+            for i, k in ipairs(R.Keys()) do
+                local kb = Create("TextButton", {Parent = krows, Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = Config.Colors.Card, BorderSizePixel = 0, Text = "+  " .. k.n, TextColor3 = Color3.fromRGB(255, 210, 90), TextSize = 12, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left})
+                Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = kb})
+                Create("UIPadding", {PaddingLeft = UDim.new(0, 10), Parent = kb})
+                kb.MouseButton1Click:Connect(function() R.AddKey(i) end)
+            end
             for i, p in ipairs((R.Data())) do
                 local row = Create("Frame", {Parent = rows, Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Config.Colors.Card, BorderSizePixel = 0})
                 Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = row})
@@ -2621,6 +2635,21 @@ local function BuildUI()
                 if M.dots[i] then M.dots[i].Visible = false end
                 if M.lines[i] then M.lines[i].Visible = false end
             end
+            local ks = R.Keys()
+            for i, k in ipairs(ks) do
+                local v = cam:WorldToViewportPoint(Vector3.new(k.x, k.y, k.z))
+                local d = M.keys[i]
+                if not d then
+                    d = dot("", Color3.fromRGB(240, 180, 40), 14)
+                    d.ZIndex = 2
+                    M.keys[i] = d
+                    Create("TextLabel", {Name = "N", Parent = d, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 1, 1), Size = UDim2.fromOffset(160, 16), BackgroundTransparency = 1, TextColor3 = Color3.fromRGB(255, 225, 140), TextStrokeTransparency = 0.2, TextSize = 12, Font = Enum.Font.GothamBold})
+                end
+                d.Visible = v.Z > 0
+                d.Position = UDim2.fromOffset(v.X, v.Y)
+                if d.N.Text ~= k.n then d.N.Text = k.n end
+            end
+            for i = #ks + 1, #M.keys do M.keys[i].Visible = false end
             local _, hrp = GetChar()
             M.me.Visible = hrp ~= nil
             if hrp then
@@ -2658,7 +2687,7 @@ local function BuildUI()
             if State.Features.Freecam.Enabled then pcall(SetFreecam, false) task.wait(0.1) end -- let the freecam loop hand the camera back first
             if W.Panel then W.Panel.Close() end
             open = true
-            M.conns, M.dots, M.lines = {}, {}, {}
+            M.conns, M.dots, M.lines, M.keys = {}, {}, {}, {}
             M.prevType = cam.CameraType ~= Enum.CameraType.Scriptable and cam.CameraType or Enum.CameraType.Custom
             M.wasVisible = State.Visible
             M.h, M.last = 250, nil
@@ -2685,7 +2714,15 @@ local function BuildUI()
             CAS:BindActionAtPriority(BIND .. "Click", function(_, st)
                 if st == Enum.UserInputState.Begin then
                     local loc = UserInputService:GetMouseLocation()
-                    if not overPanel(loc.X, loc.Y) then pcall(R.PlaceFromScreen, loc.X, loc.Y) end
+                    if not overPanel(loc.X, loc.Y) then
+                        local hit, hd = nil, 16 -- a click on a yellow dot adds that place
+                        for i, k in ipairs(R.Keys()) do
+                            local v = cam:WorldToViewportPoint(Vector3.new(k.x, k.y, k.z))
+                            local ds = (Vector2.new(v.X, v.Y) - Vector2.new(loc.X, loc.Y)).Magnitude
+                            if v.Z > 0 and ds < hd then hit, hd = i, ds end
+                        end
+                        if hit then pcall(R.AddKey, hit) else pcall(R.PlaceFromScreen, loc.X, loc.Y) end
+                    end
                 end
                 return Enum.ContextActionResult.Sink
             end, false, 10000, Enum.UserInputType.MouseButton1)
@@ -2724,10 +2761,12 @@ local function BuildUI()
                 status.Text = "Status: " .. R.Status
                 loopB.Text = "Loop (back and forth): " .. (cfg.loop and "ON" or "OFF")
                 stopB.Visible = R.Running
+                scanB.Text = R.Scanning and "Stop scan" or "Scan map for key places"
             end)
         end
         click(ob, openMap)
         click(xb, closeMap)
+        click(UI:CreateButton(page, "Scan map for key places", Config.Colors.Header), function() if R.Scanning then R.Stop() else R.Scan() end end)
         click(UI:CreateButton(page, "Route: Go", Config.Colors.Success), function() R.Start(1) end)
         click(UI:CreateButton(page, "Route: Go back", Config.Colors.Header), function() R.Start(-1) end)
         click(UI:CreateButton(page, "Route: Stop", Config.Colors.Header), function() R.Stop() end)
@@ -3725,7 +3764,7 @@ local function BuildUI()
         local ge = (getgenv and getgenv()) or {}
         local startedAt = tick()
         UI:CreateInfo(pg, "INFO  -  what this hub is running on, whether anything failed to build, and what's new.")
-        UI:CreateInfo(pg, "Build: Waypoints v4 (route map)")
+        UI:CreateInfo(pg, "Build: Waypoints v5 (map scan)")
         local secLive = UI:CreateSection(pg, "Live status", true)
         local live = UI:CreateInfo(secLive, "measuring...")
         local function has(n)

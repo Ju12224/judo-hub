@@ -4497,7 +4497,7 @@ do
         function R.Stop(quiet)
             local was = R.Running
             R.Gen += 1
-            R.Running, R.Target = false, nil
+            R.Running, R.Scanning, R.Target = false, false, nil
             if was then
                 R.Status = "stopped"
                 if not quiet then Notify("Route stopped") end
@@ -4562,7 +4562,7 @@ do
                     else
                         pulled = 0
                         if final then
-                            if p.est then p.y, p.est = round2(goal.Y), nil touch() end -- now the real height is known
+                            if p.est and not p.scan then p.y, p.est = round2(goal.Y), nil touch() end -- now the real height is known
                             return "done"
                         end
                     end
@@ -4623,6 +4623,211 @@ do
                     R.Running, R.Target = false, nil
                     R.Status = why or "stopped"
                     if why == "finished" then Notify("Route finished", "success") elseif why then Notify("Route stopped: " .. why, "error") end
+                end
+            end)
+            return true
+        end
+
+        -- ----- MAP SCAN: finds key places and names them from clues in the game (signs, prompts, model names, spawns). Plain rules, no AI. -----
+        -- A fully loaded map is read from where you stand. If the game streams its map in pieces, your character hops from area to area to load them,
+        -- then comes back. Results: State.Store.mapRoute.keys[PlaceId] = {{x, y, z, n = name}}; stop / Panic / death keep what was found so far.
+        local WORDS = {"shop", "store", "bank", "house", "home", "base", "station", "police", "hospital", "garage", "school", "castle", "tower", "cave", "mine", "farm",
+            "dock", "harbor", "port", "airport", "market", "mall", "hotel", "church", "temple", "arena", "lobby", "camp", "village", "town", "bridge", "prison", "jail",
+            "museum", "factory", "warehouse", "bunker", "lab", "office", "restaurant", "cafe", "bar", "gym", "stadium", "portal", "vault", "cabin", "barn", "stable", "saloon", "sheriff", "island", "safe zone"}
+        local PLAIN = {model = 1, part = 1, meshpart = 1, union = 1, folder = 1, map = 1, group = 1, world = 1, workspace = 1, terrain = 1, handle = 1, main = 1, open = 1, close = 1,
+            interact = 1, use = 1, door = 1, wall = 1, floor = 1, roof = 1, tree = 1, rock = 1, grass = 1, road = 1, light = 1, lamp = 1, textlabel = 1, label = 1, props = 1, misc = 1, assets = 1}
+        R.ScanCfg = {Range = 1000}
+        function R.PrettyName(s)
+            s = tostring(s or ""):gsub("<[^>]->", ""):gsub("[_%-]+", " "):gsub("(%l)(%u)", "%1 %2"):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+            s = (s:gsub("%s%d+$", ""))
+            if #s < 3 or #s > 30 or not s:find("%a%a%a") or PLAIN[s:lower()] then return nil end
+            return s
+        end
+        function R.HasPlaceWord(name) -- whole words only: "Bank" yes, "Bankrupt" no
+            local low = " " .. name:lower():gsub("[^%a]+", " ") .. " "
+            for _, w in ipairs(WORDS) do
+                if low:find(" " .. w .. " ", 1, true) or low:find(" " .. w .. "s ", 1, true) then return true end
+            end
+            return false
+        end
+        -- strongest clues first; one place per ~45 studs, at most 2 places with the same name, 40 in total
+        function R.Cluster(found)
+            table.sort(found, function(a, b) if a.pr ~= b.pr then return a.pr > b.pr end return a.n < b.n end)
+            local out, count = {}, {}
+            for _, f in ipairs(found) do
+                local ok = #out < 40 and (count[f.n] or 0) < 2
+                if ok then
+                    for _, o in ipairs(out) do
+                        if (o.x - f.x) ^ 2 + (o.z - f.z) ^ 2 < 45 * 45 and math.abs(o.y - f.y) < 40 then ok = false break end
+                    end
+                end
+                if ok then
+                    count[f.n] = (count[f.n] or 0) + 1
+                    out[#out + 1] = f
+                end
+            end
+            return out
+        end
+        function R.Keys()
+            R.Data()
+            local t = State.Store.mapRoute
+            if type(t.keys) ~= "table" then t.keys = {} end
+            local key = tostring(game.PlaceId)
+            if type(t.keys[key]) ~= "table" then t.keys[key] = {} end
+            local list = t.keys[key]
+            for i = #list, 1, -1 do if not valid(list[i]) or type(list[i].n) ~= "string" then table.remove(list, i) end end
+            return list
+        end
+        function R.AddKey(i)
+            local k = R.Keys()[i]
+            if k and R.Add(Vector3.new(k.x, k.y, k.z), true) then Notify("Added to route: " .. k.n) return true end
+            return false
+        end
+        function R.ClearKeys()
+            local list = R.Keys()
+            for i = #list, 1, -1 do list[i] = nil end
+            touch()
+        end
+
+        local function posOf(inst)
+            while inst and inst ~= workspace do
+                if inst:IsA("BasePart") then return inst.Position end
+                if inst:IsA("Attachment") then return inst.WorldPosition end
+                if inst:IsA("Model") then return inst:GetPivot().Position end
+                inst = inst.Parent
+            end
+            return nil
+        end
+        local function ownerName(inst) -- nearest parent with a real name
+            local a = inst.Parent
+            for _ = 1, 4 do
+                if not a or a == workspace then return nil end
+                local n = R.PrettyName(a.Name)
+                if n then return n end
+                a = a.Parent
+            end
+            return nil
+        end
+        -- one instance -> {n, x, y, z, pr} or nil
+        local function classify(d)
+            local n, pos, pr
+            if d:IsA("SpawnLocation") then
+                n, pos, pr = "Spawn", d.Position, 5
+            elseif d:IsA("ProximityPrompt") then
+                n, pos, pr = R.PrettyName(d.ObjectText) or ownerName(d), posOf(d.Parent), 3
+                if n and R.HasPlaceWord(n) then pr = 4 end
+            elseif d:IsA("TextLabel") then
+                local sg = d:FindFirstAncestorOfClass("SurfaceGui")
+                if not sg then return nil end
+                n = R.PrettyName(d.Text)
+                if not n then return nil end
+                pos, pr = posOf(sg.Adornee or sg.Parent), R.HasPlaceWord(n) and 6 or 1
+            elseif d:IsA("Model") then
+                n = R.PrettyName(d.Name)
+                if not n or d:FindFirstChildOfClass("Humanoid") then return nil end
+                local cf, sz = d:GetBoundingBox()
+                local foot, word = math.max(sz.X, sz.Z), R.HasPlaceWord(n)
+                if foot > 400 or foot < (word and 8 or 30) then return nil end
+                pos, pr = cf.Position - Vector3.new(0, sz.Y / 2 - 3, 0), word and 5 or 2
+            end
+            if not (n and pos) or not (finite(pos.X) and finite(pos.Y) and finite(pos.Z)) then return nil end
+            local m = d:FindFirstAncestorOfClass("Model")
+            while m do -- nothing that a player wears or carries
+                if Players:GetPlayerFromCharacter(m) then return nil end
+                m = m:FindFirstAncestorOfClass("Model")
+            end
+            return {n = n, x = round2(pos.X), y = round2(pos.Y), z = round2(pos.Z), pr = pr}
+        end
+
+        function R.Scan()
+            local char, hrp = liveChar()
+            if not char then return false end
+            W.Cancel()
+            hrp = select(2, GetChar()) -- Smart hide may just have moved you
+            R.Gen += 1
+            local gen = R.Gen
+            R.Running, R.Scanning, R.Status = true, true, "scan: reading the map"
+            local home = hrp.Position
+            local found, queue, conn = {}, {}, nil
+            local function drain()
+                local q = queue
+                queue = {}
+                for i, d in ipairs(q) do
+                    if d.Parent then
+                        local ok, f = pcall(classify, d)
+                        if ok and f and #found < 5000 then found[#found + 1] = f end
+                    end
+                    if i % 1500 == 0 then RunService.Heartbeat:Wait() if not alive(gen) then return end end
+                end
+            end
+            local function save()
+                local list = R.Keys()
+                local copy = {}
+                for _, f in ipairs(found) do copy[#copy + 1] = f end
+                local best = R.Cluster(copy)
+                for i = #list, 1, -1 do list[i] = nil end
+                for i, f in ipairs(best) do list[i] = {n = f.n, x = f.x, y = f.y, z = f.z} end
+                touch()
+                return #best
+            end
+            local function interesting(d) return d:IsA("Model") or d:IsA("ProximityPrompt") or d:IsA("TextLabel") or d:IsA("SpawnLocation") end
+            local function work()
+                conn = workspace.DescendantAdded:Connect(function(d) if #queue < 60000 and interesting(d) then queue[#queue + 1] = d end end)
+                for _, d in ipairs(workspace:GetDescendants()) do if interesting(d) then queue[#queue + 1] = d end end
+                drain()
+                if not alive(gen) then return nil end
+                save()
+                if not workspace.StreamingEnabled then return "finished" end
+                -- explore outward in 200-stud squares, always to the nearest square next to one that was reached
+                local CELL, MAXC = 200, 90
+                local seen, open, done = {["0,0"] = true}, {}, 0
+                local function neighbours(cx, cz)
+                    for _, o in ipairs({{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) do
+                        local nx, nz = cx + o[1], cz + o[2]
+                        local k = nx .. "," .. nz
+                        if not seen[k] and (nx * nx + nz * nz) * CELL * CELL <= R.ScanCfg.Range ^ 2 then
+                            seen[k] = true
+                            open[#open + 1] = {nx, nz}
+                        end
+                    end
+                end
+                neighbours(0, 0)
+                local clock = {t = os.clock()}
+                while alive(gen) and #open > 0 and done < MAXC do
+                    local _, r = GetChar()
+                    if not r then return WHY.died end
+                    local bi, bd = 1, math.huge
+                    for i, c in ipairs(open) do
+                        local ds = (home.X + c[1] * CELL - r.Position.X) ^ 2 + (home.Z + c[2] * CELL - r.Position.Z) ^ 2
+                        if ds < bd then bi, bd = i, ds end
+                    end
+                    local c = table.remove(open, bi)
+                    done += 1
+                    R.Status = ("scan: area %d, %d place(s) so far"):format(done, #R.Keys())
+                    local res = travel(gen, char, {x = home.X + c[1] * CELL, y = r.Position.Y, z = home.Z + c[2] * CELL, est = true, scan = true}, clock)
+                    if res == "cancelled" then return nil end
+                    if res == "died" or res == "pulled" then return WHY[res] end
+                    if res == "done" then neighbours(c[1], c[2]) end -- "noground" = edge of the map there: don't go further that way
+                    task.wait(0.8) -- let the area load
+                    drain()
+                    if not alive(gen) then return nil end
+                    save()
+                end
+                if alive(gen) then
+                    R.Status = "scan: going back to where you started"
+                    travel(gen, char, {x = home.X, y = home.Y, z = home.Z}, clock)
+                end
+                return alive(gen) and "finished" or nil
+            end
+            task.spawn(function()
+                local ok, why = pcall(work)
+                if conn then conn:Disconnect() end
+                if not ok then warn("[Judo Hub] map scan error: " .. tostring(why)) why = "error (see F9)" end
+                if R.Gen == gen then
+                    R.Running, R.Scanning, R.Target = false, false, nil
+                    local n = #R.Keys()
+                    R.Status = why == "finished" and ("scan done: %d place(s)"):format(n) or ("scan stopped: " .. tostring(why))
+                    Notify(why == "finished" and ("Map scan done: %d place(s) found"):format(n) or ("Map scan stopped: " .. tostring(why)), why == "finished" and "success" or "error")
                 end
             end)
             return true

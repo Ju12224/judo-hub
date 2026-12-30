@@ -2384,7 +2384,7 @@ local function BuildUI()
         local gui = State.Gui
         if type(W) ~= "table" or not page then return end
         UI:CreateInfo(page, "Save a spot, then click it to teleport, hop, glide, rename or delete it. Everyone sees you move.")
-        UI:CreateInfo(page, "Build: Waypoints v5 (map scan)")
+        UI:CreateInfo(page, "Build: Waypoints v6 (live view)")
         local sb = UI:CreateButton(page, "Save waypoint here", Config.Colors.Accent)
         sb.Size, sb.TextSize = UDim2.new(1, -10, 0, 46), 15
         table.insert(State.Connections, sb.MouseButton1Click:Connect(function() W.Save("") end))
@@ -2538,6 +2538,8 @@ local function BuildUI()
 
         local function click(b, fn) table.insert(State.Connections, b.MouseButton1Click:Connect(function() pcall(fn) end)) end
         local status = UI:CreateInfo(body, "")
+        local viewB = UI:CreateButton(body, "View: map from above", Config.Colors.Header)
+        click(viewB, function() M.chase = not M.chase M.follow, M.camCF = true, nil end)
         local goB = UI:CreateButton(body, "Go", Config.Colors.Success)
         local backB = UI:CreateButton(body, "Go back", Config.Colors.Header)
         local stopB = UI:CreateButton(body, "Stop", Config.Colors.Danger)
@@ -2571,7 +2573,7 @@ local function BuildUI()
             clearB.Text = "Click again to clear"
             task.delay(3.1, function() if clearB.Parent and os.clock() - clearAt > 3 then clearB.Text = "Clear all points" end end)
         end)
-        UI:CreateInfo(body, "Drag with right mouse or use WASD to move the map, wheel to zoom, C = back to you. Everyone sees your character travel.")
+        UI:CreateInfo(body, "Drag with right mouse or use WASD to move the map, wheel to zoom, C = follow you again (the map follows you by itself when you press Go). Everyone sees your character travel.")
 
         local function render()
             for _, ch in ipairs(rows:GetChildren()) do if ch:IsA("Frame") then ch:Destroy() end end
@@ -2656,6 +2658,17 @@ local function BuildUI()
                 local v = cam:WorldToViewportPoint(hrp.Position)
                 M.me.Visible = v.Z > 0
                 M.me.Position = UDim2.fromOffset(v.X, v.Y)
+                local tp = R.Running and R.Target and pts[R.Target] -- green line: you -> the point you are heading to
+                local tv = tp and cam:WorldToViewportPoint(Vector3.new(tp.x, tp.y, tp.z))
+                M.now.Visible = tv ~= nil and tv.Z > 0 and v.Z > 0
+                if M.now.Visible then
+                    local dx, dy = tv.X - v.X, tv.Y - v.Y
+                    M.now.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy), 4)
+                    M.now.Position = UDim2.fromOffset((v.X + tv.X) / 2, (v.Y + tv.Y) / 2)
+                    M.now.Rotation = math.deg(math.atan2(dy, dx))
+                end
+            else
+                M.now.Visible = false
             end
         end
         local function overPanel(x, y)
@@ -2691,6 +2704,7 @@ local function BuildUI()
             M.prevType = cam.CameraType ~= Enum.CameraType.Scriptable and cam.CameraType or Enum.CameraType.Custom
             M.wasVisible = State.Visible
             M.h, M.last = 250, nil
+            M.follow, M.chase, M.wasRun, M.back, M.camCF = false, false, false, 22, nil
             local function recenter()
                 local _, hrp = GetChar()
                 M.c = hrp and hrp.Position or cam.CFrame.Position
@@ -2699,6 +2713,7 @@ local function BuildUI()
             M.over = Create("ScreenGui", {Name = BIND, Parent = gui.Parent, ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 45, ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
             M.me = dot("YOU", Color3.fromRGB(60, 180, 90), 34)
             M.me.TextSize = 11
+            M.now = Create("Frame", {Parent = M.over, AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = Color3.fromRGB(60, 220, 110), BorderSizePixel = 0, ZIndex = 2, Visible = false})
             State.SetVisible(false)
             panel.Size = UDim2.fromOffset(300, math.clamp(gui.AbsoluteSize.Y - 24, 260, 620))
             panel.Visible, modal.Modal = true, true
@@ -2708,13 +2723,13 @@ local function BuildUI()
             local K = Enum.KeyCode
             -- your character must not walk or shoot while you use the map: these inputs stop here
             CAS:BindActionAtPriority(BIND .. "Keys", function(_, st, input)
-                if st == Enum.UserInputState.Begin and input.KeyCode == K.C then recenter() end
+                if st == Enum.UserInputState.Begin and input.KeyCode == K.C then recenter() M.follow = true end
                 return Enum.ContextActionResult.Sink
             end, false, 10000, K.W, K.A, K.S, K.D, K.Up, K.Down, K.Left, K.Right, K.Space, K.C)
             CAS:BindActionAtPriority(BIND .. "Click", function(_, st)
                 if st == Enum.UserInputState.Begin then
                     local loc = UserInputService:GetMouseLocation()
-                    if not overPanel(loc.X, loc.Y) then
+                    if not M.chase and not overPanel(loc.X, loc.Y) then
                         local hit, hd = nil, 16 -- a click on a yellow dot adds that place
                         for i, k in ipairs(R.Keys()) do
                             local v = cam:WorldToViewportPoint(Vector3.new(k.x, k.y, k.z))
@@ -2729,7 +2744,8 @@ local function BuildUI()
             table.insert(M.conns, UserInputService.InputChanged:Connect(function(input)
                 if input.UserInputType ~= Enum.UserInputType.MouseWheel then return end
                 local loc = UserInputService:GetMouseLocation()
-                if not overPanel(loc.X, loc.Y) then M.h = math.clamp(M.h * 0.85 ^ input.Position.Z, 40, 3000) end
+                if overPanel(loc.X, loc.Y) then return end
+                if M.chase then M.back = math.clamp(M.back * 0.85 ^ input.Position.Z, 8, 120) else M.h = math.clamp(M.h * 0.85 ^ input.Position.Z, 40, 3000) end
             end))
             table.insert(M.conns, workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function() cam = workspace.CurrentCamera or cam end))
 
@@ -2742,6 +2758,7 @@ local function BuildUI()
                     if M.last then
                         local d = loc - M.last
                         M.c -= Vector3.new(d.X, 0, d.Y) * perPx
+                        if d.Magnitude > 0 then M.follow = false end -- you took over the map
                     end
                     M.last = loc
                 else
@@ -2752,13 +2769,33 @@ local function BuildUI()
                     local mv = Vector3.new(down(K.D, K.Right) - down(K.A, K.Left), 0, down(K.S, K.Down) - down(K.W, K.Up))
                     local fast = UserInputService:IsKeyDown(K.LeftShift) and 2.5 or 1
                     M.c += mv * (M.h * fast * dt)
+                    if mv.Magnitude > 0 then M.follow = false end
                 end
                 cam.CameraType = Enum.CameraType.Scriptable
-                cam.CFrame = CFrame.new(M.c + Vector3.new(0, M.h, 0)) * CFrame.Angles(-math.pi / 2, 0, 0)
+                if R.Running and not M.wasRun then M.follow = true end -- Go / Go back / Scan: start following
+                M.wasRun = R.Running
+                local _, me = GetChar()
+                if me and (M.follow or M.chase) then M.c = M.c:Lerp(me.Position, math.min(1, dt * 6)) end -- smooth, so the hops don't shake the view
+                if M.chase and me then
+                    local look = me.CFrame.LookVector * Vector3.new(1, 0, 1)
+                    look = look.Magnitude > 0.05 and look.Unit or Vector3.new(0, 0, -1)
+                    local want = CFrame.lookAt(M.c - look * M.back + Vector3.new(0, M.back * 0.45, 0), M.c + look * 6)
+                    M.camCF = M.camCF and M.camCF:Lerp(want, math.min(1, dt * 5)) or want
+                    cam.CFrame = M.camCF
+                else
+                    cam.CFrame = CFrame.new(M.c + Vector3.new(0, M.h, 0)) * CFrame.Angles(-math.pi / 2, 0, 0)
+                end
                 draw(cam)
                 if M.rev ~= R.Rev then M.rev = R.Rev render() end
                 local _, cfg = R.Data()
-                status.Text = "Status: " .. R.Status
+                local extra = ""
+                local tp = R.Running and R.Target and (R.Data())[R.Target]
+                if tp and me then
+                    local left = (Vector3.new(tp.x, tp.y, tp.z) - me.Position).Magnitude
+                    if left > 3 then extra = ("\n%d studs left, about %d s"):format(left, math.ceil(left / cfg.speed)) end
+                end
+                status.Text = "Status: " .. R.Status .. extra
+                viewB.Text = M.chase and "View: behind me (click for map)" or "View: map from above (click for behind me)"
                 loopB.Text = "Loop (back and forth): " .. (cfg.loop and "ON" or "OFF")
                 stopB.Visible = R.Running
                 scanB.Text = R.Scanning and "Stop scan" or "Scan map for key places"
@@ -3764,7 +3801,7 @@ local function BuildUI()
         local ge = (getgenv and getgenv()) or {}
         local startedAt = tick()
         UI:CreateInfo(pg, "INFO  -  what this hub is running on, whether anything failed to build, and what's new.")
-        UI:CreateInfo(pg, "Build: Waypoints v5 (map scan)")
+        UI:CreateInfo(pg, "Build: Waypoints v6 (live view)")
         local secLive = UI:CreateSection(pg, "Live status", true)
         local live = UI:CreateInfo(secLive, "measuring...")
         local function has(n)

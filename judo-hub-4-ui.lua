@@ -150,15 +150,16 @@ local function BuildUI()
     local worldPage = CreatePage("World")
     local bodyPage = CreatePage("Body")
     local settPage = CreatePage("Settings")
-    CreatePage("Waypoints") CreatePage("Trolls") CreatePage("Advanced") CreatePage("Diagnostics") CreatePage("TestLab") CreatePage("Guide") -- (reached through State.Pages: no extra locals in this big function)
+    CreatePage("Binds") CreatePage("Waypoints") CreatePage("Trolls") CreatePage("Advanced") CreatePage("Diagnostics") CreatePage("TestLab") CreatePage("Guide") -- (reached through State.Pages: no extra locals in this big function)
 
-    -- NAVIGATION: 6 main categories in the sidebar; each one has its pages as pill tabs along the top.
+    -- NAVIGATION: main categories in the sidebar; each one has its pages as pill tabs along the top.
     local CATS = {
         {"Combat",   {{"Aim", "Aim lock"}, {"Teams", "Teams"}, {"Visuals", "ESP & FOV"}, {"Trigger", "Trigger bot"}, {"Dodge", "Dodge"}}},
         {"Movement", {{"Movement", "Move"}, {"Body", "Body"}, {"Waypoints", "Waypoints"}}},
         {"Players",  {{"Players", "Player list"}, {"Target", "Show on a player"}}},
         {"World",    {{"World", "World"}}},
         {"Trolls",   {{"Trolls", "Trolls"}}},
+        {"Binds",    {{"Binds", "Binds"}}},
         {"Tools",    {{"Favorites", "Favorites"}, {"Testing", "Testing"}, {"TestLab", "Test Lab"}, {"Guide", "Quick start"}}},
         {"Settings", {{"Settings", "Settings"}, {"Appearance", "Appearance"}, {"Advanced", "Advanced"}, {"Diagnostics", "Info"}}},
     }
@@ -293,7 +294,7 @@ local function BuildUI()
     ALIASES.safe = "safe noclip level anti void" ALIASES.void = "safe noclip anti void" ALIASES.wall = "safe noclip noclip wall walk wall noclip walk through walls wall only" ALIASES.level = "safe noclip level safety"
     ALIASES.walls = "wall noclip walk through walls wall only" ALIASES.through = "wall noclip walk through walls" ALIASES.only = "wall noclip wall only"
     ALIASES.hit = "hit indicator hit marker damage" ALIASES.marker = "hit indicator hit marker" ALIASES.damage = "hit indicator damage hit marker" ALIASES.indicator = "hit indicator hit marker"
-    ALIASES.horse = "mount fly ride seat vehicle" ALIASES.mount = "mount fly ride horse seat vehicle" ALIASES.ride = "mount fly horse vehicle seat"
+    ALIASES.horse = "mount fly ride seat vehicle horse noclip" ALIASES.mount = "mount fly ride horse seat vehicle" ALIASES.ride = "mount fly horse vehicle seat"
     ALIASES.vehicle = "mount fly vehicle seat ride" ALIASES.seat = "mount fly seat ride" ALIASES.horsefly = "mount fly horse"
     local searchBox = Create("TextBox", {Name = "Search", Parent = titleBar, Size = UDim2.new(1, -290, 0, 24), Position = UDim2.new(0, 132, 0.5, -13), BackgroundColor3 = Config.Colors.Card, Text = "", PlaceholderText = "Search settings...  (try: aimbot, esp, color, key)", PlaceholderColor3 = Config.Colors.TextDark, TextColor3 = Config.Colors.Text, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left})
     Create("UICorner", {CornerRadius = UDim.new(0, 6), Parent = searchBox})
@@ -635,12 +636,13 @@ local function BuildUI()
         local MFt, Mnt = State.Features.MountFly, State.Mount
         if type(MFt) ~= "table" or type(Mnt) ~= "table" or not Features.ToggleMountFly then return end
         UI:CreateToggle(movePage, "MountFly", "Mount fly (fly a horse / seat / vehicle you are riding)", MFt.On, function(v) Features:ToggleMountFly(v) end)
+        UI:CreateToggle(movePage, "MountNoclip", "Horse noclip (ride or fly your mount through walls)", false, function(v) Features:ToggleMountNoclip(v) end)
         local info = UI:CreateInfo(movePage, "Mounted on: -")
         local own = UI:CreateInfo(movePage, "WASD / joystick + Space up, Shift down (jump is blocked while it flies; turn it off to dismount). Teleports and waypoint glides take your mount with you while 'Move mount with me' is on.")
         task.spawn(function()
             while State.Active and info.Parent do
                 pcall(function()
-                    info.Text = Mnt.Info() .. "   |   Mount fly: " .. tostring(MFt.Status)
+                    info.Text = Mnt.Info() .. "   |   Mount fly: " .. tostring(MFt.Status) .. "   |   Horse noclip: " .. tostring(State.Features.MountNoclip.Status)
                     own.Text = "Network ownership: " .. Mnt.Owner() .. ". The mount only moves for other players if YOUR client owns it; a server-controlled one can snap back."
                 end)
                 task.wait(0.5)
@@ -2802,6 +2804,7 @@ local function BuildUI()
             end)
         end
         click(ob, openMap)
+        W.MapToggle = function() if open then closeMap() else openMap() end end
         click(xb, closeMap)
         click(UI:CreateButton(page, "Scan map for key places", Config.Colors.Header), function() if R.Scanning then R.Stop() else R.Scan() end end)
         click(UI:CreateButton(page, "Route: Go", Config.Colors.Success), function() R.Start(1) end)
@@ -4172,7 +4175,7 @@ local function BuildUI()
             local my = tsToken
             task.delay(0.12, function() if my == tsToken and State.Active then pcall(State.ApplyTextSize, v) StoreSave("ui2", U2, U2_KEYS) end end)
         end, function(v) return v .. "%" end, true)
-        UI:CreateInfo(secAcc, "Text size changes everything already on screen; items created later (new players joining) use normal size until you move the slider again. Keys: Ctrl+F = search, [ and ] (or Ctrl+Left/Right) = previous/next tab, Ctrl+Up/Down = previous/next category, Ctrl+1..6 = categories, Ctrl+M or double-click the title = maximise, " .. tostring(State.UIKey.Name) .. " = hide window (also closes the Setup Assistant).")
+        UI:CreateInfo(secAcc, "Text size changes everything already on screen; items created later (new players joining) use normal size until you move the slider again. Keys: Ctrl+F = search, [ and ] (or Ctrl+Left/Right) = previous/next tab, Ctrl+Up/Down = previous/next category, Ctrl+1..8 = categories, Ctrl+M or double-click the title = maximise, " .. tostring(State.UIKey.Name) .. " = hide window (also closes the Setup Assistant).")
 
         -- Backup: copy every remembered setting as text, paste it back later (or on another account).
         local secBk = UI:CreateSection(appearPage, "Backup  -  export / import settings", false)
@@ -4870,7 +4873,7 @@ local function BuildUI()
         local s3 = UI:CreateSection(pg, "3. Turn something on", true)
         UI:CreateInfo(s3, "- Combat > Aim lock: switch it on, then tune Targeting and Movement below it. ESP & FOV and Trigger bot are pages next to it.\n- Settings > Setup Assistant walks you through the basics. Settings > Profiles saves 3 full setups.\n- The small coloured badges say who can see an effect: EVERYONE, ONLY YOU or MIXED. When unsure, test with ONE friend first.")
         local s4 = UI:CreateSection(pg, "4. Keyboard", false)
-        UI:CreateInfo(s4, "Ctrl+F search   |   [ and ]  or  Ctrl+Left / Ctrl+Right  previous / next page   |   Ctrl+Up / Ctrl+Down  previous / next category   |   Ctrl+1..6  jump to a category   |   Ctrl+M  maximise   |   " .. hide .. "  hide / show the window")
+        UI:CreateInfo(s4, "Ctrl+F search   |   [ and ]  or  Ctrl+Left / Ctrl+Right  previous / next page   |   Ctrl+Up / Ctrl+Down  previous / next category   |   Ctrl+1..8  jump to a category   |   Ctrl+M  maximise   |   " .. hide .. "  hide / show the window")
         local s5 = UI:CreateSection(pg, "5. If something goes wrong", false)
         UI:CreateInfo(s5, "- PANIC stops every running feature.\n- Settings > Info lists UI blocks that failed to build (should say none) and what is running.\n- Tools > Test Lab runs every feature on and off and reports PASS / FAIL you can copy.\n- Settings > Appearance > Reset window size and position fixes a window that went off-screen.\n- Press F9 in Roblox for the full console log. 'Reload hub' restarts the hub.")
         local s6 = UI:CreateSection(pg, "Plain-English glossary", false)
@@ -5141,6 +5144,109 @@ local function BuildUI()
         end)
     end)
 
+    -- ============ BINDS (own sidebar category): one place for every key. Any switch or action can get a key; the keys that already existed are mirrored ============
+    -- Keys are stored by CreateKeybind in State.Store.keys (memory + cloud), so they come back like every other setting.
+    safe("Binds page", function()
+        local page = State.Pages.Binds
+        if not page then return end
+        local F = State.Features
+        local map, rows, B = {}, {}, {T = 0}
+        UI:CreateInfo(page, "Click a key box, then press the key you want. Escape removes the key. The same key switches a feature on and off.")
+        local mine = UI:CreateInfo(page, "")
+        local find = UI:CreateTextBox(page, "find something to bind (fly, aim, route ...)")
+
+        local function refreshMine()
+            B.T = os.clock()
+            local out = {}
+            for text, rec in pairs(State.KeyRows) do
+                if rec.key ~= Enum.KeyCode.Unknown then out[#out + 1] = rec.key.Name .. " = " .. text end
+            end
+            table.sort(out)
+            mine.Text = #out == 0 and "Your keys: none yet" or ("Your keys:  " .. table.concat(out, "   |   "))
+        end
+        State.OnKeysChanged = refreshMine
+        local function addRow(sec, text, hay, def, cb)
+            local kb = UI:CreateKeybind(sec, text, def, cb)
+            rows[#rows + 1] = {frame = kb.Frame, hay = (text .. " " .. (hay or "")):lower()}
+        end
+        local function bindable(sec, text, hay, fire)
+            if map[text] then return end
+            map[text] = {key = Enum.KeyCode.Unknown, fire = fire}
+            addRow(sec, text, hay, Enum.KeyCode.Unknown, function(k) map[text].key = k B.T = os.clock() end)
+        end
+
+        -- copy both lists first: building rows below adds to them
+        local builtIn, switches, byFrame = {}, {}, {}
+        for text, rec in pairs(State.KeyRows) do builtIn[#builtIn + 1] = {text = text, rec = rec} end
+        table.sort(builtIn, function(a, b) return a.text < b.text end)
+        for name, tg in pairs(State.Toggles) do if type(name) == "string" and tg.Frame then byFrame[tg.Frame] = name end end
+        local skip = {Fly = true, Noclip = true, Fling = true, Persist = true} -- the first three already have their own key below
+        for _, e in ipairs(State.Registry or {}) do
+            local name = e.kind == "CreateToggle" and byFrame[e.inst]
+            if name and not skip[name] and not State.IsSettingToggle(name) and not (name:find("^Stab") or name:find("^Dodge") or name:find("^WL") or name:find("^Waypoint") or name:find("^MF_") or name:find("^WN_")) then
+                switches[#switches + 1] = {name = name, label = (e.label:gsub("%s*%(.*$", ""))}
+            end
+        end
+
+        local sAct = UI:CreateSection(page, "Main features and actions", true)
+        -- features whose switch is a button: run the same function and keep that button's text right
+        local function button(label, hay, fn)
+            bindable(sAct, label, hay, function()
+                local on = fn()
+                for _, e in ipairs(State.Registry or {}) do
+                    if e.kind == "CreateButton" and e.label == label and e.inst.Parent then e.inst.Text = label .. ": " .. (on and "ON" or "OFF") end
+                end
+                Notify(label .. (on and " ON" or " OFF"))
+            end)
+        end
+        button("Aim lock", "aimbot assist", ToggleLockOn)
+        button("ESP", "wallhack boxes players", ToggleVisEsp)
+        button("FOV circle", "aim", ToggleFovDraw)
+        button("Trigger bot", "auto fire shoot", ToggleTrigger)
+        button("Projectile dodge", "bullets sidestep", ToggleDodge)
+        button("Invisible", "invisibility ghost hide", ToggleInvis)
+        button("Freecam", "camera fly look", function() SetFreecam(not F.Freecam.Enabled) return F.Freecam.Enabled end)
+        local W = State.Waypoints
+        for _, a in ipairs({
+            {"Panic: stop everything", "off kill emergency", function() if State.PanicNow then State.PanicNow() end end},
+            {"Route: go", "waypoint travel map", function() W.Route.Start(1) end},
+            {"Route: go back", "waypoint travel map reverse", function() W.Route.Start(-1) end},
+            {"Route: stop", "waypoint travel map", function() W.Route.Stop() end},
+            {"Open / close route map", "waypoint points", function() W.MapToggle() end},
+            {"Return to last safe spot", "safe net stuck void", function() State.SafeAPI.Return() end},
+        }) do bindable(sAct, a[1], a[2], a[3]) end
+
+        local sSw = UI:CreateSection(page, "Switches", true)
+        for _, s in ipairs(switches) do
+            bindable(sSw, s.label, s.name, function()
+                local tg = State.Toggles[s.name]
+                if not (tg and type(tg.Callback) == "function") then
+                    for _, e in pairs(State.Toggles) do if tg and e.Frame == tg.Frame and type(e.Callback) == "function" then tg = e end end
+                end
+                if tg and type(tg.Callback) == "function" then -- exactly what a click does
+                    tg.Callback(not tg.Active)
+                    State.RememberSet(s.name, tg.Active, true)
+                end
+            end)
+        end
+        local sOld = UI:CreateSection(page, "Hub, fly, noclip and waypoint keys", true)
+        for _, b in ipairs(builtIn) do addRow(sOld, b.text, "", b.rec.key, b.rec.callback) end
+
+        table.insert(State.Connections, find:GetPropertyChangedSignal("Text"):Connect(function()
+            local q = find.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
+            for _, r in ipairs(rows) do r.frame.Visible = q == "" or r.hay:find(q, 1, true) ~= nil end
+        end))
+        table.insert(State.Connections, UserInputService.InputBegan:Connect(function(input, gpe)
+            if gpe or not State.Active or State.Rebinding or UserInputService:GetFocusedTextBox() then return end
+            if input.UserInputType ~= Enum.UserInputType.Keyboard or input.KeyCode == Enum.KeyCode.Unknown then return end
+            if os.clock() - B.T < 0.4 then return end -- the key you just bound must not fire right away
+            for text, m in pairs(map) do
+                if m.key == input.KeyCode then task.spawn(State.SafeCall, "bind " .. text, m.fire) end
+            end
+        end))
+        refreshMine()
+    end)
+
     safe("late registry pass", function() -- controls added by the blocks above: badges + tooltips too
         if State.AddBadges then State.AddBadges() end
         if State.AddTips then State.AddTips() end
@@ -5210,7 +5316,7 @@ table.insert(State.Connections, UserInputService.InputBegan:Connect(function(inp
     if input.KeyCode == Enum.KeyCode.Unknown then return end -- mouse clicks etc. report Unknown: never match an unbound hotkey
     if State.Visible and not State.Minimized and (UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)) then
         local kc = input.KeyCode
-        local catKeys = {[Enum.KeyCode.One] = 1, [Enum.KeyCode.Two] = 2, [Enum.KeyCode.Three] = 3, [Enum.KeyCode.Four] = 4, [Enum.KeyCode.Five] = 5, [Enum.KeyCode.Six] = 6}
+        local catKeys = {[Enum.KeyCode.One] = 1, [Enum.KeyCode.Two] = 2, [Enum.KeyCode.Three] = 3, [Enum.KeyCode.Four] = 4, [Enum.KeyCode.Five] = 5, [Enum.KeyCode.Six] = 6, [Enum.KeyCode.Seven] = 7, [Enum.KeyCode.Eight] = 8}
         if kc == Enum.KeyCode.F and State.SearchBox then
             task.defer(function() State.SearchBox:CaptureFocus() end)
             return
@@ -5355,6 +5461,7 @@ env.JudoUnload = function()
     -- The __namecall spy hook lives in getgenv and can't be cleanly unhooked; make it inert instead.
     if RemoteFirer and RemoteFirer.Spy then RemoteFirer.Spy.on = false end
     Features:ToggleFly(false)
+    pcall(function() Features:ToggleMountNoclip(false) end) -- walls solid again
     Features:ToggleNoclip(false)
     pcall(function() Features:ToggleSafeNoclip(false) end) -- collisions back, HUD label removed
     Features:ToggleWalkSpeed(false)

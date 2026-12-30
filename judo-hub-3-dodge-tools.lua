@@ -2151,6 +2151,172 @@ do
     end
 end
 
+-- HORSE NOCLIP (toggle "MountNoclip", Features:ToggleMountNoclip, settings in State.Features.MountNoclip). Noclip for whatever you ride (State.Mount).
+-- Riding: walls around the mount become passable for you, while the ground, slopes and anything low enough to step on stay solid, so the mount
+-- never drops through the floor. Terrain stays solid while riding. Flying (Mount fly on): the mount and you pass through everything, terrain too.
+-- Everything is put back when you get off, switch it off, Panic or unload. HONEST: collisions change on your side only. It works when your client
+-- controls the mount (see "Network ownership" on the Move page); a mount the server moves can still be stopped by walls.
+;(function()
+    local N = {On = false, Gen = 0, Range = 5, FloorTol = 2.5, Status = "off"}
+    State.Features.MountNoclip = N
+    local world, own = {}, {} -- part -> true: things this feature made passable
+    local conn, info
+    local op, rp = OverlapParams.new(), RaycastParams.new()
+    op.FilterType, rp.FilterType = Enum.RaycastFilterType.Exclude, Enum.RaycastFilterType.Exclude
+    op.MaxParts, rp.IgnoreWater = 250, true
+
+    local function putBack(tbl)
+        for p in pairs(tbl) do
+            if p.Parent then pcall(function() p.CanCollide = true end) end
+            tbl[p] = nil
+        end
+    end
+    local function halfSize(p) -- half size of the part's upright box
+        local cf, s = p.CFrame, p.Size
+        local r, u, l = cf.RightVector, cf.UpVector, cf.LookVector
+        return (math.abs(r.X) * s.X + math.abs(u.X) * s.Y + math.abs(l.X) * s.Z) / 2,
+            (math.abs(r.Y) * s.X + math.abs(u.Y) * s.Y + math.abs(l.Y) * s.Z) / 2,
+            (math.abs(r.Z) * s.X + math.abs(u.Z) * s.Y + math.abs(l.Z) * s.Z) / 2
+    end
+    -- parts, size and exclusion list of the mount (looked up again every second or when the mount changes)
+    local function mountInfo(r, char)
+        if info and info.root == r.root and info.char == char and os.clock() - info.t < 1 then return info end
+        local parts, seen = {}, {}
+        local function add(p)
+            if p:IsA("BasePart") and not p:IsA("Terrain") and not seen[p] and not p.Anchored then seen[p] = true parts[#parts + 1] = p end
+        end
+        for _, p in ipairs(r.root:GetConnectedParts(true)) do add(p) end
+        add(r.root)
+        local model = r.model
+        if model and model.Parent then
+            local d = model:GetDescendants()
+            if #d < 1500 then for _, p in ipairs(d) do add(p) end end -- also wheels and other hinged pieces
+        end
+        for _, p in ipairs(char:GetDescendants()) do add(p) end
+        info = {root = r.root, char = char, t = os.clock(), parts = parts, ex = {char, table.unpack(parts)}}
+        return info
+    end
+
+    -- pure: is a part with this top (Y), under or beside a mount standing at feetY, ground to stand on?
+    function N.IsFloor(top, feetY, tol) return top - feetY <= tol end
+
+    local function step()
+        local char, hrp, hum = GetChar()
+        local r = State.Mount.Refresh()
+        if not (char and hrp and hum and hum.Health > 0 and r.active and r.root and r.root.Parent) then
+            putBack(world) putBack(own) info = nil
+            N.Status = "waiting: get on your horse"
+            return
+        end
+        local m = mountInfo(r, char)
+        if State.Features.MountFly.On then
+            putBack(world)
+            for _, p in ipairs(m.parts) do
+                if p.Parent and p.CanCollide then own[p] = true p.CanCollide = false end
+            end
+            N.Status = "flying: " .. tostring(r.name) .. " passes through everything"
+            return
+        end
+        putBack(own)
+        local pos = r.root.Position
+        local bottom, reach = pos.Y, 2
+        for _, p in ipairs(m.parts) do
+            if p.Parent and not p:IsDescendantOf(char) then
+                local hx, hy, hz = halfSize(p)
+                local o = p.Position - pos
+                bottom = math.min(bottom, p.Position.Y - hy)
+                reach = math.max(reach, math.abs(o.X) + hx, math.abs(o.Z) + hz)
+            end
+        end
+        reach = math.min(reach, 15)
+        op.FilterDescendantsInstances, rp.FilterDescendantsInstances = m.ex, m.ex
+        -- the ground under and around the mount: always solid. A tilted surface is a slope and may be higher; a flat one must be low enough to step on
+        local floors, feetY = {}, bottom
+        local from = Vector3.new(pos.X, pos.Y + 1, pos.Z)
+        local down = Vector3.new(0, -(pos.Y + 1 - bottom + 8), 0)
+        for i, o in ipairs({Vector3.zero, Vector3.new(reach, 0, 0), Vector3.new(-reach, 0, 0), Vector3.new(0, 0, reach), Vector3.new(0, 0, -reach)}) do
+            local hit = workspace:Raycast(from + o, down, rp)
+            if hit then
+                if i == 1 then feetY = math.min(hit.Position.Y, bottom + 1) end
+                if i == 1 or (hit.Normal.Y > 0.5 and hit.Normal.Y < 0.98) or N.IsFloor(hit.Position.Y, feetY, N.FloorTol) then floors[hit.Instance] = true end
+            end
+        end
+        local speed = r.root.AssemblyLinearVelocity.Magnitude
+        local near, n = {}, 0
+        for _, p in ipairs(workspace:GetPartBoundsInRadius(pos, reach + math.clamp(N.Range, 2, 20) + math.min(speed * 0.1, 15), op)) do
+            if not p:IsA("Terrain") and (world[p] or p.CanCollide) then
+                local _, hy = halfSize(p)
+                local solid = floors[p] or N.IsFloor(p.Position.Y + hy, feetY, N.FloorTol)
+                if not solid and not world[p] then
+                    local mdl = p:FindFirstAncestorOfClass("Model")
+                    solid = mdl ~= nil and mdl:FindFirstChildOfClass("Humanoid") ~= nil -- never other players, NPCs or their mounts
+                end
+                if not solid then
+                    near[p] = true
+                    world[p] = true
+                    p.CanCollide = false
+                    n += 1
+                end
+            end
+        end
+        for p in pairs(world) do
+            if not near[p] then
+                if p.Parent then pcall(function() p.CanCollide = true end) end
+                world[p] = nil
+            end
+        end
+        N.Status = ("riding %s: %d wall part(s) open, ground stays solid"):format(tostring(r.name), n)
+    end
+
+    function Features:ToggleMountNoclip(val)
+        val = val and true or false
+        if val == N.On then SyncToggle("MountNoclip", val) return end
+        N.On = val
+        N.Gen += 1
+        local gen = N.Gen
+        if conn then conn:Disconnect() conn = nil end
+        if val then
+            N.Status = "starting"
+            local errs = 0
+            conn = RunService.Stepped:Connect(function()
+                if N.Gen ~= gen then return end
+                if not State.Active then Features:ToggleMountNoclip(false) return end
+                local ok, err = pcall(step)
+                if ok then errs = 0 return end
+                errs += 1
+                if errs == 1 then warn("[Judo Hub] Horse noclip error: " .. tostring(err)) end
+                if errs >= 30 then
+                    Notify("Horse noclip turned off (internal error, see F9)", "error")
+                    Features:ToggleMountNoclip(false)
+                end
+            end)
+            Notify(State.Mount.Active() and "Horse noclip ON" or "Horse noclip ON: starts when you get on your horse")
+        else
+            local last = info
+            putBack(world) putBack(own)
+            info = nil
+            N.Status = "off"
+            pcall(function() -- switched off inside a wall: lift you and the mount out
+                local _, hrp = GetChar()
+                if not (last and hrp and State.Mount.Active() and last.root.Parent) then return end
+                op.FilterDescendantsInstances = last.ex
+                local function blocked(up)
+                    for _, p in ipairs(workspace:GetPartBoundsInBox(hrp.CFrame + Vector3.new(0, up, 0), Vector3.new(2.4, 4, 2.4), op)) do
+                        if p.CanCollide then return true end
+                    end
+                    return false
+                end
+                if not blocked(0) then return end
+                for i = 1, 40 do
+                    if not blocked(i * 3) then State.Mount.Pivot(hrp.CFrame + Vector3.new(0, i * 3, 0)) return end
+                end
+            end)
+            Notify("Horse noclip off")
+        end
+        SyncToggle("MountNoclip", val)
+    end
+end)()
+
 -- SAFE NOCLIP (toggle "SafeNoclip", Features:ToggleSafeNoclip, settings in State.Features.SafeNoclip, API State.SafeNoclipAPI).
 -- Noclip like the plain one (CanCollide off on your character parts, restored exactly on off) PLUS safety checks every Heartbeat (Gen-guarded, pcall'd):
 --   GROUND: a downward ray (ignores your body, non-solid and >90% transparent parts, players, roofs above your chest) + a ground memory (last spot you
@@ -2895,6 +3061,7 @@ local function StopAll()
     stop(function() FollowX.On = false FollowX.Gen += 1 FollowX.Status = "off" end)
     stop(function() Stabilizer.On = false Stabilizer.Gen += 1 end)
     stop(function() if Features.ToggleSmartHide then Features:ToggleSmartHide(false) end end) -- smart hide: body back, camera back
+    stop(function() if Features.ToggleMountNoclip then Features:ToggleMountNoclip(false) end end) -- horse noclip: walls solid again
     stop(function() if Features.ToggleWallNoclip then Features:ToggleWallNoclip(false) end end) -- wall noclip: parts solid again
     stop(function() if Features.ToggleSafeNoclip then Features:ToggleSafeNoclip(false) end end) -- safe noclip: collisions back, HUD removed
     stop(function() local ft = State.FreecamTP if ft and ft.On then ft.Stop(true) end end) -- Freecam TP mode (markers + HUD)
@@ -5487,6 +5654,7 @@ do
     genv.JudoState = State
     genv.JudoTests = {
         {"Fly", function() F:ToggleFly(true) end, function() F:ToggleFly(false) end},
+        {"MountNoclip", function() Features:ToggleMountNoclip(true) end, function() Features:ToggleMountNoclip(false) end},
         {"MountFly", function()
             if not State.Mount.Active() then SessionNote("MountFly test: skipped (not mounted)") Notify("MountFly test skipped: sit on a mount first") return end
             F:ToggleMountFly(true)

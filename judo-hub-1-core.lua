@@ -1264,15 +1264,28 @@ function UI:CreateKeybind(parent, text, default, callback)
         button.Text = keyName(current)
         finish()
     end
+    -- State.KeyRows[name] = {key, callback, shows}: the same key can be shown in two places (its own page and the Binds page)
+    State.KeyRows = State.KeyRows or {}
+    local rec = State.KeyRows[text]
+    if not rec then rec = {key = default, shows = {}} State.KeyRows[text] = rec end
+    rec.key, rec.callback = default, rec.callback or callback
+    rec.shows[#rec.shows + 1] = function(k) current = k button.Text = keyName(k) end
     local function assign(key) -- key == nil means "unbind"
         current = key or Enum.KeyCode.Unknown
-        button.Text = keyName(current)
         finish()
+        rec.key = current
+        for _, show in ipairs(rec.shows) do show(current) end
+        if current ~= Enum.KeyCode.Unknown then
+            for other, o in pairs(State.KeyRows) do
+                if other ~= text and o.key == current then Notify(current.Name .. " is also used by: " .. other .. " (both will react)") end
+            end
+        end
         if callback then State.SafeCall("keybind " .. text, callback, current) end
         local ks = State.Store.keys
         if type(ks) ~= "table" then ks = {} State.Store.keys = ks end
         ks[text] = current.Name
         SaveStore()
+        if State.OnKeysChanged then pcall(State.OnKeysChanged) end
     end
 
     table.insert(State.Connections, button.MouseButton1Click:Connect(function()
@@ -1290,7 +1303,7 @@ function UI:CreateKeybind(parent, text, default, callback)
         task.delay(10, function() if capturing and token == my then cancel() end end)
     end))
     if loadedKey and callback then State.SafeCall("keybind " .. text, callback, default) end -- apply the remembered key
-    return {Frame = row, Set = function(k) current = k or Enum.KeyCode.Unknown button.Text = keyName(current) end}
+    return {Frame = row, Set = function(k) current = k or Enum.KeyCode.Unknown rec.key = current for _, show in ipairs(rec.shows) do show(current) end end}
 end
 
 -- A plain full-width button. Returns the TextButton so the caller can wire .MouseButton1Click. Optional 4th arg = tooltip.

@@ -2894,6 +2894,7 @@ local function StopAll()
     stop(function() F.BlackHole.On = false F.BlackHole.Gen += 1 end)
     stop(function() FollowX.On = false FollowX.Gen += 1 FollowX.Status = "off" end)
     stop(function() Stabilizer.On = false Stabilizer.Gen += 1 end)
+    stop(function() if Features.ToggleSmartHide then Features:ToggleSmartHide(false) end end) -- smart hide: body back, camera back
     stop(function() if Features.ToggleWallNoclip then Features:ToggleWallNoclip(false) end end) -- wall noclip: parts solid again
     stop(function() if Features.ToggleSafeNoclip then Features:ToggleSafeNoclip(false) end end) -- safe noclip: collisions back, HUD removed
     stop(function() local ft = State.FreecamTP if ft and ft.On then ft.Stop(true) end end) -- Freecam TP mode (markers + HUD)
@@ -2901,7 +2902,8 @@ local function StopAll()
     stop(function() SessionNote("PANIC: all loops stopped") end)
     stop(StopLockOn) stop(StopLockEsp) stop(StopTeamScan) stop(StopVisuals) stop(StopDodge) stop(StopInvis)
     stop(function() if F.Freecam and F.Freecam.Enabled and SetFreecam then SetFreecam(false) end end) -- give the camera back too
-    stop(function() local w = State.Waypoints if w and w.Cancel then w.Cancel() end end) -- waypoint glide
+    stop(function() local w = State.Waypoints if w and w.MapClose then w.MapClose() end end) -- route map: camera and keys back
+    stop(function() local w = State.Waypoints if w and w.Cancel then w.Cancel() end end) -- waypoint glide / chain / route
     stop(function() if Features.ToggleMountFly then Features:ToggleMountFly(false) end end) -- mount fly
     stop(function() local sn = State.SafeNet if sn and sn.Enabled then sn.Check(true) end end) -- if a stopped feature left you in the void / a wall, put you back
     Notify(("Panic: stopped all troll loops (%d steps)"):format(n))
@@ -3645,6 +3647,7 @@ do
 
     function W.Cancel()
         W.Gen += 1 W.Gliding = false
+        if W.RouteStop then pcall(W.RouteStop, true) end
         if W.ChainStop then pcall(W.ChainStop, true) end -- Panic / StopAll / a new teleport also end a running Waypoint TP chain
     end
 
@@ -4362,6 +4365,270 @@ do
     end)()
 
 
+    -- ===== ROUTE MAP: points placed on a top-down map (UI: part 4), travelled in small ground hops at a set speed; Go / Go back / Loop (back and forth) =====
+    -- State.Store.mapRoute = {cfg = {speed, hop, loop}, places = {[PlaceId] = {{x, y, z, w = wait seconds, est = height was guessed}}}}
+    -- Speed is a real average: a hop of L studs is always followed by L / speed seconds. One mover at a time; Panic / W.Cancel / death end it.
+    -- API: W.Route .Data/.Add/.PlaceFromScreen/.Remove/.Undo/.Clear/.SetWait/.SetCfg/.Pick/.Start(1 | -1)/.Stop
+    ;(function()
+        local R = {Gen = 0, Running = false, Status = "idle", Rev = 0, MaxPoints = 30, Dir = 1, Target = nil}
+        W.Route = R
+        local function num(v, lo, hi, def)
+            if type(v) ~= "number" or v ~= v then v = def end
+            return math.clamp(v, lo, hi)
+        end
+        function R.Data()
+            local s = State.Store
+            if type(s.mapRoute) ~= "table" then s.mapRoute = {} end
+            local t = s.mapRoute
+            if type(t.cfg) ~= "table" then t.cfg = {} end
+            if type(t.places) ~= "table" then t.places = {} end
+            t.cfg.speed = num(t.cfg.speed, 5, 200, 40)
+            t.cfg.hop = num(t.cfg.hop, 2, 50, 10)
+            t.cfg.loop = t.cfg.loop == true
+            local key = tostring(game.PlaceId)
+            if type(t.places[key]) ~= "table" then t.places[key] = {} end
+            local pts = t.places[key]
+            for i = #pts, 1, -1 do
+                if not valid(pts[i]) then table.remove(pts, i) else pts[i].w = num(pts[i].w, 0, 600, 2) end
+            end
+            return pts, t.cfg
+        end
+        local function touch() R.Rev += 1 SaveStore() end
+        function R.Add(pos, est)
+            local pts = R.Data()
+            if #pts >= R.MaxPoints then Notify("Route: max " .. R.MaxPoints .. " points", "error") return false end
+            pts[#pts + 1] = {x = round2(pos.X), y = round2(pos.Y), z = round2(pos.Z), w = 2, est = est and true or nil}
+            touch()
+            return true
+        end
+        function R.Remove(i)
+            local pts = R.Data()
+            if not pts[i] then return end
+            if R.Running then R.Stop() end -- the numbers shift: don't walk to the wrong point
+            table.remove(pts, i)
+            touch()
+        end
+        function R.Undo() local pts = R.Data() R.Remove(#pts) end
+        function R.Clear()
+            local pts = R.Data()
+            if R.Running then R.Stop() end
+            for i = #pts, 1, -1 do pts[i] = nil end
+            touch()
+        end
+        function R.SetWait(i, secs)
+            local pts = R.Data()
+            if pts[i] then pts[i].w = num(secs, 0, 600, pts[i].w) touch() end
+        end
+        function R.SetCfg(k, v)
+            local _, cfg = R.Data()
+            cfg[k] = v
+            SaveStore()
+        end
+
+        -- a click on the map: the first solid thing under that pixel. Nothing loaded there: keep x / z, guess the height, find the ground on arrival
+        function R.PlaceFromScreen(x, y)
+            local cam = workspace.CurrentCamera
+            if not cam then return false end
+            local ray = cam:ViewportPointToRay(x, y)
+            local o, d = ray.Origin, ray.Direction.Unit
+            local ch, hrp = GetChar()
+            local ex = ch and {ch} or {}
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            for _ = 1, 20 do
+                rp.FilterDescendantsInstances = ex
+                local res = workspace:Raycast(o, d * 6000, rp)
+                if not res then break end
+                local inst = res.Instance
+                local m = inst:FindFirstAncestorOfClass("Model")
+                if inst:IsA("Terrain") or (inst.CanCollide and inst.Transparency <= 0.9 and not (m and m:FindFirstChildOfClass("Humanoid"))) then
+                    local gp = W.Ground(nil, res.Position + Vector3.new(0, 1, 0), res.Position.Y + 3, nil, nil, 30)
+                    return R.Add(gp or (res.Position + Vector3.new(0, 3, 0)), false)
+                end
+                ex[#ex + 1] = inst
+            end
+            local pts = R.Data()
+            local last = pts[#pts]
+            local py = last and last.y or (hrp and hrp.Position.Y) or 0
+            if math.abs(d.Y) < 0.05 then return false end
+            local t = (py - o.Y) / d.Y
+            if t <= 0 then return false end
+            if R.Add(o + d * t, true) then
+                Notify("That area isn't loaded for you yet. The point is saved and finds the ground when you get there")
+                return true
+            end
+            return false
+        end
+
+        -- which point comes first from where you stand. dir 1 = Go, -1 = Go back. Pure (plain numbers only). Returns index, direction or nil, reason
+        function R.Pick(pts, x, y, z, dir, loop)
+            local n = #pts
+            if n == 0 then return nil, "place a point on the map first" end
+            local function far(p) return math.sqrt((p.x - x) ^ 2 + (p.y - y) ^ 2 + (p.z - z) ^ 2) end
+            if n == 1 then return 1, dir end
+            local bi, bd = 1, math.huge
+            for i = 1, n - 1 do
+                local a, b = pts[i], pts[i + 1]
+                local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
+                local l2 = dx * dx + dy * dy + dz * dz
+                local t = l2 > 0 and math.clamp(((x - a.x) * dx + (y - a.y) * dy + (z - a.z) * dz) / l2, 0, 1) or 0
+                local ds = far({x = a.x + dx * t, y = a.y + dy * t, z = a.z + dz * t})
+                if ds < bd then bi, bd = i, ds end
+            end
+            if bd > 60 then -- not on the route: Go starts at point 1, Go back joins at the nearest point
+                if dir > 0 then return 1, 1 end
+                local ni, nd = 1, math.huge
+                for i, p in ipairs(pts) do local f = far(p) if f < nd then ni, nd = i, f end end
+                return ni, -1
+            end
+            if dir > 0 then
+                if far(pts[bi + 1]) > 6 then return bi + 1, 1 end
+                if bi + 2 <= n then return bi + 2, 1 end
+                if loop then return n - 1, -1 end
+                return 1, 1 -- at the end already: start over from point 1
+            end
+            if far(pts[bi]) > 6 then return bi, -1 end
+            if bi > 1 then return bi - 1, -1 end
+            if loop then return 2, 1 end
+            return nil, "you are already at point 1"
+        end
+
+        local function alive(gen) return State.Active and R.Gen == gen end
+        function R.Stop(quiet)
+            local was = R.Running
+            R.Gen += 1
+            R.Running, R.Target = false, nil
+            if was then
+                R.Status = "stopped"
+                if not quiet then Notify("Route stopped") end
+            end
+        end
+        W.RouteStop = R.Stop
+        local function stream(pos) -- ask the game to load that area (only matters in games that load the map in pieces)
+            task.spawn(function() pcall(function() Players.LocalPlayer:RequestStreamAroundAsync(pos, 5) end) end)
+        end
+
+        -- travel to one point; returns "done" | "cancelled" | "died" | "noground" | "pulled"
+        local function travel(gen, char, p, clock)
+            stream(Vector3.new(p.x, p.y, p.z))
+            local pulled, waited = 0, 0
+            for _ = 1, 50000 do
+                if not alive(gen) then return "cancelled" end
+                local c, r, h = GetChar()
+                if c ~= char or not (r and r.Parent and h) or h.Health <= 0 then return "died" end
+                local _, cfg = R.Data()
+                local cur = r.Position
+                local flat = Vector3.new(p.x - cur.X, 0, p.z - cur.Z)
+                local rem = flat.Magnitude
+                if rem < 1.5 and math.abs(p.y - cur.Y) < 5 then return "done" end
+                local dir = rem > 0.01 and flat.Unit or nil
+                local step = math.max(cfg.hop, cfg.speed / 20) -- high speeds need longer hops: about 20 hops a second at most
+                local goal, final = nil, false
+                if rem <= step or not dir then
+                    final = true
+                    goal = W.Ground(char, Vector3.new(p.x, p.y, p.z), p.y, nil, nil, 60)
+                    if not goal and p.est then goal = W.Ground(char, Vector3.new(p.x, cur.Y, p.z), cur.Y, nil, nil, 500) end
+                    if not goal and not p.est then goal = Vector3.new(p.x, p.y, p.z) end
+                else
+                    for o = 0, 200, 8 do -- a gap or void: look further ahead for the next ground
+                        local len = math.min(step + o, rem)
+                        goal = W.Ground(char, cur + dir * len, cur.Y, nil, nil, 300)
+                        if goal or len >= rem then break end
+                    end
+                end
+                if not goal then
+                    if waited >= 6 then return "noground" end
+                    if waited == 0 then stream(cur + (dir or Vector3.zero) * step) end
+                    waited += 0.5
+                    R.Status = "waiting for the map to load"
+                    task.wait(0.5)
+                else
+                    waited = 0
+                    local hopLen = (goal - cur).Magnitude
+                    local face = dir or r.CFrame.LookVector * Vector3.new(1, 0, 1)
+                    local cf = face.Magnitude > 0.01 and CFrame.lookAt(goal, goal + face) or CFrame.new(goal)
+                    local okP = pcall(function()
+                        State.Mount.Pivot(cf)
+                        r.AssemblyLinearVelocity = Vector3.zero
+                        r.AssemblyAngularVelocity = Vector3.zero
+                    end)
+                    if not okP then return "died" end
+                    clock.t = math.max(clock.t, os.clock() - 0.03) + hopLen / cfg.speed
+                    repeat RunService.Heartbeat:Wait() until not alive(gen) or os.clock() >= clock.t
+                    if not alive(gen) then return "cancelled" end
+                    if r.Parent and (r.Position - goal).Magnitude > math.max(15, hopLen * 0.7) then
+                        pulled += 1
+                        if pulled >= 5 then return "pulled" end
+                    else
+                        pulled = 0
+                        if final then
+                            if p.est then p.y, p.est = round2(goal.Y), nil touch() end -- now the real height is known
+                            return "done"
+                        end
+                    end
+                end
+            end
+            return "cancelled"
+        end
+
+        local WHY = {died = "you died or respawned", noground = "no ground within 200 studs ahead", pulled = "the game keeps pulling you back, try a lower speed"}
+        local function run(gen, char, target, dir)
+            local clock = {t = os.clock()}
+            while alive(gen) do
+                local pts = R.Data()
+                local p = pts[target]
+                if not p then return "that point is gone" end
+                R.Target, R.Dir = target, dir
+                R.Status = ("%s point %d of %d"):format(dir > 0 and "going to" or "going back to", target, #pts)
+                local res = travel(gen, char, p, clock)
+                if res == "cancelled" then return nil end
+                if res ~= "done" then return WHY[res] or res end
+                local _, cfg = R.Data()
+                local n = #pts
+                local nxt = target + dir
+                if nxt < 1 or nxt > n then
+                    if not (cfg.loop and n > 1) then return "finished" end
+                    dir = -dir
+                    nxt = target + dir
+                end
+                local t0 = os.clock()
+                while alive(gen) do -- the wait at this point (read live, so you can change it while it runs)
+                    local rem = (p.w or 0) - (os.clock() - t0)
+                    if rem <= 0 then break end
+                    R.Status = ("point %d: waiting %.1f s"):format(target, rem)
+                    local _, _, h = GetChar()
+                    if not h or h.Health <= 0 then return WHY.died end
+                    task.wait(0.1)
+                end
+                target = nxt
+            end
+            return nil
+        end
+        function R.Start(dir)
+            local pts, cfg = R.Data()
+            local char, hrp = liveChar()
+            if not char then return false end
+            local pos = hrp.Position
+            local target, d = R.Pick(pts, pos.X, pos.Y, pos.Z, dir, cfg.loop)
+            if not target then R.Status = d Notify("Route: " .. d) return false end
+            W.Cancel() -- one mover at a time (this also ends the current run)
+            R.Gen += 1
+            local gen = R.Gen
+            R.Running = true
+            W.Prev = hrp.CFrame
+            task.spawn(function()
+                local ok, why = pcall(run, gen, char, target, d)
+                if not ok then warn("[Judo Hub] route error: " .. tostring(why)) why = "error (see F9)" end
+                if R.Gen == gen then
+                    R.Running, R.Target = false, nil
+                    R.Status = why or "stopped"
+                    if why == "finished" then Notify("Route finished", "success") elseif why then Notify("Route stopped: " .. why, "error") end
+                end
+            end)
+            return true
+        end
+    end)()
+
     -- auto-save on death (default off): the root is still there when Died fires
     local function hookChar(char)
         task.spawn(function()
@@ -4395,6 +4662,269 @@ do
         elseif k == K.Chain then pcall(function() if W.Chain then W.Chain.Toggle() end end) end
     end))
 end
+
+-- SMART HIDE (toggle "SmartHide", Features:ToggleSmartHide, settings in State.Features.SmartHide): you steer a marker with the normal movement keys and the
+-- camera follows it; your REAL body noclips along and stays inside the best cover near the marker (walls, mountains, the ground under it).
+-- Spots are scored by how much of the body is inside something solid and how many players have a clear line to it from their head.
+-- HONEST: nothing about your looks changes. Others can still see you while you cross open air, when there is no cover, or if their camera is inside / below
+-- the cover. The game sees your real body's position, so hits and pickups work from there, not from the marker. The marker is only on your screen.
+;(function()
+    local H = {On = false, Gen = 0, Radius = 25, Speed = 60, Status = "off", Hidden = false}
+    State.Features.SmartHide = H
+    StoreLoad("smartHide", H, {"Radius", "Speed"})
+    if H.Radius ~= H.Radius then H.Radius = 25 end
+    if H.Speed ~= H.Speed then H.Speed = 60 end
+    H.Radius, H.Speed = math.clamp(H.Radius, 8, 60), math.clamp(H.Speed, 16, 200)
+    H.SaveCfg = function() StoreSave("smartHide", H, {"Radius", "Speed"}) end
+    local V, target, targetScore, marker, conn, hadNoclip, moving, lastChar
+    local BODY = {Vector3.new(0, 0, 0), Vector3.new(0, 2.2, 0), Vector3.new(0, -2.7, 0), Vector3.new(1.4, 0, 0), Vector3.new(-1.4, 0, 0), Vector3.new(0, 0, 1.2), Vector3.new(0, 0, -1.2)}
+    local op, rp = OverlapParams.new(), RaycastParams.new()
+    op.FilterType, rp.FilterType = Enum.RaycastFilterType.Exclude, Enum.RaycastFilterType.Exclude
+    rp.IgnoreWater = true
+
+    -- pure: higher = better. buried 0..1, seen = players with a clear view, dist = studs from the marker
+    function H.Score(buried, seen, dist)
+        return buried * 100 - seen * 120 - dist * 1.2
+    end
+
+    local function characters()
+        local list, heads = {}, {}
+        for _, pl in ipairs(Players:GetPlayers()) do
+            local ch = pl.Character
+            if ch then
+                list[#list + 1] = ch
+                local hum, head = ch:FindFirstChildOfClass("Humanoid"), ch:FindFirstChild("Head")
+                if pl ~= Players.LocalPlayer and head and hum and hum.Health > 0 then heads[#heads + 1] = head.Position end
+            end
+        end
+        return list, heads
+    end
+    -- terrain around a point, read once per search: returns solid(p)
+    local function terrainTest(center, r)
+        local ok, mats, occ, origin = pcall(function()
+            local v = Vector3.new(r, r, r)
+            local reg = Region3.new(center - v, center + v):ExpandToGrid(4)
+            local m, o = workspace.Terrain:ReadVoxels(reg, 4)
+            return m, o, reg.CFrame.Position - reg.Size / 2
+        end)
+        if not ok or not occ then return function() return false end end
+        return function(p)
+            local q = (p - origin) / 4
+            local x, y, z = math.floor(q.X) + 1, math.floor(q.Y) + 1, math.floor(q.Z) + 1
+            local cx, mx = occ[x], mats[x]
+            local cy, my = cx and cx[y], mx and mx[y]
+            local o = cy and cy[z]
+            return o ~= nil and o >= 0.6 and my[z] ~= Enum.Material.Water and my[z] ~= Enum.Material.Air
+        end
+    end
+    local function inPart(p)
+        for _, part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(p), Vector3.new(0.2, 0.2, 0.2), op)) do
+            if part.Transparency < 0.1 and not part:IsA("Terrain") then return true end
+        end
+        return false
+    end
+    -- can someone at `eye` see `p`? See-through things don't count as cover
+    local function sees(eye, p)
+        local from = eye
+        for _ = 1, 6 do
+            local d = p - from
+            if d.Magnitude < 0.2 then return true end
+            local res = workspace:Raycast(from, d, rp)
+            if not res then return true end
+            if res.Instance:IsA("Terrain") or res.Instance.Transparency < 0.1 then return false end
+            from = res.Position + d.Unit * 0.2
+        end
+        return true
+    end
+
+    local function evaluate(spot, solid, heads, needBuried)
+        local n = 0
+        for i, off in ipairs(BODY) do
+            local p = spot + off
+            if solid(p) or inPart(p) then n += 1 elseif i == 1 and needBuried then return nil end -- the middle is in the open: not a hiding spot
+        end
+        return n / #BODY
+    end
+    local function countSeen(spot, heads)
+        local n = 0
+        for _, eye in ipairs(heads) do
+            if (eye - spot).Magnitude < 1500 and (sees(eye, spot + BODY[2]) or sees(eye, spot) or sees(eye, spot + BODY[3])) then n += 1 end
+        end
+        return n
+    end
+
+    local function search()
+        local chars, heads = characters()
+        op.FilterDescendantsInstances, rp.FilterDescendantsInstances = chars, chars
+        local solid = terrainTest(V, H.Radius + 12)
+        local floorY = State.FallY() + 100 -- never near the void (plain Noclip pulls you back below FallY + 80)
+        local list = {}
+        local function try(off, needBuried)
+            local spot = V + off
+            if spot.Y < floorY then return end
+            local b = evaluate(spot, solid, heads, needBuried)
+            if b then list[#list + 1] = {spot = spot, buried = b, dist = off.Magnitude} end
+        end
+        try(Vector3.zero, false)
+        try(Vector3.new(0, -6.5, 0), false)
+        try(Vector3.new(0, -10, 0), true)
+        for _, k in ipairs({0.2, 0.4, 0.7, 1}) do
+            for a = 0, 7 do
+                local ang = a * math.pi / 4 + k
+                local x, z = math.cos(ang) * H.Radius * k, math.sin(ang) * H.Radius * k
+                try(Vector3.new(x, 0, z), true)
+                try(Vector3.new(x, -6.5, z), true)
+                try(Vector3.new(x, 7, z), true)
+            end
+        end
+        if target and (target - V).Magnitude <= H.Radius + 4 then -- the spot you are in keeps a small bonus, so you don't jitter between equal ones
+            local b = evaluate(target, solid, heads, false)
+            list[#list + 1] = {spot = target, buried = b, dist = math.max((target - V).Magnitude - 8, 0)}
+        end
+        table.sort(list, function(a, b) return H.Score(a.buried, 0, a.dist) > H.Score(b.buried, 0, b.dist) end)
+        local best, bestS
+        for i, c in ipairs(list) do
+            if i > 10 then break end -- the sight check is the expensive part: only the most promising spots
+            c.seen = countSeen(c.spot, heads)
+            local s = H.Score(c.buried, c.seen, c.dist)
+            if not best or s > bestS then best, bestS = c, s end
+        end
+        if not best then return end
+        target, targetScore = best.spot, bestS
+        H.Hidden = best.seen == 0 and (best.buried >= 0.85 or #heads > 0)
+        if H.Hidden and best.buried >= 0.85 then H.Status = ("hidden inside cover, no clear view from %d other player(s)"):format(#heads)
+        elseif H.Hidden then H.Status = ("out of sight of %d player(s), but not fully inside cover"):format(#heads)
+        elseif best.seen > 0 then H.Status = ("EXPOSED: %d player(s) can see you, move closer to a wall"):format(best.seen)
+        else H.Status = "no good cover here, move closer to a wall or hill" end
+    end
+
+    local function killMarker() if marker then pcall(function() marker:Destroy() end) marker = nil end end
+    local function makeMarker()
+        killMarker()
+        local p = Instance.new("Part")
+        p.Name = "JudoHideMarker"
+        p.Shape = Enum.PartType.Ball
+        p.Size = Vector3.new(2, 2, 2)
+        p.Anchored, p.CanCollide, p.CanTouch, p.CanQuery, p.CastShadow = true, false, false, false, false
+        p.Material, p.Color, p.Transparency = Enum.Material.Neon, Color3.fromRGB(120, 200, 255), 0.4
+        p.Position = V
+        p.Parent = workspace.CurrentCamera -- only on your screen
+        marker = p
+    end
+
+    local function step(dt)
+        local char, hrp, hum = GetChar()
+        if char ~= lastChar or not (hrp and hrp.Parent and hum) or hum.Health <= 0 or not State.Features.Noclip.Enabled then
+            Features:ToggleSmartHide(false)
+            return
+        end
+        dt = math.min(dt, 0.1)
+        -- the marker walks like you would: normal movement keys, along the ground, through walls
+        local mv = hum.MoveDirection
+        moving = mv.Magnitude > 0.05
+        if moving then
+            local p = V + Vector3.new(mv.X, 0, mv.Z) * math.max(hum.WalkSpeed, 8) * dt
+            V = State.Waypoints.Ground(char, p, V.Y, nil, nil, 25) or p
+        end
+        if not UserInputService:GetFocusedTextBox() then
+            local up = (UserInputService:IsKeyDown(Enum.KeyCode.PageUp) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.PageDown) and 1 or 0)
+            if up ~= 0 then V += Vector3.new(0, up * 30 * dt, 0) end
+        end
+        if V.Y < State.FallY() + 100 then V = Vector3.new(V.X, State.FallY() + 100, V.Z) end
+        if not (marker and marker.Parent) then makeMarker() end
+        marker.Position = V
+        local cam = workspace.CurrentCamera
+        if cam and cam.CameraSubject ~= marker then cam.CameraSubject = marker end
+        -- the body follows its hiding spot at a limited speed (no teleports), faster only when the marker gets far ahead
+        local goal = target or V
+        local d = goal - hrp.Position
+        local sp = math.max(H.Speed, moving and hum.WalkSpeed * 1.5 or 0)
+        local pos = d.Magnitude <= sp * dt and goal or hrp.Position + d.Unit * sp * dt
+        hrp.CFrame = CFrame.new(pos) * (hrp.CFrame - hrp.Position)
+        hrp.AssemblyLinearVelocity, hrp.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+    end
+
+    function Features:ToggleSmartHide(val)
+        val = val and true or false
+        if val == H.On then SyncToggle("SmartHide", val) return end
+        H.Gen += 1
+        local gen = H.Gen
+        if conn then conn:Disconnect() conn = nil end
+        if val then
+            local char, hrp, hum = GetChar()
+            if not (char and hrp and hum and hum.Health > 0) then
+                SyncToggle("SmartHide", false)
+                Notify("Smart hide: no living character yet", "error")
+                return
+            end
+            if hum.SeatPart then
+                SyncToggle("SmartHide", false)
+                Notify("Smart hide: get out of the seat first", "error")
+                return
+            end
+            pcall(function() State.Waypoints.Cancel() end) -- one mover at a time
+            pcall(function() if State.Features.Fly.Enabled then Features:ToggleFly(false) end end)
+            hadNoclip = State.Features.Noclip.Enabled
+            if not hadNoclip then
+                Features:ToggleNoclip(true)
+                State.RememberSet("Noclip", false) -- it belongs to Smart hide: don't bring it back on its own next time
+            end
+            H.On, H.Status, H.Hidden = true, "looking for cover", false
+            lastChar, V, target, targetScore, moving = char, hrp.Position, nil, nil, false
+            makeMarker()
+            local errs = 0
+            local function guarded(fn, ...)
+                local ok, err = pcall(fn, ...)
+                if ok then errs = 0 return end
+                errs += 1
+                if errs == 1 then warn("[Judo Hub] Smart hide error: " .. tostring(err)) end
+                if errs >= 20 and H.On then
+                    Notify("Smart hide turned off (internal error, see F9)", "error")
+                    Features:ToggleSmartHide(false)
+                end
+            end
+            conn = RunService.Heartbeat:Connect(function(dt)
+                if H.Gen ~= gen or not H.On then return end
+                if not State.Active then Features:ToggleSmartHide(false) return end
+                guarded(step, dt)
+            end)
+            task.spawn(function()
+                while State.Active and H.On and H.Gen == gen do
+                    guarded(search)
+                    task.wait(0.35)
+                end
+            end)
+            Notify("Smart hide ON: walk the blue marker, your body hides in cover near it. Page Up / Page Down moves the marker up and down")
+            SyncToggle("SmartHide", true)
+        else
+            H.On, H.Hidden, H.Status = false, false, "off"
+            killMarker()
+            local char, hrp, hum = GetChar()
+            if hrp and hrp.Parent and hum and hum.Health > 0 and char == lastChar and V then -- come back out where the marker stands
+                pcall(function()
+                    hrp.CFrame = CFrame.new(State.Waypoints.Ground(char, V, V.Y, nil, nil, 60) or V) * (hrp.CFrame - hrp.Position)
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                end)
+            end
+            local cam = workspace.CurrentCamera
+            if cam and hum then cam.CameraSubject = hum end
+            if not hadNoclip and State.Features.Noclip.Enabled then Features:ToggleNoclip(false) end -- also pushes you out if the marker was inside a wall
+            lastChar, target = nil, nil
+            Notify("Smart hide off")
+            SyncToggle("SmartHide", false)
+        end
+    end
+
+    -- any other trip (route, hop, glide, teleport) takes over: Smart hide switches off first
+    local M = State.Mount
+    if M and M.Pivot then
+        local base = M.Pivot
+        M.Pivot = function(...)
+            if H.On then Features:ToggleSmartHide(false) end
+            return base(...)
+        end
+    end
+end)()
 
 -- FREECAM TP (Waypoints tab): turn freecam on, then mark spots / teleport to the point under your mouse. Marks are normal waypoints ("Mark N")
 -- saved per game through the waypoints store. The freecam camera and the world markers are YOU ONLY (client-side); the teleport moves your
@@ -4811,6 +5341,7 @@ do
             local W = State.Waypoints
             if W and W.ChainTest then W.ChainTest(false) end
         end},
+        {"SmartHide", function() Features:ToggleSmartHide(true) end, function() Features:ToggleSmartHide(false) end},
         {"Invisibility", flip(ToggleInvis), flip(ToggleInvis)},
         {"TornadoSpin", flip(ToggleSpin), flip(ToggleSpin)},
         {"Stabilizer", flip(ToggleStabilizer), flip(ToggleStabilizer)},

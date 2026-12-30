@@ -285,7 +285,7 @@ do
     local HS = game:GetService("HttpService")
     local EXCL = {loaderURL = true, cloud = true, rev = true, revT = true, wl = true} -- machine-local keys: never uploaded, never replaced by a download
     local CAP = 200000
-    local DROPS = {"log", "logs", "profiles", "waypointSeq", "waypoints", "wptp", "aimprof"} -- least important first, dropped if the payload is too big
+    local DROPS = {"log", "logs", "profiles", "waypointSeq", "waypoints", "mapRoute", "wptp", "aimprof"} -- least important first, dropped if the payload is too big
     local C = {status = "cloud: checking ...", marks = 0, lastChange = 0, lastUp = 0, nextOk = 0, nextSync = 0, fails = 0, syncFails = 0,
         dirty = false, ready = false, syncing = false, inflight = false, cfgNone = false, done = false, timedOut = false, cloudRev = 0, lastRev = 0}
     State.Cloud = C

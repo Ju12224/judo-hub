@@ -3326,10 +3326,11 @@ local function BuildUI()
         local resetBtn = UI:CreateButton(settPage, "Reset saved settings (back to defaults)", Config.Colors.Danger)
         table.insert(State.Connections, resetBtn.MouseButton1Click:Connect(function()
             -- clear the SAME table in place: sliders/keybinds already built keep working and the global JudoStore follows
-            local keep, keepWL = State.Store.loaderURL, State.Store.wl -- the whitelist protects people: a settings reset never empties it
+            local keep, keepWL, keepCloud = State.Store.loaderURL, State.Store.wl, State.Store.cloud -- the whitelist protects people: a settings reset never empties it
             for k in pairs(State.Store) do State.Store[k] = nil end
             State.Store.sliders, State.Store.keys, State.Store.sections = {}, {}, {}
-            State.Store.loaderURL, State.Store.wl = keep, keepWL
+            State.Store.loaderURL, State.Store.wl, State.Store.cloud = keep, keepWL, keepCloud
+            if State.CloudMark then State.CloudMark() end -- the wipe counts as a change (the cloud copy follows)
             env.JudoStore = State.Store
             State.AimSaveNow = nil -- don't let the unload re-save the old aim settings
             if writefile then
@@ -3345,6 +3346,41 @@ local function BuildUI()
         table.insert(State.Connections, reloadBtn.MouseButton1Click:Connect(function() ReloadHub() end))
         local unloadBtn = UI:CreateButton(settPage, "Unload Script", Config.Colors.Danger)
         table.insert(State.Connections, unloadBtn.MouseButton1Click:Connect(env.JudoUnload))
+    end)
+
+    -- ---------- CLOUD SAVE (Pantry): status, toggle, save / load / delete ----------
+    safe("Cloud save", function()
+        local C = State.Cloud
+        if not C then return end
+        local sec = UI:CreateSection(settPage, "Cloud save", true)
+        local stLbl = UI:CreateInfo(sec, tostring(C.status))
+        C.OnStatus = function(t) if stLbl and stLbl.Parent then stLbl.Text = t end end
+        C.Toast = function(t) Notify(t) end
+        UI:CreateToggle(sec, false, "Cloud save", C.On(), function(on)
+            C.cs().on = on and true or false
+            C.Set(on and "cloud: switching on ..." or "cloud: off")
+            if on then C.nextSync = 0 end
+            if State.FlushStore then pcall(State.FlushStore) end -- remember the choice locally
+        end)
+        local saveB = UI:CreateButton(sec, "Save now", Config.Colors.Success)
+        table.insert(State.Connections, saveB.MouseButton1Click:Connect(function() if State.FlushStore then pcall(State.FlushStore) end C.SaveNow() end))
+        local loadB = UI:CreateButton(sec, "Load from cloud now", Config.Colors.Header)
+        table.insert(State.Connections, loadB.MouseButton1Click:Connect(function() C.LoadNow() end))
+        UI:CreateInfo(sec, "My cloud ID: u" .. tostring(Players.LocalPlayer.UserId))
+        local delB = UI:CreateButton(sec, "Delete my cloud copy", Config.Colors.Danger)
+        local delAt = -100
+        table.insert(State.Connections, delB.MouseButton1Click:Connect(function()
+            if os.clock() - delAt <= 3 then
+                delAt = -100
+                delB.Text = "Delete my cloud copy"
+                C.Delete()
+            else
+                delAt = os.clock()
+                delB.Text = "Click again within 3 s to delete"
+                task.delay(3.1, function() if os.clock() - delAt > 3 and delAt > 0 and delB.Parent then delAt = -100 delB.Text = "Delete my cloud copy" end end)
+            end
+        end))
+        UI:CreateInfo(sec, "Settings are stored on a free third-party service (Pantry) under your Roblox ID. Anyone who knows the shared Pantry ID could read or overwrite them. Nothing secret is stored.")
     end)
 
     -- ---------- PROFILES: 3 slots, kept in memory (getgenv().JudoProfiles) ----------
@@ -4181,7 +4217,7 @@ local function BuildUI()
         local lbl = UI:CreateInfo(sec, "press Refresh")
         local remLbl = UI:CreateInfo(sec, "Remembered toggles: 0 (cleared by Panic)")
         local function refreshRem()
-            remLbl.Text = "Remembered toggles: " .. tostring(State.RememberCount and State.RememberCount() or 0) .. " (cleared by Panic)  |  settings file: " .. tostring(State.StoreStatus or "?")
+            remLbl.Text = "Remembered toggles: " .. tostring(State.RememberCount and State.RememberCount() or 0) .. " (cleared by Panic)  |  settings file: " .. tostring(State.StoreStatus or "?") .. "\n" .. tostring(State.Cloud and State.Cloud.status or "cloud save: not available")
         end
         refreshRem()
         task.spawn(function() while State.Active do task.wait(2) pcall(refreshRem) end end)
@@ -4968,6 +5004,7 @@ if c then task.spawn(onChar, c) end -- don't freeze the script while it waits fo
 -- CLEANUP
 env.JudoUnload = function()
     if State.FlushStore then pcall(State.FlushStore) end -- don't lose a setting changed in the last second
+    if State.CloudFlush then pcall(State.CloudFlush, true) end -- and finish the cloud upload (waits at most 2 s)
     State.Active = false
     -- The __namecall spy hook lives in getgenv and can't be cleanly unhooked; make it inert instead.
     if RemoteFirer and RemoteFirer.Spy then RemoteFirer.Spy.on = false end

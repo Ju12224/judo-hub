@@ -171,21 +171,25 @@ do
         if t == "number" then
             if v ~= v or v == math.huge or v == -math.huge then stats.dropped += 1 return nil end
             return v
-        elseif t == "string" or t == "boolean" then
+        elseif t == "string" then
+            if utf8 and utf8.len(v) == nil then stats.dropped += 1 return nil end -- invalid UTF-8 would make JSONEncode fail
             return v
-        elseif t == "EnumItem" then
+        elseif t == "boolean" then
+            return v
+        elseif t == "EnumItem" and not stats.strict then
             return v.Name
         elseif t == "table" then
             if depth > 8 or seen[v] then stats.dropped += 1 return nil end
             seen[v] = true
             local out = {}
-            local n = #v
-            if n > 0 then
+            local n, cnt = #v, 0
+            for _ in pairs(v) do cnt += 1 end
+            if n > 0 and cnt == n then -- a clean array: keep it an array
                 for i = 1, n do
                     local c = sanitize(v[i], depth + 1, seen, stats)
                     if c ~= nil then out[#out + 1] = c end
                 end
-            else
+            else -- an object (or a mixed / sparse table): every key becomes a string
                 for k, x in pairs(v) do
                     local c = sanitize(x, depth + 1, seen, stats)
                     if c ~= nil then out[tostring(k)] = c end
@@ -197,8 +201,8 @@ do
         stats.dropped += 1
         return nil
     end
-    State.CleanStore = function(tbl)
-        local ok, res = pcall(sanitize, tbl, 0, {}, {dropped = 0})
+    State.CleanStore = function(tbl, strict) -- strict (cloud): Enum items are dropped instead of turned into names
+        local ok, res = pcall(sanitize, tbl, 0, {}, {dropped = 0, strict = strict and true or nil})
         if ok and type(res) == "table" then return res end
         return {}
     end
@@ -242,6 +246,7 @@ do
         return n
     end
     SaveStore = function()
+        if State.CloudMark then State.CloudMark() end -- cloud save: bump rev, remember there is something to upload
         env.JudoStore = State.Store -- memory copy is updated at once; the file write is debounced
         if dirty then return end
         dirty = true
@@ -250,6 +255,7 @@ do
     State.FlushStore = function()
         env.JudoStore = State.Store
         writeFile()
+        if State.CloudFlush then pcall(State.CloudFlush) end -- start the cloud upload now (does not wait)
     end
     -- If another part swaps State.Store for a fresh table (the "reset" button), keep the global in step.
     task.spawn(function()
@@ -258,6 +264,325 @@ do
             if State.Active and env.JudoStore ~= State.Store then env.JudoStore = State.Store end
         end
     end)
+end
+-- CLOUD SAVE (Pantry, getpantry.cloud). Everything lives in State.Cloud / State.Cloud* (no top-level locals).
+-- Config: cloud.json next to loader.lua in the repo = {"pantry":"<id>"}. Basket name = "u" .. UserId (automatic). Only State.Store is uploaded.
+do
+    local HS = game:GetService("HttpService")
+    local EXCL = {loaderURL = true, cloud = true, rev = true, revT = true, wl = true} -- machine-local keys: never uploaded, never replaced by a download
+    local CAP = 200000
+    local DROPS = {"log", "logs", "profiles", "waypointSeq", "waypoints", "wptp", "aimprof"} -- least important first, dropped if the payload is too big
+    local C = {status = "cloud: checking ...", marks = 0, lastChange = 0, lastUp = 0, nextOk = 0, nextSync = 0, fails = 0, syncFails = 0,
+        dirty = false, ready = false, syncing = false, inflight = false, cfgNone = false, done = false, timedOut = false, cloudRev = 0, lastRev = 0}
+    State.Cloud = C
+    if type(State.Store.cloud) ~= "table" then State.Store.cloud = {} end
+    C.cs = function()
+        if type(State.Store.cloud) ~= "table" then State.Store.cloud = {} end
+        return State.Store.cloud
+    end
+    C.On = function() return C.cs().on ~= false end -- default ON (when configured)
+    C.Writer = function() return request or http_request or (syn and syn.request) or (fluxus and fluxus.request) end
+    C.Set = function(text, toast)
+        text = tostring(text)
+        if C.pantry and #C.pantry > 0 then text = (text:gsub((C.pantry:gsub("%p", "%%%0")), "<id>")) end -- the Pantry id is never shown
+        if not C.Writer() and text:sub(1, 6) == "cloud:" then text = text .. " (this executor cannot upload; reading only)" end
+        C.status = text
+        if State.Log then State.Log(text) end
+        if C.OnStatus then pcall(C.OnStatus, text) end
+        if toast and C.Toast then pcall(C.Toast, text) end
+    end
+    C.Url = function()
+        return "https://getpantry.cloud/apiv1/pantry/" .. C.pantry .. "/basket/u" .. tostring(Players.LocalPlayer.UserId)
+    end
+    C.Age = function(t)
+        local d = os.time() - (tonumber(t) or os.time())
+        if d < 60 then return "just now" elseif d < 3600 then return math.floor(d / 60) .. " min ago"
+        elseif d < 86400 then return math.floor(d / 3600) .. " h ago" end
+        return math.floor(d / 86400) .. " d ago"
+    end
+    -- ok, status code, body. GET falls back to game:HttpGet (reading only) when the executor has no request function.
+    C.Http = function(method, url, body)
+        local req = C.Writer()
+        if req then
+            local ok, res = pcall(req, {Url = url, Method = method, Headers = {["Content-Type"] = "application/json"}, Body = body})
+            if not ok or type(res) ~= "table" then return false, 0, tostring(res) end
+            local code = tonumber(res.StatusCode) or 0
+            return code >= 200 and code < 300, code, res.Body
+        elseif method == "GET" then
+            local ok, res = pcall(function() return game:HttpGet(url) end)
+            if ok then return true, 200, res end
+            local m = tostring(res)
+            if m:find("400", 1, true) or m:find("404", 1, true) then return false, 400, m end
+            return false, 0, m
+        end
+        return false, 0, "no request function"
+    end
+    -- deterministic text of a cleaned table (sorted keys): used to see whether anything really changed
+    C.Canon = function(v, out)
+        local t = type(v)
+        if t == "table" then
+            local items = {}
+            for k, x in pairs(v) do items[#items + 1] = {tostring(k), x} end
+            table.sort(items, function(a, b) return a[1] < b[1] end)
+            out[#out + 1] = "{"
+            for _, it in ipairs(items) do out[#out + 1] = #it[1] .. ":" .. it[1] .. "="; C.Canon(it[2], out) end
+            out[#out + 1] = "}"
+        elseif t == "string" then
+            out[#out + 1] = "s" .. #v .. ":" .. v
+        else
+            out[#out + 1] = t:sub(1, 1) .. tostring(v)
+        end
+        return ""
+    end
+    -- should the cloud copy replace the local one? "apply" / "keep" (local is newer and unsynced) / "same"
+    C.Decide = function(dRev, dT, base, pend, revT, fresh)
+        if fresh then return "apply" end
+        if dRev > (base or 0) then
+            if pend and (revT or 0) > (dT or 0) then return "keep" end
+            return "apply"
+        end
+        return "same"
+    end
+    -- payload json, note, signature, rev (nil, reason on failure)
+    C.Build = function(peek) -- peek: only compute the signature, don't touch the rev
+        local st = State.Store
+        local clean = State.CleanStore(st, true)
+        for k in pairs(EXCL) do clean[k] = nil end
+        local rev = math.max(tonumber(st.rev) or 0, C.lastRev or 0)
+        if rev <= (C.cloudRev or 0) then rev = (C.cloudRev or 0) + 1 end
+        if not peek then st.rev, C.lastRev = rev, rev end
+        local dropped, i, json = {}, 0, nil
+        while true do
+            local okE, j = pcall(function() return HS:JSONEncode({v = 1, rev = rev, t = os.time(), store = clean}) end)
+            if not okE or type(j) ~= "string" then return nil, "could not encode the settings" end
+            if #j <= CAP then json = j break end
+            i += 1
+            while DROPS[i] and clean[DROPS[i]] == nil do i += 1 end
+            if not DROPS[i] then return nil, "settings too big (" .. #j .. " bytes)" end
+            clean[DROPS[i]] = nil
+            dropped[#dropped + 1] = DROPS[i]
+        end
+        local parts = {}
+        C.Canon(clean, parts)
+        return json, #dropped > 0 and ("left out " .. table.concat(dropped, "/") .. " (too big)") or nil, table.concat(parts), rev
+    end
+    -- replace the local sections by the cloud ones (in place), keeping the machine-local keys
+    C.Apply = function(data)
+        local st = State.Store
+        local cs = State.CleanStore(data.store, true)
+        local oldUi = st.ui2
+        for k in pairs(st) do if not EXCL[k] then st[k] = nil end end
+        for k, v in pairs(cs) do if not EXCL[k] then st[k] = v end end
+        if type(oldUi) == "table" then -- window position is per machine
+            if type(st.ui2) ~= "table" then st.ui2 = {} end
+            st.ui2.PX, st.ui2.PY = oldUi.PX, oldUi.PY
+        end
+        for _, k in ipairs({"sliders", "keys", "sections", "on"}) do
+            if type(st[k]) ~= "table" then st[k] = {} end
+        end
+        State.RememberedOn = {}
+        for k, v in pairs(st.on) do if v == true and type(k) == "string" then State.RememberedOn[k] = true end end
+        st.rev, st.revT = data.rev, os.time()
+        C.lastRev, C.cloudRev = math.max(C.lastRev or 0, data.rev), data.rev
+        local c = C.cs()
+        c.base, c.pend = data.rev, nil
+        C.dirty, C.late = false, nil
+        local _, _, sig = C.Build(true)
+        C.lastSig = sig
+        C.quiet = true
+        pcall(SaveStore) -- write the local file / memory copy without counting it as a change
+        C.quiet = false
+        env.JudoStore = st
+    end
+    C.SyncFail = function(code)
+        C.syncFails += 1
+        local wait = ({30, 120, 600})[math.min(C.syncFails, 3)]
+        if code == 429 then wait = 900 end
+        C.nextSync = os.time() + wait
+        C.Set("cloud: unreachable - using local")
+    end
+    -- mode: "boot" (startup, applies unless it came too late), "manual" (Load from cloud now: always applies), "background"/"probe" (only report)
+    C.Sync = function(mode)
+        if C.syncing and os.time() - (C.syncAt or 0) < 60 then return end
+        C.syncing, C.syncAt = true, os.time()
+        local ok, err = pcall(function()
+            if mode ~= "boot" and mode ~= "background" then C.cfgNone = false end
+            if not C.pantry then
+                local lu = env.JudoLoaderURL
+                if type(lu) ~= "string" or not lu:find("loader.lua", 1, true) then
+                    C.cfgNone = true C.Set("cloud save not set up (local saving only)") return
+                end
+                local url = (lu:gsub("loader%.lua", "cloud.json"))
+                url = url .. (url:find("?", 1, true) and "&" or "?") .. "t=" .. os.time()
+                local okG, body = pcall(function() return game:HttpGet(url) end)
+                if not okG then
+                    if tostring(body):find("404", 1, true) then C.cfgNone = true C.Set("cloud save not set up (local saving only)") return end
+                    C.SyncFail() return
+                end
+                local okJ, cfg = pcall(function() return HS:JSONDecode(body) end)
+                local id = okJ and type(cfg) == "table" and type(cfg.pantry) == "string" and cfg.pantry:match("^%s*([%w%-_]+)%s*$")
+                if not id or #id > 64 then C.cfgNone = true C.Set("cloud save not set up (local saving only)") return end
+                C.pantry = id
+            end
+            local okH, code, text = C.Http("GET", C.Url())
+            if not okH and code ~= 400 and code ~= 404 then C.SyncFail(code) return end
+            C.syncFails = 0
+            C.ready = true
+            if not okH then
+                C.cloudRev = 0
+                C.Set("cloud: new profile (your first change creates it)", mode == "manual")
+                return
+            end
+            local okD, d = pcall(function() return HS:JSONDecode(text) end)
+            if not (okD and type(d) == "table" and type(d.store) == "table" and tonumber(d.rev)) then
+                C.cloudRev = 0
+                C.Set("cloud: the saved copy is unreadable - keeping local (the next save replaces it)", mode == "manual")
+                return
+            end
+            d.rev = tonumber(d.rev)
+            C.cloudRev = d.rev
+            local c = C.cs()
+            local act = C.Decide(d.rev, tonumber(d.t), c.base, c.pend, tonumber(State.Store.revT), State.StoreFrom == "fresh")
+            if mode == "manual" then act = "apply" end
+            if act == "apply" then
+                if mode == "background" or mode == "probe" or (mode == "boot" and C.timedOut) then
+                    C.late = d
+                    C.Set("cloud: newer settings found (" .. C.Age(d.t) .. ") - press 'Load from cloud now' to use them")
+                else
+                    C.Apply(d)
+                    C.Set(mode == "manual" and ("cloud: loaded settings from " .. C.Age(d.t) .. " - press 'Reload hub now' to see them")
+                        or ("cloud: restored settings from " .. C.Age(d.t)), mode == "manual")
+                end
+            elseif act == "keep" then
+                C.dirty = true
+                C.Set("cloud: this PC has newer changes - they will be uploaded")
+            else
+                local _, _, sig = C.Build(true)
+                C.lastSig = sig
+                C.Set("cloud: in sync (" .. C.Age(d.t) .. ")")
+            end
+        end)
+        C.syncing = false
+        if not ok then C.Set("cloud: error " .. tostring(err):sub(1, 60)) C.nextSync = os.time() + 120 end
+        if mode == "boot" then C.done = true end
+    end
+    C.CanUpload = function()
+        return C.pantry and C.ready and C.On() and C.Writer() and not C.late
+    end
+    C.Upload = function(force)
+        if C.inflight and os.time() - (C.inflightAt or 0) < 60 then return end
+        if not C.CanUpload() then return end
+        C.inflight, C.inflightAt = true, os.time()
+        local ok, err = pcall(function()
+            local json, note, sig, rev = C.Build()
+            if not json then C.Set("cloud: not saved - " .. tostring(note)) C.nextOk = os.time() + 120 return end
+            if sig == C.lastSig and not force then
+                C.dirty = false C.cs().pend = nil
+                return
+            end
+            local mark = C.marks
+            local okP, code = C.Http("POST", C.Url(), json)
+            C.lastUp = os.time()
+            if okP then
+                C.lastSig, C.cloudRev, C.fails = sig, rev, 0
+                local c = C.cs()
+                c.base = rev
+                if mark == C.marks then C.dirty, c.pend = false, nil end
+                local okT, hm = pcall(os.date, "%H:%M")
+                C.Set("cloud: saved " .. (okT and hm or "") .. (note and (" - " .. note) or ""))
+            else
+                C.fails += 1
+                local wait = ({30, 120, 600})[math.min(C.fails, 3)]
+                if code == 429 then wait = 900 end
+                C.nextOk = os.time() + wait
+                C.Set("cloud: save failed (" .. (code == 429 and "rate limited" or ("code " .. tostring(code))) .. ") - will retry")
+            end
+        end)
+        C.inflight = false
+        if not ok then C.Set("cloud: error " .. tostring(err):sub(1, 60)) C.nextOk = os.time() + 120 end
+    end
+    -- SaveStore hook: new rev, remember there is something to upload
+    State.CloudMark = function()
+        if C.quiet then return end
+        local st = State.Store
+        local r = math.max(tonumber(st.rev) or 0, C.lastRev or 0) + 1
+        st.rev, st.revT, C.lastRev = r, os.time(), r
+        C.marks += 1
+        C.lastChange, C.dirty = os.time(), true
+        C.cs().pend = true
+    end
+    -- FlushStore / teleport / unload: upload now if something changed. wait = block up to 2 s for the upload to finish.
+    State.CloudFlush = function(wait)
+        if C.dirty and not C.inflight and C.CanUpload() and os.time() - C.lastUp >= 2 then task.spawn(C.Upload) end
+        if wait then
+            local t0 = os.clock()
+            while C.inflight and os.clock() - t0 < 2 do task.wait(0.05) end
+        end
+    end
+    C.SaveNow = function()
+        task.spawn(function()
+            if C.cfgNone or not C.ready then C.Sync("probe") end
+            if C.ready and C.late then C.late = nil end -- the user chose their copy over the newer cloud one
+            C.nextOk = 0
+            if not C.Writer() then C.Set("cloud: this executor cannot upload; reading only", true) return end
+            if not C.pantry then return end
+            if not C.On() then C.Set("cloud: the Cloud save toggle is off", true) return end
+            C.Upload(true)
+            if C.Toast then pcall(C.Toast, C.status) end
+        end)
+    end
+    C.LoadNow = function() task.spawn(C.Sync, "manual") end
+    C.Delete = function()
+        task.spawn(function()
+            if not C.pantry then C.Sync("probe") end
+            if not C.pantry then return end
+            if not C.Writer() then C.Set("cloud: this executor cannot upload; reading only", true) return end
+            local okD, code = C.Http("DELETE", C.Url())
+            if okD or code == 400 or code == 404 then
+                C.lastSig, C.cloudRev, C.dirty, C.late = nil, 0, false, nil
+                local c = C.cs()
+                c.base, c.pend = nil, nil
+                C.Set("cloud: your cloud copy was deleted (the next change creates a new one - switch Cloud save off to stop that)", true)
+            else
+                C.Set("cloud: delete failed (code " .. tostring(code) .. ")", true)
+            end
+        end)
+    end
+    -- one-second scheduler: debounce 6 s, at most one upload per 10 s, backoff after failures, retry the first contact
+    task.spawn(function()
+        while State.Active do
+            task.wait(1)
+            pcall(function()
+                if not C.On() or not C.pantry and C.cfgNone then return end
+                local now = os.time()
+                if not C.ready then
+                    if not C.syncing and C.done and now >= C.nextSync then task.spawn(C.Sync, "background") end
+                    return
+                end
+                if C.dirty and not C.inflight and C.CanUpload() and now >= C.nextOk and now - C.lastChange >= 6 and now - C.lastUp >= 10 then
+                    task.spawn(C.Upload)
+                end
+            end)
+        end
+    end)
+    if Players.LocalPlayer then
+        table.insert(State.Connections, Players.LocalPlayer.OnTeleport:Connect(function(st)
+            if st ~= Enum.TeleportState.Failed then pcall(State.CloudFlush, true) end
+        end))
+    end
+    -- startup: ask the cloud (never block more than 3 s)
+    if C.On() then
+        task.spawn(C.Sync, "boot")
+        local t0 = os.clock()
+        while not C.done and os.clock() - t0 < 3 do task.wait(0.05) end
+        if not C.done then
+            C.timedOut = true
+            C.Set("cloud: slow to answer - using local for now")
+        end
+    else
+        C.done = true
+        C.Set("cloud: off")
+    end
 end
 local function StoreLoad(name, tbl, keys)
     local saved = State.Store[name]
